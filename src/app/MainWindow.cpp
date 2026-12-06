@@ -51,7 +51,7 @@ MainWindow::MainWindow() {
     setAcceptDrops(true);
 
     connect(doc_, &Document::changed, this, [this] {
-        playback_->setSnapshot(doc_->snapshot());
+        if (!sourceAsset_) playback_->setSnapshot(doc_->snapshot());
         const auto& f = doc_->sequence().format;
         viewer_->setAspect(f.width, f.height);
         viewer_->setOverlayText(doc_->sequence().primary.empty() ? tr("Import media and add it to the timeline") : QString());
@@ -70,9 +70,12 @@ MainWindow::MainWindow() {
         if (!playing && playback_->droppedFrames() > 0)
             statusBar()->showMessage(tr("Playback dropped %1 frames").arg(playback_->droppedFrames()), 4000);
     });
-    connect(timeline_, &TimelineWidget::seekRequested, playback_, [this](qint64 t) { playback_->seek(t); });
+    connect(timeline_, &TimelineWidget::seekRequested, playback_, [this](qint64 t) {
+        if (sourceAsset_) showTimeline();
+        playback_->seek(t);
+    });
     connect(timeline_, &TimelineWidget::skimmed, this, [this](qint64 t) {
-        if (playback_->isPlaying()) return;
+        if (playback_->isPlaying() || sourceAsset_) return;
         playback_->preview(t);
         updateTimecode(t);
     });
@@ -114,6 +117,7 @@ void MainWindow::buildUi() {
     timeline_ = new TimelineWidget(doc_);
     cache_ = new MediaCache(this);
     timeline_->setMediaCache(cache_);
+    connect(doc_, &Document::mediaRelinked, cache_, &MediaCache::clear);
 
     // Viewer + transport
     auto* viewerPanel = new QWidget;
@@ -190,6 +194,7 @@ void MainWindow::buildUi() {
     hsplit_->restoreState(s.value("window/hsplit").toByteArray());
 
     connect(browser_, &MediaBrowser::importRequested, this, &MainWindow::importMedia);
+    connect(browser_, &MediaBrowser::assetActivated, this, &MainWindow::showSource);
     statusBar()->showMessage(tr("Ready"));
 }
 
@@ -272,6 +277,17 @@ void MainWindow::buildActions() {
         report(doc_->edit(tr("Add Marker"), [at](Timeline& t) { return t.addMarker(at, "Marker"); }));
     });
 
+    QMenu* mark = menuBar()->addMenu(tr("&Mark"));
+    add(mark, tr("Set Range Start"), QKeySequence(Qt::Key_I), [this] { markIn(true); });
+    add(mark, tr("Set Range End"), QKeySequence(Qt::Key_O), [this] { markIn(false); });
+    add(mark, tr("Select Clip Range"), QKeySequence(Qt::Key_X), [this] { markClipRange(); });
+    add(mark, tr("Clear Range"), QKeySequence("Alt+X"), [this] {
+        if (sourceAsset_) doc_->setAssetRange(sourceAsset_, {0, 0});
+        else doc_->setTimelineRange({0, 0});
+    });
+    mark->addSeparator();
+    add(mark, tr("Show Timeline in Viewer"), QKeySequence("Ctrl+1"), [this] { showTimeline(); });
+
     QMenu* play = menuBar()->addMenu(tr("&Playback"));
     add(play, tr("Play/Pause"), QKeySequence(Qt::Key_Space), [this] { playback_->togglePlay(); });
     add(play, tr("Play Reverse (J: faster)"), QKeySequence(Qt::Key_J), [this] { playback_->shuttle(-1); });
@@ -306,13 +322,14 @@ void MainWindow::buildActions() {
     selectToolAct_ = add(tools, tr("Select"), QKeySequence(Qt::Key_A), [this] { timeline_->setTool(EditTool::Select); });
     trimToolAct_ = add(tools, tr("Trim (roll, slip, Alt-drag slide)"), QKeySequence(Qt::Key_T), [this] { timeline_->setTool(EditTool::Trim); });
     bladeToolAct_ = add(tools, tr("Blade"), QKeySequence(Qt::Key_B), [this] { timeline_->setTool(EditTool::Blade); });
-    for (QAction* a : {selectToolAct_, trimToolAct_, bladeToolAct_}) {
+    rangeToolAct_ = add(tools, tr("Range Selection"), QKeySequence(Qt::Key_R), [this] { timeline_->setTool(EditTool::Range); });
+    for (QAction* a : {selectToolAct_, trimToolAct_, bladeToolAct_, rangeToolAct_}) {
         a->setCheckable(true);
         group->addAction(a);
     }
     selectToolAct_->setChecked(true);
     connect(timeline_, &TimelineWidget::toolChanged, this, [this](EditTool t) {
-        (t == EditTool::Select ? selectToolAct_ : t == EditTool::Trim ? trimToolAct_ : bladeToolAct_)->setChecked(true);
+        (t == EditTool::Select ? selectToolAct_ : t == EditTool::Trim ? trimToolAct_ : t == EditTool::Blade ? bladeToolAct_ : rangeToolAct_)->setChecked(true);
     });
 
     QMenu* help = menuBar()->addMenu(tr("&Help"));
@@ -327,6 +344,7 @@ void MainWindow::buildActions() {
     tbar->addAction(selectToolAct_);
     tbar->addAction(trimToolAct_);
     tbar->addAction(bladeToolAct_);
+    tbar->addAction(rangeToolAct_);
     tbar->addSeparator();
     tbar->addAction(snapAct_);
     tbar->addSeparator();
@@ -589,6 +607,84 @@ void MainWindow::dropEvent(QDropEvent* e) {
 // Editing commands
 // ---------------------------------------------------------------------------------
 
+void MainWindow::showSource(ObjectId assetId) {
+    const Asset* a = doc_->project().findAsset(assetId);
+    if (!a || !a->online) return;
+    playback_->pause();
+    if (!sourceAsset_) timelinePos_ = playback_->position();
+    sourceAsset_ = assetId;
+    // A throw-away one-clip sequence in the asset's own format: viewer time == source time.
+    auto snap = std::make_shared<Snapshot>();
+    snap->project = doc_->project();
+    snap->projectEpoch = doc_->snapshot()->projectEpoch;
+    Sequence s;
+    s.id = 0;
+    s.format = doc_->sequence().format;
+    if (a->info.hasVideo && a->info.frameRate.isExact()) {
+        s.format.width = std::max(16, a->info.width & ~1);
+        s.format.height = std::max(16, a->info.height & ~1);
+        s.format.frameRate = a->info.frameRate;
+    }
+    Clip c;
+    c.id = 1;
+    c.kind = ClipKind::Media;
+    c.assetId = a->id;
+    c.name = a->name;
+    c.duration = a->info.isStill ? 5 * kTicksPerSecond : s.format.frameRate.floorToFrame(a->info.duration);
+    s.primary.push_back(c);
+    snap->project.sequences = {s};
+    snap->sequenceIndex = 0;
+    playback_->setSnapshot(snap);
+    viewer_->setAspect(s.format.width, s.format.height);
+    viewer_->setOverlayText({});
+    playback_->seek(a->marked.duration > 0 ? a->marked.start : 0);
+    statusBar()->showMessage(tr("Source: %1 — I/O mark a range, E/W/Q/D edit it into the timeline, Ctrl+1 returns")
+                                 .arg(QString::fromStdString(a->name)));
+}
+
+void MainWindow::showTimeline() {
+    if (!sourceAsset_) return;
+    sourceAsset_ = 0;
+    playback_->pause();
+    playback_->setSnapshot(doc_->snapshot());
+    const auto& f = doc_->sequence().format;
+    viewer_->setAspect(f.width, f.height);
+    playback_->seek(timelinePos_);
+    statusBar()->clearMessage();
+}
+
+void MainWindow::markIn(bool in) {
+    if (sourceAsset_) {
+        const Asset* a = doc_->project().findAsset(sourceAsset_);
+        if (!a) return;
+        Ticks t = playback_->position();
+        Ticks len = a->info.isStill ? 5 * kTicksPerSecond : a->info.duration;
+        TimeRange r = a->marked.duration > 0 ? a->marked : TimeRange{0, len};
+        if (in) r = {t, std::max<Ticks>(0, r.end() - t)};
+        else r = {std::min(r.start, t), std::max<Ticks>(0, t - std::min(r.start, t))};
+        if (r.duration <= 0) r = in ? TimeRange{t, len - t} : TimeRange{0, t};
+        doc_->setAssetRange(sourceAsset_, r);
+        statusBar()->showMessage(tr("Source range %1 – %2").arg(
+            QString::fromStdString(formatTimecode(r.start, a->info.frameRate)),
+            QString::fromStdString(formatTimecode(r.end(), a->info.frameRate))), 3000);
+        return;
+    }
+    Ticks t = editTime();
+    TimeRange r = doc_->timelineRange();
+    if (in) r = (r.duration > 0 && t < r.end()) ? TimeRange{t, r.end() - t} : TimeRange{t, 0};
+    else r = (t > r.start) ? TimeRange{r.start, t - r.start} : TimeRange{0, t};
+    doc_->setTimelineRange(r);
+}
+
+void MainWindow::markClipRange() {
+    Ticks t = editTime();
+    for (const auto& pc : layoutSequence(doc_->sequence()))
+        if (pc.depth == 0 && pc.range.contains(t)) {
+            doc_->setTimelineRange(pc.range);
+            return;
+        }
+}
+
 Ticks MainWindow::editTime() const {
     Ticks s = timeline_->skimTime();
     return s >= 0 ? s : playback_->position();
@@ -608,20 +704,30 @@ ObjectId MainWindow::clipUnderPlayhead() const {
 }
 
 void MainWindow::sourceEdit(int kind) {
-    auto assets = browser_->selectedAssets();
+    auto assets = sourceAsset_ ? std::vector<ObjectId>{sourceAsset_} : browser_->selectedAssets();
+    if (sourceAsset_) showTimeline();  // the edit happens in the timeline
     if (assets.empty()) {
         statusBar()->showMessage(tr("Select media in the browser first"), 3000);
         return;
     }
     static const char* labels[] = {"Append", "Insert", "Connect", "Overwrite"};
     Ticks at = editTime();
+    const TimeRange range = doc_->timelineRange();
     Ticks endPos = at;
     report(doc_->edit(tr(labels[kind]), [&](Timeline& tl) -> EditResult {
         for (ObjectId aid : assets) {
             const Asset* a = doc_->project().findAsset(aid);
             if (!a) continue;
-            Ticks dur = a->info.isStill ? 5 * kTicksPerSecond : a->info.duration;
-            Clip c = tl.makeMediaClip(*a, 0, dur);
+            // Source range: browser In/Out if marked, else the whole clip.
+            Ticks len = a->info.isStill ? 5 * kTicksPerSecond : a->info.duration;
+            TimeRange src = a->marked.duration > 0 ? a->marked : TimeRange{0, len};
+            Ticks dur = src.duration;
+            // 3-point edit: a timeline range sets position and duration (single clip only).
+            if (kind != 0 && range.duration > 0 && assets.size() == 1) {
+                at = range.start;
+                dur = a->info.isStill ? range.duration : std::min(range.duration, len - src.start);
+            }
+            Clip c = tl.makeMediaClip(*a, src.start, dur);
             Ticks d = c.duration;
             EditResult r;
             switch (kind) {
@@ -641,6 +747,12 @@ void MainWindow::sourceEdit(int kind) {
 
 void MainWindow::deleteSelection(int mode) {
     std::vector<ObjectId> ids(doc_->selection().begin(), doc_->selection().end());
+    TimeRange range = doc_->timelineRange();
+    if (mode == 0 && range.duration > 0) {  // range selection takes precedence: ripple-delete the range
+        report(doc_->edit(tr("Delete Range"), [&](Timeline& t) { return t.removeRange(range); }));
+        doc_->setTimelineRange({0, 0});
+        return;
+    }
     if (ids.empty()) return;
     if (mode == 0) report(doc_->edit(tr("Delete"), [&](Timeline& t) { return t.remove(ids); }));
     else if (mode == 1) report(doc_->edit(tr("Replace with Gap"), [&](Timeline& t) { return t.replaceWithGap(ids); }));

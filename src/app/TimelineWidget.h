@@ -11,7 +11,7 @@ namespace vela {
 
 class MediaCache;
 
-enum class EditTool { Select, Trim, Blade };
+enum class EditTool { Select, Trim, Blade, Range };
 
 class TimelineWidget : public QWidget {
     Q_OBJECT
@@ -59,7 +59,7 @@ protected:
     void dropEvent(QDropEvent*) override;
 
 private:
-    enum class Drag { None, Scrub, TrimStart, TrimEnd, Roll, MovePrimary, MoveConnected, Slip, Slide, Pending };
+    enum class Drag { None, Scrub, TrimStart, TrimEnd, Roll, MovePrimary, MoveConnected, Slip, Slide, Pending, RangeSelect };
     struct Hit {
         ObjectId id = 0;
         PlacedClip placed;

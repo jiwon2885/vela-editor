@@ -60,8 +60,11 @@ public:
     VideoDecoder(const VideoDecoder&) = delete;
     VideoDecoder& operator=(const VideoDecoder&) = delete;
 
-    bool open(const std::string& utf8Path, std::string* error = nullptr);
+    // hardware: use the platform decoder (D3D11VA / VideoToolbox) when the codec supports it;
+    // falls back to software transparently. Results are identical frames either way.
+    bool open(const std::string& utf8Path, std::string* error = nullptr, bool hardware = false);
     bool isOpen() const;
+    bool usingHardware() const { return hw_; }
     const MediaInfo& info() const { return info_; }
 
     // Returns the frame displayed at source-local time t (the last frame whose
@@ -94,6 +97,7 @@ private:
     Ticks cachedPts_ = INT64_MIN;
     int seeks_ = 0, decoded_ = 0;
     Ticks tolerance_ = 0;  // timestamp slack for coarse container time bases
+    bool hw_ = false;
 };
 
 // Decodes and resamples audio to interleaved float32 at a fixed output rate/layout.

@@ -27,6 +27,7 @@ Project sampleProject() {
     a.info.hasVideo = true;
     a.info.duration = 10 * kTicksPerSecond;
     a.info.frameRate = FrameRate(30000, 1001);
+    a.marked = {kTicksPerSecond, 2 * kTicksPerSecond};
     p.assets[a.id] = a;
     Sequence s;
     s.id = p.allocateId();
@@ -54,6 +55,7 @@ TEST_CASE("project JSON round trip is lossless") {
     CHECK(q.sequences[0] == p.sequences[0]);
     CHECK(q.nextId == p.nextId);
     CHECK(q.assets.at(1).info.frameRate == FrameRate(30000, 1001));
+    CHECK(q.assets.at(1).marked == TimeRange{kTicksPerSecond, 2 * kTicksPerSecond});
     CHECK(projectToJson(q) == json);
 }
 

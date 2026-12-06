@@ -254,7 +254,9 @@ bool MediaWriter::open(const std::string& path, const WriterParams& p, std::stri
         AVPacketSideData* sd = av_packet_side_data_new(&vst_->codecpar->coded_side_data,
                                                        &vst_->codecpar->nb_coded_side_data,
                                                        AV_PKT_DATA_DISPLAYMATRIX, sizeof(int32_t) * 9, 0);
-        if (sd) av_display_rotation_set(reinterpret_cast<int32_t*>(sd->data), -double(p.rotation));
+        // _set takes the angle with the opposite sign convention to _get (which our probe reads),
+        // so +rotation here round-trips to a clockwise display rotation of otation.
+        if (sd) av_display_rotation_set(reinterpret_cast<int32_t*>(sd->data), double(p.rotation));
     }
 
     if (p.audioCodec != AudioCodec::None) {

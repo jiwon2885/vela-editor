@@ -183,6 +183,7 @@ std::string projectToJson(const Project& p, const fs::path& projectFile) {
                           {"name", a.name},
                           {"path", a.path},
                           {"relativePath", rel},
+                          {"marked", json::array({a.marked.start, a.marked.duration})},
                           {"info", mediaInfoJson(a.info)}});
     }
     j["assets"] = std::move(assets);
@@ -227,6 +228,7 @@ IOResult projectFromJson(const std::string& text, Project& out, const fs::path& 
             a.path = ja.value("path", "");
             a.relativePath = ja.value("relativePath", "");
             a.info = mediaInfoFrom(ja.value("info", json::object()));
+            if (ja.contains("marked")) a.marked = {ja["marked"].at(0).get<Ticks>(), ja["marked"].at(1).get<Ticks>()};
             std::error_code ec;
             if (!fs::exists(pathFromUtf8(a.path), ec) && !a.relativePath.empty() && !baseDir.empty()) {
                 auto candidate = (baseDir / pathFromUtf8(a.relativePath)).lexically_normal();

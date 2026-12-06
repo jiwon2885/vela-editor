@@ -130,7 +130,7 @@ VideoDecoder* FrameRenderer::acquire(const Asset& asset, Ticks t) {
     }
     if (!best || (bestDist > 2 * kTicksPerSecond && pool_.size() < max_)) {
         auto dec = std::make_unique<VideoDecoder>();
-        if (!dec->open(asset.path)) return best ? best->decoder.get() : nullptr;
+        if (!dec->open(asset.path, nullptr, /*hardware=*/true)) return best ? best->decoder.get() : nullptr;
         if (pool_.size() >= max_) {
             auto lru = std::min_element(pool_.begin(), pool_.end(),
                                         [](const Entry& a, const Entry& b) { return a.lastUse < b.lastUse; });

@@ -4,6 +4,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/display.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
@@ -84,7 +85,58 @@ int threadCount() {
     return int(std::clamp(n, 1u, 8u));  // bounded: several decoders may run at once
 }
 
-AVCodecContext* openDecoder(AVFormatContext* fmt, int stream, std::string* error) {
+// ---- Hardware decoding ------------------------------------------------------------
+// One shared device per process (D3D11VA on Windows, VideoToolbox on macOS). FFmpeg
+// serialises access to the device internally. Disabled with VELA_HWDEC=0.
+AVHWDeviceType platformHwType() {
+#if defined(_WIN32)
+    return AV_HWDEVICE_TYPE_D3D11VA;
+#elif defined(__APPLE__)
+    return AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
+#else
+    return AV_HWDEVICE_TYPE_NONE;
+#endif
+}
+
+AVBufferRef* sharedHwDevice() {
+    static std::mutex m;
+    static AVBufferRef* device = nullptr;
+    static bool tried = false;
+    std::lock_guard l(m);
+    if (!tried) {
+        tried = true;
+        const char* env = std::getenv("VELA_HWDEC");
+        if (!(env && std::string(env) == "0") && platformHwType() != AV_HWDEVICE_TYPE_NONE)
+            if (av_hwdevice_ctx_create(&device, platformHwType(), nullptr, nullptr, 0) < 0) device = nullptr;
+    }
+    return device;
+}
+
+// Hardware pixel format this codec produces with the platform device, or NONE.
+AVPixelFormat hwFormatFor(const AVCodec* codec) {
+    for (int i = 0;; ++i) {
+        const AVCodecHWConfig* cfg = avcodec_get_hw_config(codec, i);
+        if (!cfg) return AV_PIX_FMT_NONE;
+        if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) && cfg->device_type == platformHwType())
+            return cfg->pix_fmt;
+    }
+}
+
+AVPixelFormat pickFormat(AVCodecContext* ctx, const AVPixelFormat* fmts) {
+    const auto wanted = AVPixelFormat(reinterpret_cast<intptr_t>(ctx->opaque));
+    for (const AVPixelFormat* p = fmts; *p != AV_PIX_FMT_NONE; ++p)
+        if (*p == wanted) return *p;
+    // Stream not supported by the hardware (profile, size, ...): decode in software.
+    for (const AVPixelFormat* p = fmts; *p != AV_PIX_FMT_NONE; ++p) {
+        const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(*p);
+        if (d && !(d->flags & AV_PIX_FMT_FLAG_HWACCEL)) return *p;
+    }
+    return fmts[0];
+}
+
+AVCodecContext* openDecoder(AVFormatContext* fmt, int stream, std::string* error, bool hardware = false,
+                            bool* usingHw = nullptr) {
+    if (usingHw) *usingHw = false;
     AVStream* st = fmt->streams[stream];
     const AVCodec* codec = avcodec_find_decoder(st->codecpar->codec_id);
     if (!codec) {
@@ -96,6 +148,16 @@ AVCodecContext* openDecoder(AVFormatContext* fmt, int stream, std::string* error
     if (avcodec_parameters_to_context(ctx, st->codecpar) < 0) {
         avcodec_free_context(&ctx);
         return nullptr;
+    }
+    if (hardware && st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+        AVPixelFormat hwFmt = hwFormatFor(codec);
+        AVBufferRef* dev = hwFmt != AV_PIX_FMT_NONE ? sharedHwDevice() : nullptr;
+        if (dev) {
+            ctx->hw_device_ctx = av_buffer_ref(dev);
+            ctx->opaque = reinterpret_cast<void*>(intptr_t(hwFmt));
+            ctx->get_format = pickFormat;
+            if (usingHw) *usingHw = true;
+        }
     }
     ctx->pkt_timebase = st->time_base;
     ctx->thread_count = threadCount();
@@ -264,7 +326,7 @@ VideoDecoder::~VideoDecoder() {
 
 bool VideoDecoder::isOpen() const { return dec_ != nullptr; }
 
-bool VideoDecoder::open(const std::string& path, std::string* error) {
+bool VideoDecoder::open(const std::string& path, std::string* error, bool hardware) {
     initMediaLibrary();
     auto pr = probeMedia(path);
     if (!pr.ok) {
@@ -279,7 +341,8 @@ bool VideoDecoder::open(const std::string& path, std::string* error) {
     if (openInput(path, &fmt_, error) < 0) return false;
     stream_ = findStream(fmt_, AVMEDIA_TYPE_VIDEO);
     origin_ = mediaTimeOrigin(fmt_);
-    dec_ = openDecoder(fmt_, stream_, error);
+    dec_ = openDecoder(fmt_, stream_, error, hardware, &hw_);
+    if (!dec_ && hardware) dec_ = openDecoder(fmt_, stream_, error, false, &hw_);  // HW refused: software
     if (!dec_) return false;
     pkt_ = av_packet_alloc();
     // Containers with coarse time bases (Matroska: 1 ms) round frame times; compare with
@@ -319,6 +382,20 @@ AVFrame* VideoDecoder::decodeNext() {
         return nullptr;
     }
     ++decoded_;
+    const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(AVPixelFormat(f->format));
+    if (d && (d->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
+        // Download the GPU surface (NV12/P010) for the CPU compositor. Zero-copy GPU
+        // compositing replaces this step in Phase 2.
+        AVFrame* sw = av_frame_alloc();
+        if (av_hwframe_transfer_data(sw, f, 0) < 0 || av_frame_copy_props(sw, f) < 0) {
+            av_frame_free(&sw);
+            av_frame_free(&f);
+            eof_ = true;
+            return nullptr;
+        }
+        av_frame_free(&f);
+        return sw;
+    }
     return f;
 }
 

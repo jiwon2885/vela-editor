@@ -49,6 +49,10 @@ public:
     // After loading an autosave: point at the original file (may be empty) and mark unsaved.
     void adoptRecovered(const QString& originalPath);
 
+    // Points an asset at a different file (missing/moved media). The new file must be
+    // compatible: same kinds of streams and at least as long as the clips that use it.
+    bool relinkAsset(ObjectId id, const QString& path, QString* error);
+
     // Imports media files; returns ids of new assets. Errors are collected per file.
     std::vector<ObjectId> importFiles(const QStringList& paths, QStringList* errors);
 
@@ -72,6 +76,12 @@ public:
     void setSequenceFormat(const VideoFormat& f);
     MediaLimits limitsFor(const Clip& c) const;
 
+    // Timeline range selection (I/O marks); duration 0 = none.
+    TimeRange timelineRange() const { return range_; }
+    void setTimelineRange(TimeRange r);
+    // Browser In/Out on an asset (source time); duration 0 = whole clip. Not an undo step.
+    void setAssetRange(ObjectId asset, TimeRange r);
+
     // Selection (clip ids) lives here so all views agree.
     const std::set<ObjectId>& selection() const { return selection_; }
     void setSelection(std::set<ObjectId> ids);
@@ -79,8 +89,10 @@ public:
 signals:
     void changed();            // model content changed
     void selectionChanged();
+    void rangeChanged();
     void fileStateChanged();   // path or dirty flag changed
     void assetsChanged();
+    void mediaRelinked();  // cached thumbnails/waveforms are stale
 
 private:
     void touch(bool markDirty = true);
@@ -92,6 +104,7 @@ private:
     QString filePath_;
     bool dirty_ = false;
     std::set<ObjectId> selection_;
+    TimeRange range_{0, 0};
     std::unique_ptr<Sequence> gesture_;
     SnapshotPtr snapshot_;
     uint64_t projectEpoch_ = 0;

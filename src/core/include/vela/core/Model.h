@@ -49,6 +49,7 @@ struct Asset {
     std::string relativePath;  // relative to the project file, if resolvable
     MediaInfo info;
     bool online = true;        // false if the file is missing (needs relink)
+    TimeRange marked{0, 0};    // browser In/Out in source time (duration 0 = whole clip)
 };
 
 enum class ClipKind { Media, Gap, Storyline };

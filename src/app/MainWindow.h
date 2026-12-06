@@ -61,6 +61,10 @@ private:
     Ticks editTime() const;  // skimmer if active, else playhead
     void report(const EditResult& r);
     void applyPreviewQuality();
+    void showSource(ObjectId asset);  // viewer shows a browser clip (I/O mark its range)
+    void showTimeline();
+    void markIn(bool in);
+    void markClipRange();
 
     Document* doc_;
     PlaybackEngine* playback_;
@@ -81,8 +85,11 @@ private:
     QAction* selectToolAct_ = nullptr;
     QAction* trimToolAct_ = nullptr;
     QAction* bladeToolAct_ = nullptr;
+    QAction* rangeToolAct_ = nullptr;
     QSize viewerPixels_{960, 540};
     QString autosaveId_;
+    ObjectId sourceAsset_ = 0;  // non-zero while the viewer shows a browser clip
+    Ticks timelinePos_ = 0;    // playhead to restore when returning to the timeline
 };
 
 }  // namespace vela

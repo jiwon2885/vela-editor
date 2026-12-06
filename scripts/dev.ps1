@@ -44,6 +44,14 @@ function Import-MsvcEnv {
     cmd /c "`"$vcvars`" >nul && set" | ForEach-Object {
         if ($_ -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($matches[1], $matches[2]) }
     }
+    # vcvars points VCPKG_ROOT at Visual Studio's bundled vcpkg: restore ours (pinned baseline).
+    $env:VCPKG_ROOT = $VcpkgRoot
+    # Prefer the standalone CMake/Ninja (newer than VS's bundled copies) even if PATH is stale.
+    $ninja = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Ninja-build.Ninja*" -Filter ninja.exe -Recurse -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    $extra = @("$env:ProgramFiles\CMake\bin")
+    if ($ninja) { $extra += $ninja.DirectoryName }
+    $env:PATH = ($extra -join ';') + ";$env:PATH"
 }
 
 $binDir = Join-Path $BuildRoot $Preset
@@ -54,6 +62,7 @@ $env:PATH = "$QtDir\bin;$env:PATH"
 function Invoke-Configure {
     Import-MsvcEnv
     cmake -S $SourceDir -B $binDir --preset $Preset `
+        "-DCMAKE_TOOLCHAIN_FILE=$VcpkgRoot\scripts\buildsystems\vcpkg.cmake" `
         "-DCMAKE_PREFIX_PATH=$QtDir" `
         "-DVCPKG_INSTALLED_DIR=$BuildRoot\vcpkg_installed" `
         "-DVCPKG_TARGET_TRIPLET=$Triplet"

@@ -8,7 +8,11 @@
 #include <QComboBox>
 #include <QDrag>
 #include <QHBoxLayout>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QLineEdit>
+#include <QMenu>
+#include <QMessageBox>
 #include <QListWidget>
 #include <QMimeData>
 #include <QPainter>
@@ -96,6 +100,27 @@ MediaBrowser::MediaBrowser(Document* doc, QWidget* parent) : QWidget(parent), do
     connect(search_, &QLineEdit::textChanged, this, &MediaBrowser::rebuild);
     connect(sort_, &QComboBox::currentIndexChanged, this, &MediaBrowser::rebuild);
     connect(doc_, &Document::assetsChanged, this, &MediaBrowser::rebuild);
+    connect(doc_, &Document::mediaRelinked, this, [this] { thumbs_.clear(); });
+    list_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(list_, &QListWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
+        QListWidgetItem* it = list_->itemAt(pos);
+        if (!it) return;
+        ObjectId id = it->data(kRoleAssetId).toULongLong();
+        const Asset* a = doc_->project().findAsset(id);
+        if (!a) return;
+        QMenu menu(this);
+        QAction* open = menu.addAction(tr("Open in Viewer"));
+        QAction* relink = menu.addAction(a->online ? tr("Relink File…") : tr("Relink Missing File…"));
+        QAction* chosen = menu.exec(list_->viewport()->mapToGlobal(pos));
+        if (chosen == open) emit assetActivated(id);
+        if (chosen == relink) {
+            QString f = QFileDialog::getOpenFileName(this, tr("Relink %1").arg(QString::fromStdString(a->name)),
+                                                     QFileInfo(QString::fromStdString(a->path)).absolutePath());
+            if (f.isEmpty()) return;
+            QString err;
+            if (!doc_->relinkAsset(id, f, &err)) QMessageBox::warning(this, tr("Relink"), err);
+        }
+    });
     connect(list_, &QListWidget::itemDoubleClicked, this,
             [this](QListWidgetItem* it) { emit assetActivated(it->data(kRoleAssetId).toULongLong()); });
     rebuild();

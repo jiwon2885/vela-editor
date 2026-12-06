@@ -52,6 +52,7 @@ TimelineWidget::TimelineWidget(Document* doc, QWidget* parent) : QWidget(parent)
         update();
     });
     connect(doc_, &Document::selectionChanged, this, qOverload<>(&QWidget::update));
+    connect(doc_, &Document::rangeChanged, this, qOverload<>(&QWidget::update));
     computeLaneExtents();
 }
 
@@ -321,6 +322,16 @@ void TimelineWidget::paintEvent(QPaintEvent*) {
         p.setRenderHint(QPainter::Antialiasing, false);
     }
 
+    // Range selection (I/O or Range tool)
+    if (TimeRange rs = doc_->timelineRange(); rs.duration > 0) {
+        double x0 = xOf(rs.start), x1 = xOf(rs.end());
+        QRectF band(x0, kRulerH, x1 - x0, height() - kScrollH - kRulerH);
+        p.fillRect(band, QColor(242, 170, 60, 38));
+        p.setPen(QPen(theme::selection(), 1.5));
+        p.drawLine(QPointF(x0, 0), QPointF(x0, height() - kScrollH));
+        p.drawLine(QPointF(x1, 0), QPointF(x1, height() - kScrollH));
+        p.fillRect(QRectF(x0, kRulerH - 5, x1 - x0, 4), theme::selection());
+    }
     // Drop indicator
     if (dropActive_) {
         double x = xOf(dropTime_);
@@ -374,6 +385,12 @@ void TimelineWidget::mousePressEvent(QMouseEvent* e) {
     if (pos.y() < kRulerH) {
         drag_ = Drag::Scrub;
         emit seekRequested(frameSnap(timeAt(pos.x())));
+        return;
+    }
+    if (tool_ == EditTool::Range) {
+        drag_ = Drag::RangeSelect;
+        pressTime_ = frameSnap(timeAt(pos.x()));
+        doc_->setTimelineRange({pressTime_, 0});
         return;
     }
     auto hit = hitTest(pos);
@@ -436,6 +453,12 @@ void TimelineWidget::mouseMoveEvent(QMouseEvent* e) {
     }
     if (drag_ == Drag::Scrub) {
         emit seekRequested(frameSnap(timeAt(pos.x())));
+        return;
+    }
+    if (drag_ == Drag::RangeSelect) {
+        Ticks t = snapTime(timeAt(pos.x()), 0);
+        doc_->setTimelineRange({std::min(pressTime_, t), std::abs(t - pressTime_)});
+        update();
         return;
     }
     if (drag_ == Drag::Pending) {

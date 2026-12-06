@@ -51,6 +51,7 @@ void Document::newProject() {
     ensureSequence();
     history_.clear();
     selection_.clear();
+    range_ = {0, 0};
     gesture_.reset();
     filePath_.clear();
     dirty_ = false;
@@ -72,6 +73,7 @@ bool Document::open(const QString& path, QString* error) {
     ensureSequence();
     history_.clear();
     selection_.clear();
+    range_ = {0, 0};
     gesture_.reset();
     filePath_ = path;
     dirty_ = false;
@@ -113,6 +115,38 @@ void Document::adoptRecovered(const QString& originalPath) {
     filePath_ = originalPath;
     dirty_ = true;
     emit fileStateChanged();
+}
+
+bool Document::relinkAsset(ObjectId id, const QString& path, QString* error) {
+    auto it = project_.assets.find(id);
+    if (it == project_.assets.end()) return false;
+    auto r = probeMedia(QFileInfo(path).absoluteFilePath().toStdString());
+    if (!r.ok) {
+        if (error) *error = QString::fromStdString(r.error);
+        return false;
+    }
+    const MediaInfo& old = it->second.info;
+    if (r.info.hasVideo != old.hasVideo || r.info.hasAudio != old.hasAudio) {
+        if (error) *error = tr("The file has different streams (video/audio) than the original.");
+        return false;
+    }
+    // Every clip using this asset must still fit inside the new media.
+    Ticks needed = 0;
+    for (const auto& seq : project_.sequences)
+        for (const auto& pc : layoutSequence(seq))
+            if (pc.clip->assetId == id) needed = std::max(needed, pc.clip->end());
+    if (!r.info.isStill && r.info.duration + r.info.frameRate.frameDuration() < needed) {
+        if (error) *error = tr("The file is shorter than the clips that use it.");
+        return false;
+    }
+    it->second.path = QFileInfo(path).absoluteFilePath().toStdString();
+    it->second.info = r.info;
+    it->second.online = true;
+    ++projectEpoch_;  // decoders keyed by asset id must reopen the new file
+    touch();
+    emit mediaRelinked();
+    emit assetsChanged();
+    return true;
 }
 
 std::vector<ObjectId> Document::importFiles(const QStringList& paths, QStringList* errors) {
@@ -229,6 +263,21 @@ void Document::setSequenceFormat(const VideoFormat& f) {
     history_.push(sequence(), "Sequence Settings");
     sequence().format = f;
     touch();
+}
+
+void Document::setTimelineRange(TimeRange r) {
+    if (r.duration < 0) r = {r.start + r.duration, -r.duration};
+    if (r == range_) return;
+    range_ = r;
+    emit rangeChanged();
+}
+
+void Document::setAssetRange(ObjectId asset, TimeRange r) {
+    auto it = project_.assets.find(asset);
+    if (it == project_.assets.end() || it->second.marked == r) return;
+    it->second.marked = r;
+    touch();
+    emit assetsChanged();
 }
 
 void Document::setSelection(std::set<ObjectId> ids) {
