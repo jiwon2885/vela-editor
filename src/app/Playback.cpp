@@ -161,8 +161,11 @@ void PlaybackEngine::play() {
         Ticks end = sequenceDuration(seq);
         if (end <= 0) return;
         const FrameRate r = seq.format.frameRate;
-        if (position_ >= end - r.frameDuration()) position_ = 0;  // play again from the start
+        if (rate_ > 0 && position_ >= end - r.frameDuration()) position_ = 0;  // play again from the start
+        if (rate_ < 0 && position_ <= 0) position_ = r.floorToFrame(end - 1);  // reverse from the end
         playStart_ = position_;
+        direction_ = rate_ < 0 ? -1 : 1;
+        renderExhausted_ = false;
         playStartIndex_ = r.ticksToFrame(position_);
         nextRenderIndex_ = playStartIndex_;
         queue_.clear();
@@ -173,12 +176,43 @@ void PlaybackEngine::play() {
         playing_ = true;
         dropped_ = 0;
     }
-    startAudio(playStart_);
+    if (rate_ == 1.0) startAudio(playStart_);  // other speeds play silently (pitch-corrected scrub audio: later)
     wallClock_.start();
     cv_.notify_all();
     tick_.start();
     emit playingChanged(true);
 }
+
+void PlaybackEngine::setRate(double rate) {
+    if (rate == 0) return pause();
+    bool was = playing_;
+    if (was) pause();
+    rate_ = rate;
+    play();
+    emit rateChanged(rate_);
+}
+
+void PlaybackEngine::shuttle(int direction) {
+    // J/L: start at 1x; pressing the same key again doubles the speed (up to 32x);
+    // the opposite key reverses at 1x.
+    double next = direction > 0 ? 1.0 : -1.0;
+    if (playing_ && ((rate_ > 0) == (direction > 0))) next = std::clamp(rate_ * 2.0, -32.0, 32.0);
+    setRate(next);
+}
+
+void PlaybackEngine::preview(Ticks t) {
+    if (playing_) return;
+    {
+        std::lock_guard l(mutex_);
+        if (snapshot_) t = snapshot_->sequence().format.frameRate.floorToFrame(std::max<Ticks>(0, t));
+        scrubTime_ = t;
+        scrubPending_ = true;
+        ++generation_;
+    }
+    cv_.notify_all();
+}
+
+void PlaybackEngine::endPreview() { preview(position_); }
 
 void PlaybackEngine::pause() {
     if (!playing_) return;
@@ -250,7 +284,7 @@ Ticks PlaybackEngine::clockNow() const {
         int64_t heard = std::max<int64_t>(0, ring_->consumedFrames() - queuedFrames);
         return playStart_ + samplesToTicks(heard, kRate);
     }
-    return playStart_ + Ticks(wallClock_.nsecsElapsed()) * 7056 / 10000;
+    return playStart_ + Ticks(double(wallClock_.nsecsElapsed()) * 0.7056 * rate_);
 }
 
 void PlaybackEngine::onTick() {
@@ -263,7 +297,7 @@ void PlaybackEngine::onTick() {
         std::lock_guard l(mutex_);
         if (!snapshot_) return;
         end = sequenceDuration(snapshot_->sequence());
-        while (!queue_.empty() && queue_.front().time <= now) {
+        while (!queue_.empty() && (direction_ > 0 ? queue_.front().time <= now : queue_.front().time >= now)) {
             if (show.index >= 0) ++dropped_;
             show = std::move(queue_.front());
             queue_.pop_front();
@@ -271,11 +305,14 @@ void PlaybackEngine::onTick() {
     }
     cv_.notify_all();
     if (show.index >= 0) emit frameReady(show.image, show.time);
-    position_ = std::min(now, end);
+    position_ = std::clamp<Ticks>(now, 0, end);
     emit positionChanged(position_);
-    if (now >= end) {
+    if (direction_ > 0 && now >= end) {
         pause();
         seek(end > 0 && snapshot_ ? snapshot_->sequence().format.frameRate.floorToFrame(end - 1) : 0);
+    } else if (direction_ < 0 && now <= 0) {
+        pause();
+        seek(0);
     }
 }
 
@@ -292,7 +329,7 @@ void PlaybackEngine::videoLoop() {
     };
     while (true) {
         std::unique_lock l(mutex_);
-        cv_.wait(l, [&] { return quit_ || scrubPending_ || (playing_ && queue_.size() < kMaxQueue && snapshot_); });
+        cv_.wait(l, [&] { return quit_ || scrubPending_ || (playing_ && !renderExhausted_ && queue_.size() < kMaxQueue && snapshot_); });
         if (quit_) return;
         SnapshotPtr snap = snapshot_;
         int w = previewW_, h = previewH_;
@@ -323,13 +360,19 @@ void PlaybackEngine::videoLoop() {
         if (playing_) {
             // Never render frames whose time has already passed: skip ahead to the clock
             // so that slow rendering drops frames instead of drifting behind the audio.
+            const int dir = direction_;
             int64_t due = seq.format.frameRate.ticksToFrame(clockShared_.load());
-            if (nextRenderIndex_ < due) {
-                dropped_ += int(due - nextRenderIndex_);
+            if ((dir > 0 && nextRenderIndex_ < due) || (dir < 0 && nextRenderIndex_ > due)) {
+                dropped_ += int(std::abs(due - nextRenderIndex_));
                 nextRenderIndex_ = due;
             }
-            int64_t idx = nextRenderIndex_++;
+            int64_t idx = nextRenderIndex_;
+            nextRenderIndex_ += dir;
             Ticks t = seq.format.frameRate.frameToTicks(idx);
+            if (idx < 0 || t >= sequenceDuration(seq)) {  // ran off either end: wait for onTick to stop
+                renderExhausted_ = true;
+                continue;
+            }
             l.unlock();
             QImage q = renderSafe(*snap, t, rw, rh);
             l.lock();

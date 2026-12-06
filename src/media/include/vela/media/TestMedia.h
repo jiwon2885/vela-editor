@@ -26,6 +26,7 @@ struct TestPattern {
     VideoCodec codec = VideoCodec::MPEG4;
     AudioCodec audioCodec = AudioCodec::AAC;
     int colorSeed = 0;   // distinguishes several generated clips visually
+    int rotation = 0;    // display rotation metadata (clockwise degrees)
 };
 
 Image makePatternFrame(const TestPattern& p, int64_t index);

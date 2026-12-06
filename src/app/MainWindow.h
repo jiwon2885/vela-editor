@@ -17,6 +17,7 @@ class ViewerWidget;
 class TimelineWidget;
 class MediaBrowser;
 class Inspector;
+class MediaCache;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -57,6 +58,7 @@ private:
     void stepFrames(int frames);
     void jumpEdit(int dir);
     ObjectId clipUnderPlayhead() const;
+    Ticks editTime() const;  // skimmer if active, else playhead
     void report(const EditResult& r);
     void applyPreviewQuality();
 
@@ -66,6 +68,7 @@ private:
     TimelineWidget* timeline_;
     MediaBrowser* browser_;
     Inspector* inspector_;
+    MediaCache* cache_;
     QSplitter* vsplit_ = nullptr;
     QSplitter* hsplit_ = nullptr;
     QLabel* timecode_ = nullptr;

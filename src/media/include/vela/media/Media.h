@@ -46,6 +46,8 @@ struct ProbeResult {
     MediaInfo info;
 };
 ProbeResult probeMedia(const std::string& utf8Path);
+// Rotates an image clockwise by 0/90/180/270 degrees.
+Image rotateClockwise(const Image& src, int degrees);
 
 // Initialise FFmpeg logging once (quiet by default). Safe to call repeatedly.
 void initMediaLibrary();

@@ -292,6 +292,24 @@ TEST_CASE("Blade All cuts connected clips too") {
     CHECK(f.tl.validate().empty());
 }
 
+TEST_CASE("Blade All also cuts clips inside connected storylines (B-017)") {
+    Fixture f;
+    Clip story;
+    story.id = f.project.allocateId();
+    story.kind = ClipKind::Storyline;
+    story.spine.push_back(f.tl.makeMediaClip(f.project.assets[f.assetId], F(0), F(20)));
+    story.spine.push_back(f.tl.makeMediaClip(f.project.assets[f.assetId], F(100), F(20)));
+    story.duration = F(40);
+    ObjectId sid = story.id;
+    REQUIRE(f.tl.connect(story, F(20), 2));  // 20..60, lane 2
+    REQUIRE(f.tl.bladeAll(F(30)));
+    auto pc = f.tl.find(sid);
+    REQUIRE(pc);
+    CHECK(pc->clip->spine.size() == 3);
+    CHECK(pc->range == TimeRange{F(20), F(40)});
+    CHECK(f.tl.validate().empty());
+}
+
 TEST_CASE("Blade tool on a connected clip splits it in place") {
     Fixture f;
     REQUIRE(f.tl.bladeClip(f.X, F(130)));

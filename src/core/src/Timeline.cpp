@@ -354,29 +354,20 @@ EditResult Timeline::blade(Ticks at) {
 EditResult Timeline::bladeAll(Ticks at) {
     at = seq_.format.frameRate.roundToFrame(at);
     bool any = false;
-    // Split connected clips that straddle `at`: detach, split, re-attach both halves.
-    std::vector<std::pair<ObjectId, Ticks>> targets;  // copy ids first: erasing invalidates layout pointers
-    for (const auto& pc : layout()) {
-        if (pc.depth != 1 || pc.clip->isStoryline()) continue;
-        if (pc.range.start < at && at < pc.range.end()) targets.emplace_back(pc.clip->id, pc.range.start);
-    }
-    std::vector<std::pair<Clip, Ticks>> halves;
-    for (auto [id, absStart] : targets) {
-        auto loc = locate(id);
-        if (!loc) continue;
-        Clip original = (*loc->container)[loc->index];
-        loc->container->erase(loc->container->begin() + std::ptrdiff_t(loc->index));
-        auto [l, r] = splitClip(original, original.start + (at - absStart));
-        halves.emplace_back(std::move(l), absStart);
-        halves.emplace_back(std::move(r), at);
-        any = true;
-    }
+    // Cut every non-primary clip (connected clips and clips inside connected storylines)
+    // that straddles t. Ids are collected first: edits invalidate layout pointers.
+    std::vector<ObjectId> targets;
+    for (const auto& pc : layout())
+        if (pc.depth > 0 && !pc.clip->isStoryline() && pc.range.start < at && at < pc.range.end())
+            targets.push_back(pc.clip->id);
+    for (ObjectId id : targets) any = bladeClip(id, at).ok || any;
+    // Then the primary storyline. Splitting a primary clip keeps each connected half on the
+    // parent half that contains its anchor, so positions are unchanged.
     int idx = primaryIndexAt(at);
     if (idx >= 0 && positionOfPrimary(size_t(idx)) != at) {
         splitPrimaryAt(at);
         any = true;
     }
-    for (auto& [c, t] : halves) attachAt(std::move(c), t, false);
     if (!any) return EditResult::fail("Nothing to cut at this position");
     return {};
 }

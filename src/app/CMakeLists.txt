@@ -12,6 +12,7 @@ qt_add_executable(Vela WIN32 MACOSX_BUNDLE
     Inspector.cpp Inspector.h
     ExportDialog.cpp ExportDialog.h
     Theme.cpp Theme.h
+    MediaCache.cpp MediaCache.h
 )
 target_compile_definitions(Vela PRIVATE VELA_VERSION="${PROJECT_VERSION}")
 target_link_libraries(Vela PRIVATE vela_media Qt6::Widgets Qt6::Multimedia)

@@ -298,6 +298,46 @@ TEST_CASE("large clip scale renders with bounded memory and correct content") {
     CHECK(rgb[0] > 200);
 }
 
+TEST_CASE("display rotation metadata is applied (phone video, T1-ROT)") {
+    for (int rot : {90, 180, 270}) {
+        INFO("rotation " << rot);
+        auto path = pathToUtf8(workDir() / ("rot" + std::to_string(rot) + ".mp4"));
+        TestPattern p;
+        p.width = 320;
+        p.height = 180;
+        p.frames = 10;
+        p.rotation = rot;
+        p.audio = false;
+        REQUIRE(generateTestMedia(path, p));
+        auto pr = probeMedia(path);
+        REQUIRE(pr.ok);
+        CHECK(pr.info.rotation == rot);
+        bool quarter = rot != 180;
+        CHECK(pr.info.width == (quarter ? 180 : 320));
+        CHECK(pr.info.height == (quarter ? 320 : 180));
+        VideoDecoder dec;
+        REQUIRE(dec.open(path));
+        auto img = dec.frameAt(pr.info.frameRate.frameToTicks(7));
+        REQUIRE(img);
+        CHECK(img->width == pr.info.width);
+        CHECK(img->height == pr.info.height);
+        // Undo the display rotation: the frame code must read back.
+        CHECK(readFrameCode(rotateClockwise(*img, 360 - rot)) == 7);
+    }
+}
+
+TEST_CASE("MPEG-4 at 119.88 fps fails with a clear message (B-018)") {
+    WriterParams p;
+    p.width = 320;
+    p.height = 180;
+    p.frameRate = FrameRate(120000, 1001);
+    p.codec = VideoCodec::MPEG4;
+    MediaWriter w;
+    std::string err;
+    CHECK_FALSE(w.open(pathToUtf8(workDir() / "hfr.mp4"), p, &err));
+    CHECK(err.find("cannot represent") != std::string::npos);
+}
+
 TEST_CASE("H.264 export via platform encoder (skipped when none is available)") {
     auto encs = availableEncoders(VideoCodec::H264, 320, 180);
     if (encs.empty()) {

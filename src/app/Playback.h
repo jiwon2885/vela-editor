@@ -43,7 +43,18 @@ public:
     void seek(Ticks t);  // stops playback if needed is NOT implied; keeps state
     void play();
     void pause();
-    void togglePlay() { isPlaying() ? pause() : play(); }
+    void togglePlay() {
+        if (isPlaying()) return pause();
+        rate_ = 1.0;
+        play();
+    }
+    // Playback speed: 1 = normal with audio; other values (incl. negative = reverse) are silent.
+    void setRate(double rate);
+    void shuttle(int direction);  // J (-1) / L (+1) semantics
+    double rate() const { return rate_; }
+    // Skimming: show the frame at t without moving the playhead; endPreview() restores it.
+    void preview(Ticks t);
+    void endPreview();
     bool isPlaying() const { return playing_; }
     Ticks position() const { return position_; }
     int droppedFrames() const { return dropped_; }
@@ -53,6 +64,7 @@ signals:
     void frameReady(const QImage& image, qint64 time);
     void positionChanged(qint64 time);
     void playingChanged(bool playing);
+    void rateChanged(double rate);
 
 private:
     struct Frame {
@@ -93,6 +105,9 @@ private:
     QTimer tick_;
     QElapsedTimer wallClock_;
     std::atomic<bool> playing_{false};
+    double rate_ = 1.0;
+    std::atomic<int> direction_{1};
+    bool renderExhausted_ = false;  // guarded by mutex_
     Ticks playStart_ = 0;
     Ticks position_ = 0;
     std::atomic<int> dropped_{0};

@@ -1,5 +1,6 @@
 #include "TimelineWidget.h"
 
+#include "MediaCache.h"
 #include "Theme.h"
 
 #include <QDragEnterEvent>
@@ -291,6 +292,7 @@ void TimelineWidget::paintEvent(QPaintEvent*) {
         p.setPen(QPen(selected ? theme::selection() : fill.lighter(140), selected ? 2.0 : 1.0));
         p.drawPath(path);
         p.setRenderHint(QPainter::Antialiasing, false);
+        if (a && !c.isGap() && r.height() > 30) paintClipContents(p, pc, body, *a);
         if (r.width() > 24) {
             p.setPen(c.isGap() ? theme::textDim() : theme::clipText());
             QString name = c.isGap() ? tr("Gap") : QString::fromStdString(c.name);
@@ -332,10 +334,11 @@ void TimelineWidget::paintEvent(QPaintEvent*) {
         double x = xOf(snapLine_);
         p.drawLine(QPointF(x, kRulerH), QPointF(x, height() - kScrollH));
     }
-    // Skim position hint in the ruler (time under the pointer).
+    // Skimmer: full-height line while skimming, ruler tick otherwise.
     if (hoverX_ >= 0 && drag_ == Drag::None) {
         p.setPen(QPen(theme::skimmer(), 1));
-        p.drawLine(QPointF(hoverX_, 0), QPointF(hoverX_, kRulerH));
+        double sx = skimTime_ >= 0 ? xOf(skimTime_) : hoverX_;
+        p.drawLine(QPointF(sx, 0), QPointF(sx, skimTime_ >= 0 ? height() - kScrollH : kRulerH));
     }
     // Playhead
     double px = xOf(playhead_);
@@ -420,6 +423,10 @@ void TimelineWidget::mouseMoveEvent(QMouseEvent* e) {
     QPointF pos = e->position();
     hoverX_ = pos.x();
     if (drag_ == Drag::None) {
+        if (skimming_ && pos.y() >= 0 && pos.y() < height() - kScrollH) {
+            skimTime_ = frameSnap(timeAt(pos.x()));
+            emit skimmed(skimTime_);
+        }
         auto hit = hitTest(pos);
         if (tool_ == EditTool::Blade) setCursor(Qt::CrossCursor);
         else if (hit && hit->part != Hit::Body) setCursor(Qt::SizeHorCursor);
@@ -533,6 +540,71 @@ void TimelineWidget::mouseDoubleClickEvent(QMouseEvent* e) { mousePressEvent(e);
 
 void TimelineWidget::leaveEvent(QEvent*) {
     hoverX_ = -1;
+    if (skimTime_ >= 0) {
+        skimTime_ = -1;
+        emit skimEnded();
+    }
+    update();
+}
+
+void TimelineWidget::setMediaCache(MediaCache* cache) {
+    cache_ = cache;
+    if (cache_) connect(cache_, &MediaCache::updated, this, qOverload<>(&QWidget::update));
+}
+
+void TimelineWidget::paintClipContents(QPainter& p, const PlacedClip& pc, const QRectF& body, const Asset& a) {
+    if (!cache_ || !a.online) return;
+    const Clip& c = *pc.clip;
+    const double secPerPx = 1.0 / pxPerSecond_;
+    QRectF visible = body.intersected(QRectF(0, 0, width(), height()));
+    if (visible.width() < 2) return;
+    p.save();
+    p.setClipRect(body.adjusted(1, 1, -1, -1));
+    const bool hasVideo = a.info.hasVideo, hasAudio = a.info.hasAudio;
+    const double top = body.top() + 16;  // below the name line
+    double waveH = hasAudio ? (hasVideo ? std::min(14.0, body.height() * 0.3) : body.bottom() - top - 2) : 0;
+    double stripH = hasVideo ? body.bottom() - top - waveH - 2 : 0;
+    // Filmstrip: tiles on a fixed grid from the clip start so they don't shimmer while scrolling.
+    if (hasVideo && stripH >= 10) {
+        int th = int(stripH);
+        double aspect = a.info.height > 0 ? double(a.info.width) / a.info.height : 16.0 / 9.0;
+        double tw = std::max(8.0, th * aspect);
+        int first = int(std::floor((visible.left() - body.left()) / tw));
+        for (int i = std::max(0, first); body.left() + i * tw < visible.right(); ++i) {
+            double x = body.left() + i * tw;
+            Ticks src = c.start + secondsToTicks((x - body.left()) * secPerPx);
+            QImage img = cache_->thumbnail(a, src, th);
+            QRectF tile(x, top, tw, th);
+            if (!img.isNull()) p.drawImage(tile, img);
+            else p.fillRect(tile.adjusted(1, 1, -1, -1), QColor(0, 0, 0, 40));
+        }
+    }
+    // Waveform: peak envelope scaled by the clip volume.
+    if (hasAudio && waveH >= 4) {
+        if (WaveformPtr wf = cache_->waveform(a)) {
+            double gain = std::pow(10.0, c.settings.volumeDb / 20.0);
+            double base = body.bottom() - 2, mid = base - waveH / 2;
+            p.setPen(QColor(150, 220, 175, 200));
+            for (int x = int(visible.left()); x < int(visible.right()); ++x) {
+                double t0 = ticksToSeconds(c.start) + (x - body.left()) * secPerPx;
+                size_t b0 = size_t(std::max(0.0, t0 * wf->bucketsPerSecond));
+                size_t b1 = std::max(b0 + 1, size_t(std::max(0.0, (t0 + secPerPx) * wf->bucketsPerSecond)));
+                float peak = 0;
+                for (size_t b = b0; b < b1 && b < wf->peaks.size(); ++b) peak = std::max(peak, wf->peaks[b]);
+                double amp = std::min(1.0, peak * gain) * waveH / 2;
+                p.drawLine(QPointF(x, mid - amp), QPointF(x, mid + amp));
+            }
+        }
+    }
+    p.restore();
+}
+
+void TimelineWidget::setSkimming(bool on) {
+    skimming_ = on;
+    if (!on && skimTime_ >= 0) {
+        skimTime_ = -1;
+        emit skimEnded();
+    }
     update();
 }
 

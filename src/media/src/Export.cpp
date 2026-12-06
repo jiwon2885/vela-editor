@@ -8,6 +8,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/display.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
@@ -116,6 +117,11 @@ AVCodecContext* openVideoEncoder(const std::string& name, const WriterParams& p,
     const AVCodec* codec = avcodec_find_encoder_by_name(name.c_str());
     if (!codec) {
         if (error) *error = name + ": not compiled in";
+        return nullptr;
+    }
+    if (p.codec == VideoCodec::MPEG4 && (p.frameRate.num > 65535 || p.frameRate.den > 65535)) {
+        // MPEG-4 Part 2 stores the time base in 16 bits (119.88 fps = 1001/120000 does not fit).
+        if (error) *error = "MPEG-4 Part 2 cannot represent " + p.frameRate.toString() + " fps; choose H.264, HEVC or ProRes";
         return nullptr;
     }
     AVCodecContext* ctx = avcodec_alloc_context3(codec);
@@ -244,6 +250,12 @@ bool MediaWriter::open(const std::string& path, const WriterParams& p, std::stri
     vst_->time_base = venc_->time_base;
     vst_->avg_frame_rate = venc_->framerate;
     if (p.codec == VideoCodec::HEVC) vst_->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');  // Apple players
+    if (p.rotation % 360 != 0) {  // display-matrix metadata (clockwise degrees, like phone cameras)
+        AVPacketSideData* sd = av_packet_side_data_new(&vst_->codecpar->coded_side_data,
+                                                       &vst_->codecpar->nb_coded_side_data,
+                                                       AV_PKT_DATA_DISPLAYMATRIX, sizeof(int32_t) * 9, 0);
+        if (sd) av_display_rotation_set(reinterpret_cast<int32_t*>(sd->data), -double(p.rotation));
+    }
 
     if (p.audioCodec != AudioCodec::None) {
         const char* aname = p.audioCodec == AudioCodec::AAC ? "aac" : "pcm_s16le";

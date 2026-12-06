@@ -111,6 +111,7 @@ bool generateTestMedia(const std::string& path, const TestPattern& p, std::strin
     wp.audioCodec = p.audio ? p.audioCodec : AudioCodec::None;
     wp.sampleRate = p.sampleRate;
     wp.channels = p.channels;
+    wp.rotation = p.rotation;
     MediaWriter w;
     if (!w.open(path, wp, error)) return false;
     int64_t samplesWritten = 0;

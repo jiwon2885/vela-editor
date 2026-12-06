@@ -21,7 +21,10 @@ param(
     [string]$BuildRoot = 'E:\dev\vela-build',
     [string]$QtDir = 'E:\dev\Qt\6.10.3\msvc2022_64',
     [string]$VcpkgRoot = 'E:\dev\vcpkg',
-    [string]$Preset = 'windows-release'
+    [string]$Preset = 'windows-release',
+    # Release-only dependencies halve the local FFmpeg build (the app is built RelWithDebInfo).
+    [string]$Triplet = 'x64-windows-release',
+    [int]$Jobs = 3   # caps parallel compiles to keep memory use moderate on 16 GB machines
 )
 $ErrorActionPreference = 'Stop'
 
@@ -45,27 +48,29 @@ function Import-MsvcEnv {
 
 $binDir = Join-Path $BuildRoot $Preset
 $env:VCPKG_ROOT = $VcpkgRoot
+$env:VCPKG_MAX_CONCURRENCY = "$Jobs"
 $env:PATH = "$QtDir\bin;$env:PATH"
 
 function Invoke-Configure {
     Import-MsvcEnv
     cmake -S $SourceDir -B $binDir --preset $Preset `
         "-DCMAKE_PREFIX_PATH=$QtDir" `
-        "-DVCPKG_INSTALLED_DIR=$BuildRoot\vcpkg_installed"
+        "-DVCPKG_INSTALLED_DIR=$BuildRoot\vcpkg_installed" `
+        "-DVCPKG_TARGET_TRIPLET=$Triplet"
     if ($LASTEXITCODE) { throw 'configure failed' }
 }
 
 function Invoke-Build {
     Import-MsvcEnv
     if (-not (Test-Path "$binDir\CMakeCache.txt")) { Invoke-Configure }
-    cmake --build $binDir
+    cmake --build $binDir --parallel $Jobs
     if ($LASTEXITCODE) { throw 'build failed' }
     # Make the app runnable from the build tree: Qt and FFmpeg DLLs next to the exe.
     $bin = Join-Path $binDir 'bin'
     if (Test-Path "$bin\Vela.exe") {
         & "$QtDir\bin\windeployqt.exe" --no-translations --no-compiler-runtime --no-opengl-sw "$bin\Vela.exe" | Out-Null
     }
-    Copy-Item "$BuildRoot\vcpkg_installed\x64-windows\bin\*.dll" $bin -Force
+    Copy-Item "$BuildRoot\vcpkg_installed\$Triplet\bin\*.dll" $bin -Force
 }
 
 switch ($Command) {

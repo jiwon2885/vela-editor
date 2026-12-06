@@ -9,6 +9,8 @@
 
 namespace vela {
 
+class MediaCache;
+
 enum class EditTool { Select, Trim, Blade };
 
 class TimelineWidget : public QWidget {
@@ -26,6 +28,12 @@ public:
     void zoomOut();
     void zoomToFit();
     void setFollowPlayhead(bool on) { follow_ = on; }
+    void setSkimming(bool on);
+    void setMediaCache(MediaCache* cache);
+    bool skimming() const { return skimming_; }
+    // Skimmer position while the pointer is over the timeline, else -1. Keyboard edits
+    // use the skimmer when present (FCP rule), otherwise the playhead.
+    Ticks skimTime() const { return skimTime_; }
 
     static constexpr const char* kAssetMime = "application/x-vela-asset-ids";
 
@@ -33,6 +41,8 @@ signals:
     void seekRequested(qint64 t);
     void statusMessage(const QString& msg);
     void toolChanged(EditTool t);
+    void skimmed(qint64 t);
+    void skimEnded();
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -63,6 +73,7 @@ private:
     int laneY(int lane) const;   // top of lane row
     int laneHeight(int lane) const;
     int laneAt(int y) const;
+    void paintClipContents(QPainter& p, const PlacedClip& pc, const QRectF& body, const Asset& a);
     QRectF clipRect(const PlacedClip& pc) const;
     std::optional<Hit> hitTest(QPointF p) const;
     void updateScrollRange();
@@ -71,6 +82,7 @@ private:
     void startGesture(Drag d, const Hit& h, QPointF pos);
 
     Document* doc_;
+    MediaCache* cache_ = nullptr;
     QScrollBar* hbar_;
     double pxPerSecond_ = 60.0;
     double scrollX_ = 0;
@@ -87,6 +99,8 @@ private:
     Ticks pressTime_ = 0;
     Ticks snapLine_ = -1;
     double hoverX_ = -1;
+    bool skimming_ = true;
+    Ticks skimTime_ = -1;
 
     // Drop preview from the media browser.
     bool dropActive_ = false;

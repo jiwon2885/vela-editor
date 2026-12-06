@@ -3,6 +3,7 @@
 #include "ExportDialog.h"
 #include "Inspector.h"
 #include "MediaBrowser.h"
+#include "MediaCache.h"
 #include "Playback.h"
 #include "Theme.h"
 #include "TimelineWidget.h"
@@ -70,6 +71,18 @@ MainWindow::MainWindow() {
             statusBar()->showMessage(tr("Playback dropped %1 frames").arg(playback_->droppedFrames()), 4000);
     });
     connect(timeline_, &TimelineWidget::seekRequested, playback_, [this](qint64 t) { playback_->seek(t); });
+    connect(timeline_, &TimelineWidget::skimmed, this, [this](qint64 t) {
+        if (playback_->isPlaying()) return;
+        playback_->preview(t);
+        updateTimecode(t);
+    });
+    connect(timeline_, &TimelineWidget::skimEnded, this, [this] {
+        playback_->endPreview();
+        updateTimecode(playback_->position());
+    });
+    connect(playback_, &PlaybackEngine::rateChanged, this, [this](double r) {
+        if (r != 1.0) statusBar()->showMessage(tr("Playback speed %1×").arg(r), 2000);
+    });
     connect(timeline_, &TimelineWidget::statusMessage, this, [this](const QString& m) { statusBar()->showMessage(m, 3000); });
     connect(viewer_, &ViewerWidget::resized, this, [this](QSize px) {
         viewerPixels_ = px;
@@ -99,6 +112,8 @@ void MainWindow::buildUi() {
     inspector_ = new Inspector(doc_);
     viewer_ = new ViewerWidget;
     timeline_ = new TimelineWidget(doc_);
+    cache_ = new MediaCache(this);
+    timeline_->setMediaCache(cache_);
 
     // Viewer + transport
     auto* viewerPanel = new QWidget;
@@ -227,16 +242,16 @@ void MainWindow::buildActions() {
     add(clip, tr("Connect"), QKeySequence(Qt::Key_Q), [this] { sourceEdit(2); });
     add(clip, tr("Overwrite"), QKeySequence(Qt::Key_D), [this] { sourceEdit(3); });
     add(clip, tr("Insert Gap"), QKeySequence("Alt+W"), [this] {
-        Ticks at = playback_->position();
+        Ticks at = editTime();
         report(doc_->edit(tr("Insert Gap"), [at](Timeline& t) { return t.insertGap(at, 3 * kTicksPerSecond); }));
     });
     clip->addSeparator();
     add(clip, tr("Blade"), QKeySequence("Ctrl+B"), [this] {
-        Ticks at = playback_->position();
+        Ticks at = editTime();
         report(doc_->edit(tr("Blade"), [at](Timeline& t) { return t.blade(at); }));
     });
     add(clip, tr("Blade All"), QKeySequence("Ctrl+Shift+B"), [this] {
-        Ticks at = playback_->position();
+        Ticks at = editTime();
         report(doc_->edit(tr("Blade All"), [at](Timeline& t) { return t.bladeAll(at); }));
     });
     add(clip, tr("Join Through Edit"), QKeySequence(), [this] {
@@ -253,13 +268,14 @@ void MainWindow::buildActions() {
     add(clip, tr("Nudge Right 10 Frames"), QKeySequence("Shift+."), [this] { nudge(10); });
     clip->addSeparator();
     add(clip, tr("Add Marker"), QKeySequence(Qt::Key_M), [this] {
-        Ticks at = playback_->position();
+        Ticks at = editTime();
         report(doc_->edit(tr("Add Marker"), [at](Timeline& t) { return t.addMarker(at, "Marker"); }));
     });
 
     QMenu* play = menuBar()->addMenu(tr("&Playback"));
     add(play, tr("Play/Pause"), QKeySequence(Qt::Key_Space), [this] { playback_->togglePlay(); });
-    add(play, tr("Play Forward"), QKeySequence(Qt::Key_L), [this] { playback_->play(); });
+    add(play, tr("Play Reverse (J: faster)"), QKeySequence(Qt::Key_J), [this] { playback_->shuttle(-1); });
+    add(play, tr("Play Forward (L: faster)"), QKeySequence(Qt::Key_L), [this] { playback_->shuttle(1); });
     add(play, tr("Stop"), QKeySequence(Qt::Key_K), [this] { playback_->pause(); });
     play->addSeparator();
     add(play, tr("Previous Frame"), QKeySequence(Qt::Key_Left), [this] { stepFrames(-1); });
@@ -280,6 +296,10 @@ void MainWindow::buildActions() {
     snapAct_ = add(view, tr("Snapping"), QKeySequence(Qt::Key_N), [this] { timeline_->setSnapping(snapAct_->isChecked()); });
     snapAct_->setCheckable(true);
     snapAct_->setChecked(true);
+    QAction* skimAct = add(view, tr("Skimming"), QKeySequence(Qt::Key_S), [] {});
+    skimAct->setCheckable(true);
+    skimAct->setChecked(true);
+    connect(skimAct, &QAction::toggled, timeline_, &TimelineWidget::setSkimming);
 
     QMenu* tools = menuBar()->addMenu(tr("&Tools"));
     auto* group = new QActionGroup(this);
@@ -365,6 +385,7 @@ void MainWindow::newProject() {
     if (!maybeSave()) return;
     playback_->pause();
     QFile::remove(autosavePath());
+    cache_->clear();
     doc_->newProject();
     playback_->seek(0);
 }
@@ -379,6 +400,7 @@ void MainWindow::openProject() {
 bool MainWindow::openFile(const QString& path) {
     playback_->pause();
     QString err;
+    cache_->clear();
     if (!doc_->open(path, &err)) {
         QMessageBox::critical(this, tr("Cannot Open Project"), err);
         return false;
@@ -567,9 +589,14 @@ void MainWindow::dropEvent(QDropEvent* e) {
 // Editing commands
 // ---------------------------------------------------------------------------------
 
+Ticks MainWindow::editTime() const {
+    Ticks s = timeline_->skimTime();
+    return s >= 0 ? s : playback_->position();
+}
+
 ObjectId MainWindow::clipUnderPlayhead() const {
     if (doc_->selection().size() == 1) return *doc_->selection().begin();
-    Ticks t = playback_->position();
+    Ticks t = editTime();
     ObjectId best = 0;
     int bestLane = INT32_MIN;
     for (const auto& pc : layoutSequence(doc_->sequence()))
@@ -587,7 +614,7 @@ void MainWindow::sourceEdit(int kind) {
         return;
     }
     static const char* labels[] = {"Append", "Insert", "Connect", "Overwrite"};
-    Ticks at = playback_->position();
+    Ticks at = editTime();
     Ticks endPos = at;
     report(doc_->edit(tr(labels[kind]), [&](Timeline& tl) -> EditResult {
         for (ObjectId aid : assets) {
@@ -628,7 +655,7 @@ void MainWindow::deleteSelection(int mode) {
 void MainWindow::trimToPlayhead(bool start) {
     ObjectId id = clipUnderPlayhead();
     if (!id) return;
-    Ticks t = playback_->position();
+    Ticks t = editTime();
     report(doc_->edit(start ? tr("Trim Start") : tr("Trim End"), [&](Timeline& tl) -> EditResult {
         auto pc = tl.find(id);
         if (!pc || !pc->range.contains(t)) return EditResult::fail("The playhead must be inside the clip");

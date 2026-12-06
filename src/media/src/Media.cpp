@@ -218,6 +218,7 @@ ProbeResult probeMedia(const std::string& path) {
             if (!std::isnan(rot)) m.rotation = int(std::lround(-rot)) % 360;
             if (m.rotation < 0) m.rotation += 360;
         }
+        if (m.rotation == 90 || m.rotation == 270) std::swap(m.width, m.height);  // display orientation
         m.isStill = isStillFormat(fmt) || (st->nb_frames == 1 && fmt->duration <= 0);
         if (st->duration != AV_NOPTS_VALUE && st->duration > 0)
             dur = timebaseToTicks(st->duration, st->time_base.num, st->time_base.den);
@@ -366,11 +367,16 @@ ImagePtr VideoDecoder::convert(AVFrame* f, int maxW, int maxH) {
     double sar = (f->sample_aspect_ratio.num > 0 && f->sample_aspect_ratio.den > 0) ? av_q2d(f->sample_aspect_ratio)
                                                                                      : 1.0;
     double dispW = f->width * sar, dispH = f->height;
+    // Display rotation (phone video): fit the *rotated* picture into the requested box.
+    const int rot = info_.rotation;
+    const bool quarter = rot == 90 || rot == 270;
     double s = 1.0;
-    if (maxW > 0 && maxH > 0) s = std::min(double(maxW) / dispW, double(maxH) / dispH);
-    int w = std::max(2, int(std::lround(dispW * s)) & ~1);
+    if (maxW > 0 && maxH > 0)
+        s = quarter ? std::min(double(maxW) / dispH, double(maxH) / dispW) : std::min(double(maxW) / dispW, double(maxH) / dispH);
+    int w = std::max(2, int(std::lround(dispW * s)) & ~1);  // pre-rotation size
     int h = std::max(2, int(std::lround(dispH * s)) & ~1);
-    if (cachedImage_ && cachedPts_ == pts && cachedW_ == w && cachedH_ == h) return cachedImage_;
+    if (cachedImage_ && cachedPts_ == pts && cachedW_ == (quarter ? h : w) && cachedH_ == (quarter ? w : h))
+        return cachedImage_;
 
     sws_ = sws_getCachedContext(sws_, f->width, f->height, AVPixelFormat(f->format), w, h, AV_PIX_FMT_RGBA,
                                 SWS_BICUBIC, nullptr, nullptr, nullptr);
@@ -391,11 +397,34 @@ ImagePtr VideoDecoder::convert(AVFrame* f, int maxW, int maxH) {
     uint8_t* dst[4] = {img->pixels.data(), nullptr, nullptr, nullptr};
     int dstStride[4] = {w * 4, 0, 0, 0};
     sws_scale(sws_, f->data, f->linesize, 0, f->height, dst, dstStride);
+    if (rot != 0) img = std::make_shared<Image>(rotateClockwise(*img, rot));
     cachedImage_ = img;
     cachedPts_ = pts;
-    cachedW_ = w;
-    cachedH_ = h;
+    cachedW_ = img->width;
+    cachedH_ = img->height;
     return img;
+}
+
+Image rotateClockwise(const Image& src, int degrees) {
+    degrees = ((degrees % 360) + 360) % 360;
+    if (degrees == 0) return src;
+    const bool quarter = degrees == 90 || degrees == 270;
+    Image out(quarter ? src.height : src.width, quarter ? src.width : src.height);
+    out.pts = src.pts;
+    out.hasAlpha = src.hasAlpha;
+    const auto* in = reinterpret_cast<const uint32_t*>(src.pixels.data());
+    auto* o = reinterpret_cast<uint32_t*>(out.pixels.data());
+    const int W = src.width, H = src.height;
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            uint32_t px = in[size_t(y) * W + x];
+            int nx, ny;
+            if (degrees == 90) { nx = H - 1 - y; ny = x; }
+            else if (degrees == 180) { nx = W - 1 - x; ny = H - 1 - y; }
+            else { nx = y; ny = W - 1 - x; }  // 270
+            o[size_t(ny) * out.width + nx] = px;
+        }
+    return out;
 }
 
 // =====================================================================================

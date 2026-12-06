@@ -42,6 +42,7 @@ struct WriterParams {
     bool preferHardware = true;
     int64_t videoBitrate = 0;  // 0 = automatic from resolution and rate
     std::string forceEncoder;  // exact FFmpeg encoder name (optional)
+    int rotation = 0;          // display rotation metadata, clockwise degrees (tests, camera-style output)
     AudioCodec audioCodec = AudioCodec::AAC;
     int sampleRate = 48000;
     int channels = 2;
