@@ -244,6 +244,23 @@ TEST_CASE("T20 range delete keeps the connected clip") {
     CHECK(f.tl.validate().empty());
 }
 
+TEST_CASE("range delete covering a whole clip deletes its connected clips (spec 1.5)") {
+    Fixture f;
+    REQUIRE(f.tl.removeRange({F(90), F(70)}));  // covers all of B (100..150)
+    CHECK_FALSE(f.exists(f.X));
+    CHECK(f.totalFrames() == 160);
+    CHECK(f.tl.validate().empty());
+}
+
+TEST_CASE("clips made from media never extend past the media end") {
+    Fixture f;
+    Asset a;
+    a.id = f.project.allocateId();
+    a.info.duration = secondsToTicks(10.06);  // 301.8 frames at 30 fps
+    Clip c = f.tl.makeMediaClip(a, 0, a.info.duration);
+    CHECK(c.duration == F(301));
+}
+
 TEST_CASE("T22/T23 moving a connected clip re-anchors it") {
     Fixture f;
     REQUIRE(f.tl.moveConnected(f.X, F(123), 1));

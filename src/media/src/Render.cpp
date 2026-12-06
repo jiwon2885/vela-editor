@@ -28,8 +28,53 @@ bool isAudible(const PlacedClip& pc, const Project& p) {
 // Compositing
 // =====================================================================================
 
-void compositeOver(Image& dst, const Image& src, const ClipSettings& s) {
+namespace {
+
+// Magnified draw: samples only destination pixels inside the output (bilinear), so the
+// cost and memory are bounded by the output size regardless of the zoom factor.
+void compositeScaled(Image& dst, const Image& src, const ClipSettings& s, double k) {
+    const int W = dst.width, H = dst.height;
+    const double dw = src.width * k, dh = src.height * k;
+    const double x0 = (W - dw) / 2.0 + s.positionX * W;
+    const double y0 = (H - dh) / 2.0 - s.positionY * H;
+    const int opacity = int(std::lround(std::clamp(s.opacity, 0.0, 1.0) * 255.0));
+    if (opacity == 0) return;
+    const int dx0 = std::max(0, int(std::floor(x0))), dx1 = std::min(W, int(std::ceil(x0 + dw)));
+    const int dy0 = std::max(0, int(std::floor(y0))), dy1 = std::min(H, int(std::ceil(y0 + dh)));
+    for (int dy = dy0; dy < dy1; ++dy) {
+        double sy = (dy + 0.5 - y0) / k - 0.5;
+        int iy = std::clamp(int(std::floor(sy)), 0, src.height - 1);
+        int iy1 = std::min(iy + 1, src.height - 1);
+        double fy = std::clamp(sy - iy, 0.0, 1.0);
+        const uint8_t* r0 = src.row(iy);
+        const uint8_t* r1 = src.row(iy1);
+        uint8_t* dp = dst.row(dy) + size_t(dx0) * 4;
+        for (int dx = dx0; dx < dx1; ++dx, dp += 4) {
+            double sx = (dx + 0.5 - x0) / k - 0.5;
+            if (sx < -0.5 || sx > src.width - 0.5) continue;
+            int ix = std::clamp(int(std::floor(sx)), 0, src.width - 1);
+            int ix1 = std::min(ix + 1, src.width - 1);
+            double fx = std::clamp(sx - ix, 0.0, 1.0);
+            double px[4];
+            for (int ch = 0; ch < 4; ++ch) {
+                double top = r0[ix * 4 + ch] * (1 - fx) + r0[ix1 * 4 + ch] * fx;
+                double bot = r1[ix * 4 + ch] * (1 - fx) + r1[ix1 * 4 + ch] * fx;
+                px[ch] = top * (1 - fy) + bot * fy;
+            }
+            int a = int(std::lround(px[3] * opacity / 255.0));
+            if (a <= 0) continue;
+            int ia = 255 - a;
+            for (int ch = 0; ch < 3; ++ch) dp[ch] = uint8_t((int(std::lround(px[ch])) * a + dp[ch] * ia + 127) / 255);
+            dp[3] = uint8_t(std::min(255, a + (dp[3] * ia + 127) / 255));
+        }
+    }
+}
+
+}  // namespace
+
+void compositeOver(Image& dst, const Image& src, const ClipSettings& s, double magnify) {
     if (src.empty() || dst.empty()) return;
+    if (magnify > 1.0001) return compositeScaled(dst, src, s, magnify);
     const int W = dst.width, H = dst.height;
     const int x0 = int(std::lround((W - src.width) / 2.0 + s.positionX * W));
     const int y0 = int(std::lround((H - src.height) / 2.0 - s.positionY * H));  // +Y is up
@@ -119,10 +164,13 @@ ImagePtr FrameRenderer::render(const Project& project, const Sequence& seq, Tick
         Ticks src = c.start + (t - pc.range.start);
         VideoDecoder* dec = acquire(*asset, src);
         if (!dec) continue;
+        // Decode at most at output size; magnification happens while compositing so
+        // memory never exceeds one output-sized frame per layer.
         double sc = std::clamp(c.settings.scale, 0.01, 16.0);
-        int fw = std::max(2, int(std::lround(w * sc))), fh = std::max(2, int(std::lround(h * sc)));
+        double decodeScale = std::min(sc, 1.0);
+        int fw = std::max(2, int(std::lround(w * decodeScale))), fh = std::max(2, int(std::lround(h * decodeScale)));
         ImagePtr frame = dec->frameAt(src, fw, fh);
-        if (frame) compositeOver(*out, *frame, c.settings);
+        if (frame) compositeOver(*out, *frame, c.settings, sc / decodeScale);
     }
     return out;
 }

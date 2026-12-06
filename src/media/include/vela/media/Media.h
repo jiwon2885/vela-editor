@@ -18,6 +18,10 @@ struct AVPacket;
 struct SwsContext;
 struct SwrContext;
 
+extern "C" {
+#include <libavutil/channel_layout.h>
+}
+
 namespace vela {
 
 // 8-bit RGBA image, tightly packed (stride = width * 4).
@@ -87,6 +91,7 @@ private:
     int cachedW_ = -1, cachedH_ = -1;
     Ticks cachedPts_ = INT64_MIN;
     int seeks_ = 0, decoded_ = 0;
+    Ticks tolerance_ = 0;  // timestamp slack for coarse container time bases
 };
 
 // Decodes and resamples audio to interleaved float32 at a fixed output rate/layout.
@@ -116,6 +121,8 @@ private:
     int stream_ = -1;
     Ticks origin_ = 0;
     int outRate_ = 48000, outCh_ = 2;
+    int inRate_ = 0, inFormat_ = -1;  // resampler input configuration
+    AVChannelLayout inLayout_{};
     std::vector<float> fifo_;   // interleaved
     int64_t fifoStart_ = 0;     // sample index of fifo_[0]
     bool positioned_ = false;

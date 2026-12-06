@@ -95,7 +95,8 @@ private:
     std::atomic<bool> playing_{false};
     Ticks playStart_ = 0;
     Ticks position_ = 0;
-    int dropped_ = 0;
+    std::atomic<int> dropped_{0};
+    std::atomic<Ticks> clockShared_{0};  // latest clock, read by the video worker
 };
 
 }  // namespace vela

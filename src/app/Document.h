@@ -20,6 +20,7 @@ namespace vela {
 struct Snapshot {
     Project project;
     size_t sequenceIndex = 0;
+    uint64_t projectEpoch = 0;  // changes when a different project is loaded (asset ids are per-project)
     const Sequence& sequence() const { return project.sequences.at(sequenceIndex); }
 };
 using SnapshotPtr = std::shared_ptr<const Snapshot>;
@@ -93,6 +94,7 @@ private:
     std::set<ObjectId> selection_;
     std::unique_ptr<Sequence> gesture_;
     SnapshotPtr snapshot_;
+    uint64_t projectEpoch_ = 0;
 };
 
 }  // namespace vela

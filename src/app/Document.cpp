@@ -36,6 +36,7 @@ void Document::touch(bool markDirty) {
     auto snap = std::make_shared<Snapshot>();
     snap->project = project_;
     snap->sequenceIndex = seqIndex_;
+    snap->projectEpoch = projectEpoch_;
     snapshot_ = std::move(snap);
     if (markDirty && !dirty_) {
         dirty_ = true;
@@ -45,6 +46,7 @@ void Document::touch(bool markDirty) {
 }
 
 void Document::newProject() {
+    ++projectEpoch_;
     project_ = Project{};
     ensureSequence();
     history_.clear();
@@ -65,6 +67,7 @@ bool Document::open(const QString& path, QString* error) {
         if (error) *error = QString::fromStdString(r.error);
         return false;
     }
+    ++projectEpoch_;
     project_ = std::move(p);
     ensureSequence();
     history_.clear();

@@ -72,6 +72,7 @@ private:
 
 // Blends `src` over `dst` with the clip's transform (scale/position/opacity).
 // The source is fitted (aspect preserved) into the destination before the transform.
-void compositeOver(Image& dst, const Image& src, const ClipSettings& s);
+// magnify (>1) enlarges the fitted source further (clip scale above 100%).
+void compositeOver(Image& dst, const Image& src, const ClipSettings& s, double magnify = 1.0);
 
 }  // namespace vela

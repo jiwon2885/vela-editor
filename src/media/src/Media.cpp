@@ -268,6 +268,10 @@ bool VideoDecoder::open(const std::string& path, std::string* error) {
     dec_ = openDecoder(fmt_, stream_, error);
     if (!dec_) return false;
     pkt_ = av_packet_alloc();
+    // Containers with coarse time bases (Matroska: 1 ms) round frame times; compare with
+    // half a time-base unit of slack, never more than a quarter frame.
+    const AVRational tb = fmt_->streams[stream_]->time_base;
+    tolerance_ = std::min(timebaseToTicks(1, tb.num, tb.den) / 2, info_.frameRate.frameDuration() / 4);
     return true;
 }
 
@@ -313,6 +317,8 @@ ImagePtr VideoDecoder::frameAt(Ticks t, int maxW, int maxH) {
         }
         return current_ ? convert(current_, maxW, maxH) : nullptr;
     }
+    const Ticks seekT = t;
+    t += tolerance_;
     // Fast path: the current frame is still the one displayed at t.
     if (current_ && framePts(current_) <= t && (pending_ ? framePts(pending_) > t : eof_))
         return convert(current_, maxW, maxH);
@@ -320,7 +326,7 @@ ImagePtr VideoDecoder::frameAt(Ticks t, int maxW, int maxH) {
     Ticks known = pending_ ? framePts(pending_) : (current_ ? framePts(current_) : INT64_MIN);
     bool backward = current_ && t < framePts(current_);
     bool farAhead = !current_ || t > known + kSeekAheadThreshold;
-    if (backward || farAhead) seekTo(t);
+    if (backward || farAhead) seekTo(seekT);
 
     while (true) {
         AVFrame* f = pending_ ? pending_ : decodeNext();
@@ -386,6 +392,7 @@ ImagePtr VideoDecoder::convert(AVFrame* f, int maxW, int maxH) {
 AudioDecoder::AudioDecoder() = default;
 
 AudioDecoder::~AudioDecoder() {
+    av_channel_layout_uninit(&inLayout_);
     av_frame_free(&frame_);
     av_packet_free(&pkt_);
     avcodec_free_context(&dec_);
@@ -423,6 +430,9 @@ bool AudioDecoder::open(const std::string& path, int outRate, int outChannels, s
         swr_free(&swr_);
         return false;
     }
+    inRate_ = dec_->sample_rate;
+    inFormat_ = dec_->sample_fmt;
+    av_channel_layout_copy(&inLayout_, &dec_->ch_layout);
     pkt_ = av_packet_alloc();
     frame_ = av_frame_alloc();
     return true;
@@ -467,6 +477,25 @@ bool AudioDecoder::decodeMore() {
         Ticks local = ts == AV_NOPTS_VALUE ? 0 : timebaseToTicks(ts, tb.num, tb.den) - origin_;
         fifoStart_ = mulDivRound(local, outRate_, kTicksPerSecond);
         positioned_ = true;
+    }
+    // Mid-stream format changes (e.g. broadcast AC-3 switching 5.1 <-> 2.0): reconfigure.
+    if (frame_->sample_rate != inRate_ || frame_->format != inFormat_ ||
+        av_channel_layout_compare(&frame_->ch_layout, &inLayout_) != 0) {
+        AVChannelLayout outLayout;
+        av_channel_layout_default(&outLayout, outCh_);
+        swr_free(&swr_);
+        int rc = swr_alloc_set_opts2(&swr_, &outLayout, AV_SAMPLE_FMT_FLT, outRate_, &frame_->ch_layout,
+                                     AVSampleFormat(frame_->format), frame_->sample_rate, 0, nullptr);
+        av_channel_layout_uninit(&outLayout);
+        if (rc < 0 || swr_init(swr_) < 0) {
+            av_frame_unref(frame_);
+            eof_ = true;
+            return false;
+        }
+        inRate_ = frame_->sample_rate;
+        inFormat_ = frame_->format;
+        av_channel_layout_uninit(&inLayout_);
+        av_channel_layout_copy(&inLayout_, &frame_->ch_layout);
     }
     int maxOut = swr_get_out_samples(swr_, frame_->nb_samples);
     std::vector<float> buf(size_t(std::max(maxOut, 0)) * size_t(outCh_));

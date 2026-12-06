@@ -43,6 +43,8 @@ public:
         std::lock_guard l(m_);
         data_.insert(data_.end(), s, s + frames * kChannels);
     }
+    // Real (non-padding) sample frames handed to the device: the basis of the clock.
+    int64_t consumedFrames() const { return consumed_.load(); }
     bool isSequential() const override { return true; }
     qint64 bytesAvailable() const override { return 4096 + QIODevice::bytesAvailable(); }
 
@@ -57,10 +59,11 @@ protected:
             auto* o = reinterpret_cast<int16_t*>(out);
             for (qint64 i = 0; i < have; ++i) o[i] = int16_t(std::clamp(data_[size_t(i)], -1.0f, 1.0f) * 32767.0f);
         } else {
-            std::memcpy(out, data_.data(), size_t(have) * sizeof(float));
+            std::copy(data_.begin(), data_.begin() + have, reinterpret_cast<float*>(out));
         }
         data_.erase(data_.begin(), data_.begin() + have);
-        // Underrun: output silence so the device clock keeps running.
+        consumed_ += have / kChannels;
+        // Underrun: pad with silence (not counted, so the clock waits for real audio).
         std::memset(out + have * sampleBytes, 0, size_t((samples - have) * sampleBytes));
         return samples * sampleBytes;
     }
@@ -70,6 +73,7 @@ private:
     bool int16_;
     std::mutex m_;
     std::deque<float> data_;
+    std::atomic<int64_t> consumed_{0};
 };
 
 PlaybackEngine::PlaybackEngine(QObject* parent) : QObject(parent) {
@@ -165,6 +169,7 @@ void PlaybackEngine::play() {
         scrubPending_ = false;
         ++generation_;
         ++audioEpoch_;
+        clockShared_ = playStart_;
         playing_ = true;
         dropped_ = 0;
     }
@@ -236,14 +241,14 @@ void PlaybackEngine::stopAudio() {
 
 Ticks PlaybackEngine::clockNow() const {
     if (!playing_) return position_;
-    if (sink_ && audioOk_) {
-        qint64 us = sink_->processedUSecs();
-        // Subtract what is still queued in the device buffer (not yet audible).
+    if (sink_ && audioOk_ && ring_) {
+        // Audio is the master clock: count only real samples consumed by the device, minus
+        // what still sits in the device buffer. Startup latency and underruns therefore
+        // pause the clock instead of letting audio fall permanently behind the picture.
         const QAudioFormat f = sink_->format();
-        qint64 queuedBytes = sink_->bufferSize() - sink_->bytesFree();
-        qint64 bytesPerSec = qint64(f.sampleRate()) * f.bytesPerFrame();
-        if (bytesPerSec > 0) us -= queuedBytes * 1'000'000 / bytesPerSec;
-        return playStart_ + std::max<qint64>(0, us) * 7056 / 10;  // 705.6 ticks per microsecond
+        int64_t queuedFrames = f.bytesPerFrame() > 0 ? (sink_->bufferSize() - sink_->bytesFree()) / f.bytesPerFrame() : 0;
+        int64_t heard = std::max<int64_t>(0, ring_->consumedFrames() - queuedFrames);
+        return playStart_ + samplesToTicks(heard, kRate);
     }
     return playStart_ + Ticks(wallClock_.nsecsElapsed()) * 7056 / 10000;
 }
@@ -251,6 +256,7 @@ Ticks PlaybackEngine::clockNow() const {
 void PlaybackEngine::onTick() {
     if (!playing_) return;
     Ticks now = clockNow();
+    clockShared_ = now;
     Frame show{-1, -1, {}};
     Ticks end = 0;
     {
@@ -275,6 +281,15 @@ void PlaybackEngine::onTick() {
 
 void PlaybackEngine::videoLoop() {
     FrameRenderer renderer;
+    uint64_t epoch = UINT64_MAX;
+    auto renderSafe = [&](const Snapshot& snap, Ticks t, int w, int h) -> QImage {
+        try {
+            return toQImage(renderer.render(snap.project, snap.sequence(), t, w, h));
+        } catch (const std::exception&) {  // e.g. out of memory: show nothing rather than terminate
+            renderer.clear();
+            return {};
+        }
+    };
     while (true) {
         std::unique_lock l(mutex_);
         cv_.wait(l, [&] { return quit_ || scrubPending_ || (playing_ && queue_.size() < kMaxQueue && snapshot_); });
@@ -286,6 +301,10 @@ void PlaybackEngine::videoLoop() {
             scrubPending_ = false;
             continue;
         }
+        if (snap->projectEpoch != epoch) {  // different project: asset ids mean different files
+            epoch = snap->projectEpoch;
+            renderer.clear();
+        }
         const auto& seq = snap->sequence();
         // Fit the preview size to the sequence aspect ratio.
         double s = std::min(double(w) / seq.format.width, double(h) / seq.format.height);
@@ -295,19 +314,24 @@ void PlaybackEngine::videoLoop() {
             Ticks t = scrubTime_;
             scrubPending_ = false;
             l.unlock();
-            ImagePtr img = renderer.render(snap->project, seq, t, rw, rh);
-            QImage q = toQImage(img);
+            QImage q = renderSafe(*snap, t, rw, rh);
             l.lock();
             if (gen == generation_ || !scrubPending_)
                 QMetaObject::invokeMethod(this, [this, q, t] { emit frameReady(q, t); }, Qt::QueuedConnection);
             continue;
         }
         if (playing_) {
+            // Never render frames whose time has already passed: skip ahead to the clock
+            // so that slow rendering drops frames instead of drifting behind the audio.
+            int64_t due = seq.format.frameRate.ticksToFrame(clockShared_.load());
+            if (nextRenderIndex_ < due) {
+                dropped_ += int(due - nextRenderIndex_);
+                nextRenderIndex_ = due;
+            }
             int64_t idx = nextRenderIndex_++;
             Ticks t = seq.format.frameRate.frameToTicks(idx);
             l.unlock();
-            ImagePtr img = renderer.render(snap->project, seq, t, rw, rh);
-            QImage q = toQImage(img);
+            QImage q = renderSafe(*snap, t, rw, rh);
             l.lock();
             if (gen == generation_ && playing_) queue_.push_back({t, idx, q});
         }
@@ -318,22 +342,34 @@ void PlaybackEngine::audioLoop() {
     AudioMixer mixer(kRate, kChannels);
     std::vector<float> buf(size_t(kChunk) * kChannels);
     uint64_t lastGen = UINT64_MAX;
+    uint64_t projectEpoch = UINT64_MAX;
     int64_t pos = 0;
     while (true) {
         std::unique_lock l(mutex_);
-        cv_.wait_for(l, std::chrono::milliseconds(5), [&] { return quit_ || (playing_ && ring_); });
         if (quit_) return;
-        if (!playing_ || !ring_ || !snapshot_) continue;
+        // Idle or buffer full: sleep until notified or 5 ms pass (no predicate, so no busy spin).
+        if (!playing_ || !ring_ || !snapshot_ || ring_->framesBuffered() >= size_t(kAheadFrames)) {
+            cv_.wait_for(l, std::chrono::milliseconds(5));
+            continue;
+        }
         if (audioEpoch_ != lastGen) {  // new play session: start mixing at the play position
             lastGen = audioEpoch_;
             pos = ticksToSamples(playStart_, kRate);
         }
-        if (ring_->framesBuffered() >= size_t(kAheadFrames)) continue;
         SnapshotPtr snap = snapshot_;
         AudioRing* ring = ring_.get();
         uint64_t epoch = audioEpoch_;
         l.unlock();
-        mixer.mix(snap->project, snap->sequence(), pos, kChunk, buf.data());
+        if (snap->projectEpoch != projectEpoch) {
+            projectEpoch = snap->projectEpoch;
+            mixer.clear();
+        }
+        try {
+            mixer.mix(snap->project, snap->sequence(), pos, kChunk, buf.data());
+        } catch (const std::exception&) {
+            std::fill(buf.begin(), buf.end(), 0.0f);
+            mixer.clear();
+        }
         l.lock();
         if (epoch != audioEpoch_ || ring_.get() != ring) continue;
         ring->push(buf.data(), kChunk);

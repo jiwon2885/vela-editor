@@ -443,55 +443,72 @@ ExportResult exportSequence(const Project& project, const Sequence& seq, const E
     const int64_t totalFrames = mulDivFloor(range.duration + p.frameRate.frameDuration() - 1, p.frameRate.num,
                                             kTicksPerSecond * p.frameRate.den);
 
-    auto outPath = pathFromUtf8(s.path);
-    {
+    // Render into a temporary file next to the destination (same extension so the muxer
+    // is chosen correctly) and rename on success: a failed or cancelled export never
+    // deletes or corrupts an existing file at the destination.
+    namespace fs = std::filesystem;
+    const fs::path outPath = pathFromUtf8(s.path);
+    fs::path tmpPath = outPath;
+    tmpPath.replace_filename(outPath.stem().u8string() + u8".vela-partial" + outPath.extension().u8string());
+    try {
         MediaWriter w;
         std::string err;
-        if (!w.open(s.path, p, &err)) {
+        if (!w.open(pathToUtf8(tmpPath), p, &err)) {
             r.error = err;
-            std::error_code ec;
-            std::filesystem::remove(outPath, ec);
-            return r;
-        }
-        r.encoder = w.videoEncoderName();
-        FrameRenderer renderer;
-        AudioMixer mixer(p.sampleRate, p.channels);
-        const int64_t audioStart = ticksToSamples(range.start, p.sampleRate);
-        int64_t audioPos = 0;  // samples written, relative to range start
-        std::vector<float> abuf;
-        bool ok = true;
-        for (int64_t n = 0; n < totalFrames && ok; ++n) {
-            Ticks t = range.start + p.frameRate.frameToTicks(n);
-            ImagePtr img = renderer.render(project, seq, t, p.width, p.height);
-            ok = img && w.writeVideo(*img);
-            if (ok && p.audioCodec != AudioCodec::None) {
-                int64_t audioEnd = ticksToSamples(p.frameRate.frameToTicks(n + 1), p.sampleRate);
-                int count = int(audioEnd - audioPos);
-                if (count > 0) {
-                    abuf.resize(size_t(count) * size_t(p.channels));
-                    mixer.mix(project, seq, audioStart + audioPos, count, abuf.data());
-                    ok = w.writeAudio(abuf.data(), count);
-                    audioPos = audioEnd;
+        } else {
+            r.encoder = w.videoEncoderName();
+            FrameRenderer renderer;
+            AudioMixer mixer(p.sampleRate, p.channels);
+            const int64_t audioStart = ticksToSamples(range.start, p.sampleRate);
+            int64_t audioPos = 0;  // samples written, relative to range start
+            std::vector<float> abuf;
+            bool ok = true;
+            for (int64_t n = 0; n < totalFrames && ok; ++n) {
+                Ticks t = range.start + p.frameRate.frameToTicks(n);
+                ImagePtr img = renderer.render(project, seq, t, p.width, p.height);
+                ok = img && w.writeVideo(*img);
+                if (ok && p.audioCodec != AudioCodec::None) {
+                    int64_t audioEnd = ticksToSamples(p.frameRate.frameToTicks(n + 1), p.sampleRate);
+                    int count = int(audioEnd - audioPos);
+                    if (count > 0) {
+                        abuf.resize(size_t(count) * size_t(p.channels));
+                        mixer.mix(project, seq, audioStart + audioPos, count, abuf.data());
+                        ok = w.writeAudio(abuf.data(), count);
+                        audioPos = audioEnd;
+                    }
+                }
+                r.frames = n + 1;
+                if (ok && progress && !progress(double(n + 1) / double(totalFrames))) {
+                    r.cancelled = true;
+                    break;
                 }
             }
-            r.frames = n + 1;
-            if (ok && progress && !progress(double(n + 1) / double(totalFrames))) {
-                r.cancelled = true;
-                break;
+            if (!ok) {
+                std::string e;
+                w.finish(&e);
+                r.error = e.empty() ? "Rendering failed" : e;
+            } else if (!r.cancelled) {
+                r.ok = w.finish(&r.error);
             }
         }
-        if (!ok) {
-            std::string e;
-            w.finish(&e);
-            r.error = e.empty() ? "Rendering failed" : e;
-        } else if (!r.cancelled) {
-            r.ok = w.finish(&r.error);
+    } catch (const std::exception& e) {  // e.g. std::bad_alloc: report instead of terminating
+        r.ok = false;
+        r.error = std::string("Export failed: ") + e.what();
+    }
+    // The writer is destroyed here, so the file handle is closed before rename/remove.
+    std::error_code ec;
+    if (r.ok) {
+        fs::rename(tmpPath, outPath, ec);
+        if (ec) {  // Windows: rename onto an existing file can fail; replace explicitly
+            fs::remove(outPath, ec);
+            fs::rename(tmpPath, outPath, ec);
+        }
+        if (ec) {
+            r.ok = false;
+            r.error = "Cannot write " + s.path + ": " + ec.message();
         }
     }
-    if (!r.ok) {
-        std::error_code ec;
-        std::filesystem::remove(outPath, ec);
-    }
+    if (!r.ok) fs::remove(tmpPath, ec);
     r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return r;
 }

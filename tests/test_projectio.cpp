@@ -57,6 +57,17 @@ TEST_CASE("project JSON round trip is lossless") {
     CHECK(projectToJson(q) == json);
 }
 
+TEST_CASE("id counter is restored above every stored id even if nextId is wrong") {
+    Project p = sampleProject();
+    std::string json = projectToJson(p);
+    auto pos = json.find("\"nextId\"");
+    REQUIRE(pos != std::string::npos);
+    json.replace(pos, json.find(',', pos) - pos, "\"nextId\": 1");
+    Project q;
+    REQUIRE(projectFromJson(json, q));
+    CHECK(q.nextId == p.nextId);
+}
+
 TEST_CASE("atomic save replaces the file and leaves no temp files") {
     auto dir = tempDir("save");
     auto file = dir / u8"프로젝트 테스트.vela";

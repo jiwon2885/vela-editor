@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <random>
 #include <sstream>
 
@@ -250,6 +251,17 @@ IOResult projectFromJson(const std::string& text, Project& out, const fs::path& 
                     s.markers.push_back({jm.at("id").get<ObjectId>(), jm.at("time").get<Ticks>(), jm.value("name", "")});
             if (!s.format.frameRate.valid()) return {false, "Invalid sequence frame rate"};
             p.sequences.push_back(std::move(s));
+        }
+        // Never trust the stored counter alone: new ids must not collide with existing ones.
+        std::function<void(const Clip&)> bump = [&](const Clip& c) {
+            p.nextId = std::max(p.nextId, c.id + 1);
+            for (const auto& a : c.anchored) bump(a);
+            for (const auto& x : c.spine) bump(x);
+        };
+        for (const auto& s : p.sequences) {
+            p.nextId = std::max(p.nextId, s.id + 1);
+            for (const auto& c : s.primary) bump(c);
+            for (const auto& m : s.markers) p.nextId = std::max(p.nextId, m.id + 1);
         }
         out = std::move(p);
         return {};

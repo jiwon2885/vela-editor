@@ -247,7 +247,8 @@ Clip Timeline::makeMediaClip(const Asset& asset, Ticks sourceIn, Ticks dur) {
     c.assetId = asset.id;
     c.name = asset.name;
     c.start = sourceIn;
-    c.duration = std::max(frameDuration(), seq_.format.frameRate.roundToFrame(dur));
+    // Round down: a clip must never extend past the end of its media.
+    c.duration = std::max(frameDuration(), seq_.format.frameRate.floorToFrame(dur));
     return c;
 }
 
@@ -453,13 +454,23 @@ EditResult Timeline::removeRange(TimeRange range) {
     Ticks s = std::max<Ticks>(0, fr.roundToFrame(range.start));
     Ticks e = std::min(duration(), fr.roundToFrame(range.end()));
     if (e <= s) return EditResult::fail("Empty range");
+    // Clips entirely inside the range are deleted with their connected clips (spec §1.5);
+    // connected clips of partially deleted clips survive and move to the nearest clip.
+    std::set<ObjectId> fullyInside;
+    {
+        Ticks p = 0;
+        for (const auto& c : seq_.primary) {
+            if (p >= s && p + c.duration <= e) fullyInside.insert(c.id);
+            p += c.duration;
+        }
+    }
     splitPrimaryAt(s);
     if (e < duration()) splitPrimaryAt(e);
     std::vector<std::pair<Clip, Ticks>> orphans;
     size_t i = size_t(primaryIndexAt(s));
     Ticks pos = s;
     while (i < seq_.primary.size() && pos < e) {
-        collectAbsolute(seq_.primary[i], pos, orphans);
+        if (!fullyInside.count(seq_.primary[i].id)) collectAbsolute(seq_.primary[i], pos, orphans);
         pos += seq_.primary[i].duration;
         seq_.primary.erase(seq_.primary.begin() + std::ptrdiff_t(i));
     }

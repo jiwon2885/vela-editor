@@ -138,7 +138,7 @@ TEST_CASE("29.97 fps media decodes frame-accurately") {
 }
 
 TEST_CASE("audio decode is sample-accurate (sync bursts at frame boundaries)") {
-    auto path = makeClip("audio.mkv", 120, 4, FrameRate(30, 1), VideoCodec::FFV1);  // PCM audio
+    auto path = makeClip("audio.mov", 120, 4, FrameRate(30, 1), VideoCodec::FFV1);  // PCM audio
     AudioDecoder dec;
     REQUIRE(dec.open(path, 48000, 2));
     // Burst at frame 30 => sample 48000 exactly. Read around it after a seek.
@@ -199,8 +199,8 @@ TEST_CASE("export produces a valid file with exact frames and A/V sync") {
     REQUIRE(loadProject(projFile, loaded));
 
     ExportSettings s;
-    s.path = pathToUtf8(workDir() / "export.mkv");
-    s.codec = VideoCodec::FFV1;  // lossless => exact pixel checks; Matroska container
+    s.path = pathToUtf8(workDir() / "export.mov");
+    s.codec = VideoCodec::FFV1;  // lossless => exact pixel checks; MOV keeps sample-exact audio timestamps (MKV uses ms)
     s.audioCodec = AudioCodec::PCM16;
     int calls = 0;
     auto res = exportSequence(loaded, loaded.sequences[0], s, [&](double) { return ++calls > 0; });
@@ -250,6 +250,47 @@ TEST_CASE("export can be cancelled and leaves no partial file") {
     CHECK(res.cancelled);
     CHECK_FALSE(res.ok);
     CHECK_FALSE(fs::exists(pathFromUtf8(s.path)));
+}
+
+TEST_CASE("failed export leaves an existing destination file untouched") {
+    Project proj;
+    auto a = importAsset(proj, makeClip("keep.mp4", 30, 10));
+    Sequence seq;
+    seq.format = {320, 180, FrameRate(30, 1)};
+    Timeline tl(seq, proj.nextId);
+    tl.append(tl.makeMediaClip(a, 0, a.info.duration));
+    auto dest = workDir() / "existing.mp4";
+    { std::ofstream(dest, std::ios::binary) << "precious"; }
+    ExportSettings s;
+    s.path = pathToUtf8(dest);
+    s.forceEncoder = "no_such_encoder";
+    auto res = exportSequence(proj, seq, s);
+    CHECK_FALSE(res.ok);
+    CHECK_FALSE(res.error.empty());
+    REQUIRE(fs::exists(dest));
+    CHECK(fs::file_size(dest) == 8);
+    for (auto& e : fs::directory_iterator(workDir()))
+        CHECK(e.path().filename().u8string().find(u8"vela-partial") == std::u8string::npos);
+}
+
+TEST_CASE("large clip scale renders with bounded memory and correct content") {
+    Project proj;
+    auto a = importAsset(proj, makeClip("zoom.mp4", 30, 11));
+    Sequence seq;
+    seq.format = {320, 180, FrameRate(30, 1)};
+    Timeline tl(seq, proj.nextId);
+    Clip c = tl.makeMediaClip(a, 0, a.info.duration);
+    c.settings.scale = 16.0;  // 1600%
+    tl.append(c);
+    FrameRenderer fr;
+    auto img = fr.render(proj, seq, 0, 320, 180);
+    REQUIRE(img);
+    CHECK(img->width == 320);
+    CHECK(img->height == 180);
+    // The centre of frame 0 is the white sync square; at 16x it fills the whole output.
+    double rgb[3];
+    meanColor(*img, 0, 0, 320, 180, rgb);
+    CHECK(rgb[0] > 200);
 }
 
 TEST_CASE("H.264 export via platform encoder (skipped when none is available)") {
