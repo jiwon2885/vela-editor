@@ -13,16 +13,7 @@ namespace vela {
 
 namespace {
 
-// Each pool thread keeps a few open decoders so neighbouring thumbnails decode sequentially.
-VideoDecoder* threadDecoder(const std::string& path) {
-    thread_local std::map<std::string, std::unique_ptr<VideoDecoder>> decoders;
-    auto it = decoders.find(path);
-    if (it != decoders.end()) return it->second.get();
-    if (decoders.size() >= 4) decoders.erase(decoders.begin());
-    auto d = std::make_unique<VideoDecoder>();
-    if (!d->open(path)) return nullptr;
-    return decoders.emplace(path, std::move(d)).first->second.get();
-}
+
 
 }  // namespace
 
@@ -35,6 +26,33 @@ MediaCache::~MediaCache() {
     stopping_ = true;  // long waveform jobs bail out; the destructor waits for running jobs
     pool_->clear();
     pool_->waitForDone();
+    // Decoders are freed here on the main thread. (They must never live in thread_local
+    // storage: on Windows, thread-exit destructors run under the loader lock and joining
+    // FFmpeg's decoder threads there deadlocks.)
+    std::lock_guard l(decMutex_);
+    idleDecoders_.clear();
+}
+
+// Decoders are reused across jobs so neighbouring thumbnails decode sequentially.
+std::unique_ptr<VideoDecoder> MediaCache::checkoutDecoder(const std::string& path) {
+    {
+        std::lock_guard l(decMutex_);
+        for (auto it = idleDecoders_.begin(); it != idleDecoders_.end(); ++it)
+            if (it->first == path) {
+                auto d = std::move(it->second);
+                idleDecoders_.erase(it);
+                return d;
+            }
+    }
+    auto d = std::make_unique<VideoDecoder>();
+    if (!d->open(path)) return nullptr;
+    return d;
+}
+
+void MediaCache::returnDecoder(const std::string& path, std::unique_ptr<VideoDecoder> d) {
+    std::lock_guard l(decMutex_);
+    idleDecoders_.emplace_back(path, std::move(d));
+    while (idleDecoders_.size() > 4) idleDecoders_.pop_front();  // bounded
 }
 
 void MediaCache::clear() {
@@ -87,13 +105,14 @@ QImage MediaCache::thumbnail(const Asset& asset, Ticks t, int h) {
     Ticks when = rate.frameToTicks(key.frame);
     uint64_t epoch = epoch_;
     double aspect = asset.info.height > 0 ? double(asset.info.width) / asset.info.height : 16.0 / 9.0;
-    pool_->start([self, key, path, when, h, aspect, epoch] {
+    pool_->start([this, self, key, path, when, h, aspect, epoch] {
         QImage result;
-        if (VideoDecoder* dec = threadDecoder(path)) {
+        if (std::unique_ptr<VideoDecoder> dec = checkoutDecoder(path)) {
             int w = std::max(2, int(std::lround(h * aspect)));
             if (ImagePtr img = dec->frameAt(when, w, h))
                 result = QImage(img->pixels.data(), img->width, img->height, img->width * 4, QImage::Format_RGBA8888)
                              .convertToFormat(QImage::Format_RGB32);
+            returnDecoder(path, std::move(dec));
         }
         QMetaObject::invokeMethod(
             self,

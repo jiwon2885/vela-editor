@@ -18,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <locale>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -841,11 +842,16 @@ std::vector<std::string> splitWs(const std::string& s) {
 }
 
 bool parseFloat(const std::string& tok, float& v) {
-    const char* b = tok.data();
-    const char* e = b + tok.size();
-    if (b != e && *b == '+') ++b;  // from_chars does not accept a leading '+'
-    auto res = std::from_chars(b, e, v);
-    return res.ec == std::errc() && res.ptr == e && std::isfinite(v);
+    // Locale-independent ('.' decimal point regardless of the process locale, which Qt
+    // sets from the environment). Floating-point std::from_chars is missing in Apple libc++.
+    std::istringstream in(tok);
+    in.imbue(std::locale::classic());
+    double d = 0;
+    if (!(in >> d)) return false;
+    char extra = 0;
+    if (in >> extra) return false;  // trailing garbage, e.g. "1.5x"
+    v = static_cast<float>(d);
+    return std::isfinite(v);
 }
 
 }  // namespace

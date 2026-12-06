@@ -231,7 +231,7 @@ void MainWindow::buildActions() {
     add(edit, tr("Replace with &Gap"), QKeySequence("Shift+Del"), [this] { deleteSelection(1); });
     add(edit, tr("Delete, Keep Connected Clips"), QKeySequence("Alt+Del"), [this] { deleteSelection(2); });
     add(edit, tr("Duplicate"), QKeySequence(), [this] {
-        for (ObjectId id : doc_->selection()) report(doc_->edit(tr("Duplicate"), [id](Timeline& t) { return t.duplicateAfter(id); }));
+        for (ObjectId id : std::vector<ObjectId>(doc_->selection().begin(), doc_->selection().end())) report(doc_->edit(tr("Duplicate"), [id](Timeline& t) { return t.duplicateAfter(id); }));
     });
     edit->addSeparator();
     add(edit, tr("Select &All"), QKeySequence::SelectAll, [this] {
@@ -270,7 +270,7 @@ void MainWindow::buildActions() {
         report(doc_->edit(tr("Create Storyline"), [&](Timeline& t) { return t.createStoryline(ids); }));
     });
     add(clip, tr("Break Apart Storyline"), QKeySequence("Ctrl+Shift+G"), [this] {
-        for (ObjectId id : doc_->selection())
+        for (ObjectId id : std::vector<ObjectId>(doc_->selection().begin(), doc_->selection().end()))
             report(doc_->edit(tr("Break Apart"), [id](Timeline& t) { return t.breakApartStoryline(id); }));
     });
     add(clip, tr("Lift from Storyline"), QKeySequence("Ctrl+Alt+Up"), [this] {
@@ -278,11 +278,11 @@ void MainWindow::buildActions() {
         report(doc_->edit(tr("Lift from Storyline"), [&](Timeline& t) { return t.liftFromStoryline(ids); }));
     });
     add(clip, tr("Overwrite to Primary Storyline"), QKeySequence("Ctrl+Alt+Down"), [this] {
-        for (ObjectId id : doc_->selection())
+        for (ObjectId id : std::vector<ObjectId>(doc_->selection().begin(), doc_->selection().end()))
             report(doc_->edit(tr("Overwrite to Primary"), [id](Timeline& t) { return t.overwriteToPrimary(id); }));
     });
     add(clip, tr("Detach Audio"), QKeySequence("Ctrl+Alt+S"), [this] {
-        for (ObjectId id : doc_->selection())
+        for (ObjectId id : std::vector<ObjectId>(doc_->selection().begin(), doc_->selection().end()))
             report(doc_->edit(tr("Detach Audio"), [id](Timeline& t) { return t.detachAudio(id); }));
     });
     clip->addSeparator();
@@ -340,10 +340,10 @@ void MainWindow::buildActions() {
 
     QMenu* tools = menuBar()->addMenu(tr("&Tools"));
     auto* group = new QActionGroup(this);
-    selectToolAct_ = add(tools, tr("Select"), QKeySequence(Qt::Key_A), [this] { timeline_->setTool(EditTool::Select); });
+    selectToolAct_ = add(tools, tr("Select Tool"), QKeySequence(Qt::Key_A), [this] { timeline_->setTool(EditTool::Select); });
     trimToolAct_ = add(tools, tr("Trim (roll, slip, Alt-drag slide)"), QKeySequence(Qt::Key_T), [this] { timeline_->setTool(EditTool::Trim); });
-    bladeToolAct_ = add(tools, tr("Blade"), QKeySequence(Qt::Key_B), [this] { timeline_->setTool(EditTool::Blade); });
-    rangeToolAct_ = add(tools, tr("Range Selection"), QKeySequence(Qt::Key_R), [this] { timeline_->setTool(EditTool::Range); });
+    bladeToolAct_ = add(tools, tr("Blade Tool"), QKeySequence(Qt::Key_B), [this] { timeline_->setTool(EditTool::Blade); });
+    rangeToolAct_ = add(tools, tr("Range Tool"), QKeySequence(Qt::Key_R), [this] { timeline_->setTool(EditTool::Range); });
     for (QAction* a : {selectToolAct_, trimToolAct_, bladeToolAct_, rangeToolAct_}) {
         a->setCheckable(true);
         group->addAction(a);

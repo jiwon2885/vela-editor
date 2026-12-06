@@ -107,6 +107,12 @@ QRectF TimelineWidget::clipRect(const PlacedClip& pc) const {
     return QRectF(x0, y, std::max(1.0, x1 - x0), laneHeight(pc.lane));
 }
 
+QRectF TimelineWidget::clipRectFor(ObjectId id) const {
+    for (const auto& pc : layoutSequence(doc_->sequence()))
+        if (pc.clip->id == id) return clipRect(pc);
+    return {};
+}
+
 std::optional<TimelineWidget::Hit> TimelineWidget::hitTest(QPointF p) const {
     auto placed = layoutSequence(doc_->sequence());
     // Connected clips are drawn on top: test them first.

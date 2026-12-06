@@ -34,6 +34,8 @@ public:
     // Skimmer position while the pointer is over the timeline, else -1. Keyboard edits
     // use the skimmer when present (FCP rule), otherwise the playhead.
     Ticks skimTime() const { return skimTime_; }
+    // On-screen rectangle of a clip (empty if not found); used by GUI tests and tooltips.
+    QRectF clipRectFor(ObjectId id) const;
 
     static constexpr const char* kAssetMime = "application/x-vela-asset-ids";
 

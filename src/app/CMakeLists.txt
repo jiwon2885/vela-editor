@@ -1,8 +1,9 @@
 find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Multimedia)
 qt_standard_project_setup()
 
-qt_add_executable(Vela WIN32 MACOSX_BUNDLE
-    main.cpp
+# All UI code lives in a static library so GUI end-to-end tests can drive the real
+# MainWindow; the executable only adds main().
+add_library(vela_ui STATIC
     MainWindow.cpp MainWindow.h
     Document.cpp Document.h
     Playback.cpp Playback.h
@@ -14,8 +15,13 @@ qt_add_executable(Vela WIN32 MACOSX_BUNDLE
     Theme.cpp Theme.h
     MediaCache.cpp MediaCache.h
 )
-target_compile_definitions(Vela PRIVATE VELA_VERSION="${PROJECT_VERSION}")
-target_link_libraries(Vela PRIVATE vela_media vela_qtext Qt6::Widgets Qt6::Multimedia)
+set_target_properties(vela_ui PROPERTIES AUTOMOC ON)
+target_include_directories(vela_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(vela_ui PUBLIC VELA_VERSION="${PROJECT_VERSION}")
+target_link_libraries(vela_ui PUBLIC vela_media vela_qtext Qt6::Widgets Qt6::Multimedia)
+
+qt_add_executable(Vela WIN32 MACOSX_BUNDLE main.cpp)
+target_link_libraries(Vela PRIVATE vela_ui)
 
 set_target_properties(Vela PROPERTIES
     MACOSX_BUNDLE_GUI_IDENTIFIER "app.vela.editor"

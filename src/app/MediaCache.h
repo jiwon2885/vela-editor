@@ -4,6 +4,7 @@
 #pragma once
 
 #include "vela/core/Model.h"
+#include "vela/media/Media.h"
 
 #include <QHash>
 #include <QImage>
@@ -17,6 +18,10 @@
 #include <vector>
 
 class QThreadPool;
+
+namespace vela {
+class VideoDecoder;
+}
 
 namespace vela {
 
@@ -51,6 +56,8 @@ private:
     };
     friend size_t qHash(const ThumbKey& k, size_t seed) { return qHashMulti(seed, k.asset, k.frame, k.height); }
     void insertThumb(const ThumbKey& k, QImage img);
+    std::unique_ptr<VideoDecoder> checkoutDecoder(const std::string& path);
+    void returnDecoder(const std::string& path, std::unique_ptr<VideoDecoder> d);
 
     QThreadPool* pool_;
     mutable std::mutex mutex_;
@@ -63,6 +70,8 @@ private:
     size_t bytes_ = 0;
     uint64_t epoch_ = 0;  // bumps on clear(): results from older jobs are dropped
     std::atomic<bool> stopping_{false};
+    std::mutex decMutex_;
+    std::list<std::pair<std::string, std::unique_ptr<VideoDecoder>>> idleDecoders_;
 };
 
 }  // namespace vela

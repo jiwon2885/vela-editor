@@ -9,3 +9,11 @@ add_executable(vela_media_tests test_media.cpp test_effects.cpp)
 target_link_libraries(vela_media_tests PRIVATE vela_media vela_qtext Catch2::Catch2WithMain)
 catch_discover_tests(vela_media_tests TEST_PREFIX "media:" DISCOVERY_MODE PRE_TEST
     PROPERTIES TIMEOUT 300)
+
+if(VELA_BUILD_APP)
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+    add_executable(vela_gui_tests test_gui.cpp)
+    target_link_libraries(vela_gui_tests PRIVATE vela_ui Qt6::Test Catch2::Catch2)
+    catch_discover_tests(vela_gui_tests TEST_PREFIX "gui:" DISCOVERY_MODE PRE_TEST
+        PROPERTIES TIMEOUT 300 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
