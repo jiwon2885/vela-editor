@@ -17,6 +17,11 @@
 using namespace vela;
 namespace fs = std::filesystem;
 
+template <>
+struct Catch::StringMaker<vela::FrameRate> {
+    static std::string convert(const vela::FrameRate& r) { return std::to_string(r.num) + "/" + std::to_string(r.den); }
+};
+
 namespace {
 
 fs::path workDir() {
