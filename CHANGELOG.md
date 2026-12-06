@@ -1,6 +1,26 @@
 # CHANGELOG
 
 ## [Unreleased]
+### Added — Phase 2 proxies, render queue and preferences
+- Proxy media (`vela/media/Proxy.h`, `app/ProxyManager`): Create/Remove Proxy Media (File menu and browser
+  context menu) for selected clips, written in the background (one worker, progress and cancel in the status
+  bar) to `<project>.vela-proxies` or the app cache. Half resolution, video only, `.mov`; ProRes 422 Proxy on
+  macOS, else H.264 via the platform encoder, else MPEG-4 Part 2. Frame rate, frame count and timestamps equal
+  the original's (frame-identical edits). `Asset::proxyPath` saved (+ relative path); relinking drops it.
+- Preview Media: Original / Proxy (View menu and viewer combo); the playback renderer decodes video from
+  proxies where they open, falls back to originals otherwise; audio and export always use the originals.
+  New `VideoCodec::ProRes422Proxy`, `WriterParams::keyframeInterval`, `FrameRenderer::setUseProxies`.
+- Render queue: Export dialog "Add to Queue"; jobs render a snapshot of the timeline taken when queued, one at a
+  time on a worker thread while editing continues; Render Queue window (status, progress, ETA, cancel,
+  remove, reveal output, clear finished; View > Render Queue, Ctrl+9); status-bar progress; quitting with
+  unfinished jobs asks to wait or cancel.
+- Customize Shortcuts (Edit menu, Ctrl+Alt+K): all menu commands with search, key editor, conflict refusal or
+  swap, reset (one/all), persistence in QSettings, JSON preset export/import.
+- Workspaces (View > Workspaces): Default, Color, Audio and saved user layouts; View > Browser, Inspector
+  (Ctrl+4) and Audio Meters toggles.
+- User presets: export presets (Save/Delete Preset in the Export dialog) and effect presets (Effects browser
+  "Save Preset…" and a "Presets" category; keyframes re-based on the target clip). `effectChainToJson` /
+  `effectChainFromJson` in `ProjectIO.h`.
 ### Added — Phase 2 compound clips and compositing
 - Compound clips (FCP semantics): project-level shared definitions (`Project::compounds`), `ClipKind::Compound`
   instances in compound time, trimmable/slippable/connectable with the contents as media limits. New Compound

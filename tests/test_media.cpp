@@ -5,6 +5,7 @@
 #include "vela/media/Effects.h"
 #include "vela/media/Export.h"
 #include "vela/media/Media.h"
+#include "vela/media/Proxy.h"
 #include "vela/media/Render.h"
 #include "vela/media/TestMedia.h"
 
@@ -721,4 +722,187 @@ TEST_CASE("audio inside compound clips mixes like the contents") {
         }
     REQUIRE(checked > 100);
     CHECK(doubled == checked);
+}
+
+// ---- Proxy media (T2-PROXY) ------------------------------------------------------------
+
+namespace {
+
+// Every frame of `path` decoded in order plus a few random seeks: all codes must be exact.
+void checkFrameExact(const std::string& path, int64_t frames) {
+    auto codes = decodeCodes(path);
+    REQUIRE(int64_t(codes.size()) == frames);
+    int correct = 0;
+    for (int64_t i = 0; i < frames; ++i) correct += codes[size_t(i)] == i;
+    CHECK(correct == frames);
+    VideoDecoder dec;
+    REQUIRE(dec.open(path));
+    const FrameRate r = dec.info().frameRate;
+    for (int64_t k : {frames - 1, int64_t(3), frames / 2, int64_t(0), frames - 7}) {
+        auto img = dec.frameAt(r.frameToTicks(k));
+        REQUIRE(img);
+        CHECK(readFrameCode(*img) == k);
+        // Mid-frame times show the same frame (pts-exact, not rounded to the next one).
+        img = dec.frameAt(r.frameToTicks(k) + r.frameDuration() / 2);
+        REQUIRE(img);
+        CHECK(readFrameCode(*img) == k);
+    }
+}
+
+}  // namespace
+
+TEST_CASE("proxy media keeps frame rate, duration and every frame code (30 and 29.97 fps)") {
+    struct Case {
+        const char* name;
+        int64_t frames;
+        FrameRate rate;
+    };
+    for (const Case& c : {Case{"proxy-src-30.mp4", 90, {30, 1}}, Case{"proxy-src-2997.mp4", 61, {30000, 1001}}}) {
+        INFO(c.name);
+        const std::string src = makeClip(c.name, c.frames, 31, c.rate, VideoCodec::MPEG4, 640, 360);
+        const std::string dst = pathToUtf8(workDir() / "proxies" / (std::string(c.name) + "-proxy.mov"));
+        double last = 0;
+        int64_t calls = 0;
+        ProxyResult r = createProxy(src, dst, {}, [&](double f) {
+            CHECK(f >= last);
+            last = f;
+            ++calls;
+            return true;
+        });
+        INFO(r.error);
+        REQUIRE(r.ok);
+        CHECK(calls == c.frames);
+        CHECK(last == 1.0);
+        CHECK(r.frames == c.frames);
+        CHECK_FALSE(r.encoder.empty());
+        auto po = probeMedia(src), pp = probeMedia(dst);
+        REQUIRE(po.ok);
+        REQUIRE(pp.ok);
+        CHECK(pp.info.frameRate == po.info.frameRate);
+        CHECK(pp.info.duration == po.info.duration);
+        CHECK(pp.info.width == 320);
+        CHECK(pp.info.height == 180);
+        CHECK_FALSE(pp.info.hasAudio);  // audio always plays from the original
+        CHECK(pp.info.container.find("mov") != std::string::npos);
+        checkFrameExact(dst, c.frames);
+        // No temporary file is left next to it.
+        for (const auto& e : fs::directory_iterator(pathFromUtf8(dst).parent_path()))
+            CHECK(e.path().filename().u8string().find(u8"vela-partial") == std::u8string::npos);
+    }
+}
+
+TEST_CASE("every proxy codec of the plan writes frame-exact proxies") {
+    const std::string src = makeClip("proxy-codecs-src.mp4", 30, 32, {30, 1}, VideoCodec::MPEG4, 640, 360);
+    int tried = 0;
+    for (VideoCodec c : proxyCodecPlan()) {
+        INFO(videoCodecName(c));
+        if (availableEncoders(c, 320, 180).empty()) {
+            WARN(std::string("not available on this machine: ") + videoCodecName(c));
+            continue;
+        }
+        ProxyOptions o;
+        o.useForceCodec = true;
+        o.forceCodec = c;
+        const std::string dst = pathToUtf8(workDir() / ("proxy-codec-" + std::to_string(int(c)) + ".mov"));
+        ProxyResult r = createProxy(src, dst, o);
+        INFO(r.error);
+        REQUIRE(r.ok);
+        ++tried;
+        CHECK(probeMedia(dst).info.duration == probeMedia(src).info.duration);
+        checkFrameExact(dst, 30);
+    }
+    CHECK(tried >= 1);  // MPEG-4 Part 2 is always available
+}
+
+TEST_CASE("proxy preview renders the same frames; missing proxies fall back; export uses originals") {
+    Project proj;
+    Asset a = importAsset(proj, makeClip("proxy-edit-src.mp4", 90, 33, {30, 1}, VideoCodec::MPEG4, 640, 360));
+    const std::string proxy = pathToUtf8(workDir() / "proxy-edit.mov");
+    REQUIRE(createProxy(a.path, proxy).ok);
+    proj.assets[a.id].proxyPath = proxy;
+    a = proj.assets[a.id];
+    Sequence seq;
+    seq.id = proj.allocateId();
+    seq.format = {320, 180, FrameRate(30, 1)};
+    const FrameRate rate = seq.format.frameRate;
+    Timeline tl(seq, proj.nextId, [&](const Clip&) { return MediaLimits{0, a.info.duration}; });
+    // An edited timeline: frames 50..69, then 5..24 at half speed (40 frames), then 80..89.
+    REQUIRE(tl.append(tl.makeMediaClip(a, rate.frameToTicks(50), rate.frameToTicks(20))));
+    REQUIRE(tl.append(tl.makeMediaClip(a, rate.frameToTicks(5), rate.frameToTicks(20))));
+    REQUIRE(tl.setSpeed(seq.primary[1].id, {1, 2}));
+    REQUIRE(tl.append(tl.makeMediaClip(a, rate.frameToTicks(80), rate.frameToTicks(10))));
+    const int64_t total = rate.ticksToFrame(sequenceDuration(seq));
+    REQUIRE(total == 70);
+
+    FrameRenderer original, proxied;
+    proxied.setUseProxies(true);
+    std::vector<int> expected;
+    for (int64_t f = 0; f < total; ++f) {
+        const Ticks t = rate.frameToTicks(f);
+        const int want = readFrameCode(*original.render(proj, seq, t, 320, 180));
+        expected.push_back(want);
+        CHECK(readFrameCode(*proxied.render(proj, seq, t, 320, 180)) == want);
+    }
+    CHECK(expected[0] == 50);
+    CHECK(expected[20] == 5);
+    CHECK(expected[22] == 6);
+    CHECK(expected[69] == 89);
+    CHECK(original.proxyDecoderCount() == 0);
+    CHECK(proxied.proxyDecoderCount() >= 1);
+
+    // The proxy is really what is shown: point it at a differently coloured clip.
+    const std::string other = makeClip("proxy-other.mp4", 90, 34, {30, 1}, VideoCodec::MPEG4, 640, 360);
+    proj.assets[a.id].proxyPath = other;
+    FrameRenderer p2;
+    p2.setUseProxies(true);
+    double cp[3], co[3];
+    meanColor(*p2.render(proj, seq, 0, 320, 180), 0, 60, 320, 100, cp);
+    meanColor(*original.render(proj, seq, 0, 320, 180), 0, 60, 320, 100, co);
+    CHECK(std::abs(cp[0] - co[0]) + std::abs(cp[1] - co[1]) + std::abs(cp[2] - co[2]) > 30);
+
+    // Export never uses proxies: the output matches the original render.
+    ExportSettings s;
+    s.path = pathToUtf8(workDir() / "proxy-export.mp4");
+    s.codec = VideoCodec::MPEG4;
+    REQUIRE(exportSequence(proj, seq, s).ok);
+    {
+        VideoDecoder dec;
+        REQUIRE(dec.open(s.path));
+        double ce[3];
+        meanColor(*dec.frameAt(0), 0, 60, 320, 100, ce);
+        CHECK(std::abs(ce[0] - co[0]) + std::abs(ce[1] - co[1]) + std::abs(ce[2] - co[2]) < 12);
+        auto codes = decodeCodes(s.path);
+        REQUIRE(codes.size() == 70);
+        CHECK(codes == expected);
+    }
+
+    // A missing proxy falls back to the original (frame-exact, no proxy decoder).
+    proj.assets[a.id].proxyPath = pathToUtf8(workDir() / "no-such-proxy.mov");
+    FrameRenderer p3;
+    p3.setUseProxies(true);
+    for (int64_t f : {0, 25, 69}) CHECK(readFrameCode(*p3.render(proj, seq, rate.frameToTicks(f), 320, 180)) == expected[size_t(f)]);
+    CHECK(p3.proxyDecoderCount() == 0);
+}
+
+TEST_CASE("proxy creation can be cancelled and leaves nothing behind") {
+    const std::string src = makeClip("proxy-cancel-src.mp4", 90, 35, {30, 1}, VideoCodec::MPEG4, 640, 360);
+    const fs::path dir = workDir() / "proxy-cancel";
+    const std::string dst = pathToUtf8(dir / "c-proxy.mov");
+    int n = 0;
+    ProxyResult r = createProxy(src, dst, {}, [&](double) { return ++n < 10; });
+    CHECK_FALSE(r.ok);
+    CHECK(r.cancelled);
+    CHECK(fs::is_empty(dir));
+    // Missing files are refused with a message and nothing is written.
+    ProxyResult bad = createProxy(pathToUtf8(workDir() / "missing.mp4"), pathToUtf8(dir / "m.mov"));
+    CHECK_FALSE(bad.ok);
+    CHECK_FALSE(bad.error.empty());
+    CHECK(fs::is_empty(dir));
+    Asset still;
+    still.info.hasVideo = true;
+    still.info.isStill = true;
+    CHECK_FALSE(proxySupported(still));
+    still.id = 7;
+    still.path = "C:/x/My Clip.mov";
+    CHECK(proxyFileName(still) == "My Clip-7-proxy.mov");
 }

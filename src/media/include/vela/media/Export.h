@@ -26,7 +26,8 @@ struct SwsContext;
 
 namespace vela {
 
-enum class VideoCodec { H264, HEVC, ProRes422, ProRes422HQ, MPEG4, FFV1 };
+// ProRes422Proxy is used for proxy media (macOS); exports offer the others.
+enum class VideoCodec { H264, HEVC, ProRes422, ProRes422HQ, MPEG4, FFV1, ProRes422Proxy };
 enum class AudioCodec { AAC, PCM16, None };
 
 const char* videoCodecName(VideoCodec c);
@@ -43,6 +44,7 @@ struct WriterParams {
     int64_t videoBitrate = 0;  // 0 = automatic from resolution and rate
     std::string forceEncoder;  // exact FFmpeg encoder name (optional)
     int rotation = 0;          // display rotation metadata, clockwise degrees (tests, camera-style output)
+    int keyframeInterval = 0;  // frames between keyframes (0 = automatic); proxies use short GOPs for scrubbing
     AudioCodec audioCodec = AudioCodec::AAC;
     int sampleRate = 48000;
     int channels = 2;

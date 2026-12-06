@@ -53,6 +53,11 @@ struct Asset {
     MediaInfo info;
     bool online = true;        // false if the file is missing (needs relink)
     TimeRange marked{0, 0};    // browser In/Out in source time (duration 0 = whole clip)
+    // Optional proxy file (absolute, UTF-8): a lower-resolution copy of the video with the
+    // same frame rate, duration and timestamps (local time 0 = the original's first frame).
+    // Only the preview renderer uses it, and only when proxy preview is on; export and
+    // audio always use `path`. Empty = no proxy. A missing proxy falls back to `path`.
+    std::string proxyPath;
 };
 
 enum class ClipKind { Media, Gap, Storyline, Title, Compound };

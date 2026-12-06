@@ -20,6 +20,12 @@ add_library(vela_ui STATIC
     AudioMeter.cpp AudioMeter.h
     AiPanel.cpp AiPanel.h
     ModelManager.cpp ModelManager.h
+    ProxyManager.cpp ProxyManager.h
+    RenderQueue.cpp RenderQueue.h
+    RenderQueuePanel.cpp RenderQueuePanel.h
+    Shortcuts.cpp Shortcuts.h
+    Workspaces.cpp Workspaces.h
+    Presets.cpp Presets.h
 )
 set_target_properties(vela_ui PROPERTIES AUTOMOC ON)
 target_include_directories(vela_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

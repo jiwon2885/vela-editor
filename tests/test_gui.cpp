@@ -12,6 +12,10 @@
 #include "Playback.h"
 #include "TimelineWidget.h"
 #include "ExportDialog.h"
+#include "ProxyManager.h"
+#include "RenderQueue.h"
+#include "RenderQueuePanel.h"
+#include "Shortcuts.h"
 #include "TitleRenderer.h"
 
 #include "vela/core/ProjectIO.h"
@@ -37,17 +41,24 @@
 #include <QLineEdit>
 #include <QUrl>
 #include <QPlainTextEdit>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QSlider>
 #include <QToolButton>
 #include <QListWidget>
 #include <QMenu>
+#include <QSettings>
 #include <QSignalSpy>
+#include <QSplitter>
+#include <QTabWidget>
+#include <QTableWidget>
+#include <QTimer>
 #include <QTest>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <set>
@@ -1174,6 +1185,551 @@ TEST_CASE("GUI: shape mask from the Effects browser, parameters in the Inspector
     double corner[3];
     meanColor(*img, 0, 0, 30, 20, corner);
     CHECK(corner[0] + corner[1] + corner[2] < 3);
+}
+
+// ---- Proxy media, render queue, shortcuts, workspaces, presets (T2-PROXY, T2-PREFS) ------
+
+namespace {
+
+// QSettings of this test go to a private INI folder: ctest runs GUI test cases in parallel
+// processes that would otherwise share (and race on) the user's settings.
+struct IsolatedSettings {
+    explicit IsolatedSettings(const std::string& name) {
+        const auto dir = workDir() / ("settings-" + name);
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, QString::fromStdString(pathToUtf8(dir)));
+    }
+    ~IsolatedSettings() { QSettings::setDefaultFormat(QSettings::NativeFormat); }
+};
+
+QString makeLargeMedia(const std::string& name, int seed, int64_t frames) {
+    auto p = workDir() / name;
+    if (!fs::exists(p)) {
+        TestPattern t;
+        t.width = 640;
+        t.height = 360;
+        t.frames = frames;
+        t.colorSeed = seed;
+        REQUIRE(generateTestMedia(pathToUtf8(p), t));
+    }
+    return QString::fromStdString(pathToUtf8(p));
+}
+
+Image toImage(const QImage& q) {
+    const QImage c = q.convertToFormat(QImage::Format_RGBA8888);
+    Image img(c.width(), c.height());
+    for (int y = 0; y < c.height(); ++y) std::memcpy(img.row(y), c.constScanLine(y), size_t(c.width()) * 4);
+    return img;
+}
+
+// The viewer frame the playback engine delivers for time t (after any pending re-render).
+Image viewerFrame(Gui& g, Ticks t) {
+    QTest::qWait(150);  // let a re-render triggered by a mode change arrive first
+    QSignalSpy spy(g.play, &PlaybackEngine::frameReady);
+    g.play->seek(t);
+    REQUIRE(QTest::qWaitFor([&] { return !spy.isEmpty() && spy.last().at(1).toLongLong() == t; }, 10000));
+    QTest::qWait(150);
+    return toImage(spy.last().at(0).value<QImage>());
+}
+
+bool samePixels(const Image& a, const Image& b) { return a.width == b.width && a.height == b.height && a.pixels == b.pixels; }
+
+}  // namespace
+
+TEST_CASE("GUI: Create Proxy Media runs in the background; proxy preview shows frame-exact proxies; export uses originals") {
+    IsolatedSettings iso("proxy");
+    Gui g;
+    const auto cache = workDir() / "proxy-cache";
+    g.w.proxyManager()->setCacheFolder(QString::fromStdString(pathToUtf8(cache)));
+    appendClip(g, makeLargeMedia("gui-proxy.mp4", 5, 60));
+    REQUIRE(g.seq().primary.size() == 1);
+    const ObjectId assetId = g.doc->project().assets.begin()->first;
+
+    selectAsset(g.w, 0);
+    action(g.w, "Create Proxy Media")->trigger();
+    REQUIRE(g.w.proxyManager()->busy());  // queued on the worker: the call returned at once
+    // The UI keeps working while the proxy is written: edit and undo.
+    g.play->seek(g.rate().frameToTicks(30));
+    action(g.w, "Blade")->trigger();
+    CHECK(g.seq().primary.size() == 2);
+    action(g.w, "Undo")->trigger();
+    REQUIRE(g.w.proxyManager()->waitForIdle(120000));
+    const Asset& a = g.doc->project().assets.at(assetId);
+    REQUIRE_FALSE(a.proxyPath.empty());
+    const fs::path proxy = pathFromUtf8(a.proxyPath);
+    CHECK(fs::exists(proxy));
+    CHECK(proxy.parent_path() == cache);  // unsaved project: the cache folder
+    auto pp = probeMedia(a.proxyPath);
+    REQUIRE(pp.ok);
+    CHECK(pp.info.duration == a.info.duration);
+    CHECK(pp.info.frameRate == a.info.frameRate);
+    CHECK(pp.info.width == 320);
+    CHECK(pp.info.height == 180);
+    {
+        VideoDecoder dec;
+        REQUIRE(dec.open(a.proxyPath));
+        int exact = 0;
+        for (int64_t i = 0; i < 60; ++i) exact += readFrameCode(*dec.frameAt(g.rate().frameToTicks(i))) == i;
+        CHECK(exact == 60);
+    }
+    CHECK(g.doc->isDirty());
+
+    // Viewer combo -> proxy preview (the View menu follows).
+    auto* combo = g.w.findChild<QComboBox*>("proxyMode");
+    REQUIRE(combo);
+    const Ticks t = g.rate().frameToTicks(20);
+    const Image original = viewerFrame(g, t);
+    {
+        FrameRenderer fr;  // the original media at the same size: what the viewer showed
+        auto snap = g.doc->snapshot();
+        CHECK(samePixels(*fr.render(snap->project, snap->sequence(), t, original.width, original.height), original));
+    }
+    combo->setCurrentIndex(1);
+    emit combo->activated(1);
+    CHECK(g.play->useProxies());
+    CHECK(g.w.proxyPreview());
+    CHECK(action(g.w, "Proxy Media")->isChecked());
+    const Image proxied = viewerFrame(g, t);
+    CHECK(readFrameCode(proxied) == 20);         // the same frame...
+    CHECK_FALSE(samePixels(proxied, original));  // ...decoded from the proxy file
+    // Export always renders the originals, even with proxy preview on.
+    ExportSettings s;
+    s.path = pathToUtf8(workDir() / "gui-proxy-export.mp4");
+    s.codec = VideoCodec::MPEG4;
+    QString msg;
+    REQUIRE(ExportDialog::runExport(g.doc->snapshot(), s, &g.w, &msg));
+    {
+        VideoDecoder dec;
+        REQUIRE(dec.open(s.path));
+        CHECK(readFrameCode(*dec.frameAt(t)) == 20);
+        CHECK(dec.info().width == 640);
+    }
+
+    // Remove Proxy Media deletes the file; preview falls back to the original.
+    selectAsset(g.w, 0);
+    action(g.w, "Remove Proxy Media")->trigger();
+    CHECK(g.doc->project().assets.at(assetId).proxyPath.empty());
+    CHECK(samePixels(viewerFrame(g, t), original));
+    // Deleted once the preview has released it (Windows cannot delete open files).
+    CHECK(QTest::qWaitFor([&] { return !fs::exists(proxy); }, 10000));
+    CHECK(g.w.proxyManager()->pendingDeletes() == 0);
+    action(g.w, "Original Media")->trigger();
+    CHECK_FALSE(g.play->useProxies());
+    CHECK(combo->currentIndex() == 0);
+
+    // Cancelling leaves no proxy and no partial file.
+    selectAsset(g.w, 0);
+    action(g.w, "Create Proxy Media")->trigger();
+    REQUIRE(g.w.proxyManager()->busy());
+    action(g.w, "Cancel Proxy Creation")->trigger();
+    REQUIRE(g.w.proxyManager()->waitForIdle(60000));
+    CHECK(g.doc->project().assets.at(assetId).proxyPath.empty());
+    for (const auto& e : fs::directory_iterator(cache))
+        CHECK(e.path().filename().u8string().find(u8"vela-partial") == std::u8string::npos);
+
+    // Saved project: proxies go next to it, and the path is saved.
+    const QString file = QString::fromStdString(pathToUtf8(workDir() / "proxy-project.vela"));
+    REQUIRE(g.doc->saveAs(file, nullptr));
+    CHECK(g.w.proxyManager()->proxyFolder().endsWith("proxy-project.vela-proxies"));
+    selectAsset(g.w, 0);
+    action(g.w, "Create Proxy Media")->trigger();
+    REQUIRE(g.w.proxyManager()->waitForIdle(120000));
+    const std::string saved = g.doc->project().assets.at(assetId).proxyPath;
+    REQUIRE_FALSE(saved.empty());
+    CHECK(pathFromUtf8(saved).parent_path() == workDir() / "proxy-project.vela-proxies");
+    REQUIRE(g.doc->save(nullptr));
+    Project reopened;
+    REQUIRE(loadProject(pathFromUtf8(file.toStdString()), reopened));
+    CHECK(reopened.assets.at(assetId).proxyPath == saved);
+}
+
+TEST_CASE("GUI: two exports in the Render Queue render their snapshots while editing continues") {
+    IsolatedSettings iso("queue");
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    REQUIRE(sequenceDuration(g.seq()) == g.rate().frameToTicks(90));
+    const std::string out1 = pathToUtf8(workDir() / "queue-1.mp4");
+    const std::string out2 = pathToUtf8(workDir() / "queue-2.mp4");
+    fs::remove(pathFromUtf8(out1));
+    fs::remove(pathFromUtf8(out2));
+
+    // Job 1 through File > Export… and the dialog's "Add to Queue" button.
+    bool clicked = false;
+    QTimer poke;
+    QObject::connect(&poke, &QTimer::timeout, [&] {
+        for (QWidget* w : QApplication::topLevelWidgets()) {
+            auto* dlg = qobject_cast<ExportDialog*>(w);
+            if (!dlg || !dlg->isVisible() || clicked) continue;
+            dlg->setCodec(VideoCodec::MPEG4);
+            dlg->setOutputPath(QString::fromStdString(out1));
+            if (auto* b = dlg->findChild<QPushButton*>("exportAddToQueue")) {
+                clicked = true;
+                b->click();
+            }
+        }
+    });
+    poke.start(50);
+    action(g.w, "Export…")->trigger();
+    poke.stop();
+    REQUIRE(clicked);
+    RenderQueue* q = g.w.renderQueue();
+    REQUIRE(q->jobs().size() == 1);
+    CHECK(pathFromUtf8(q->jobs()[0].settings.path) == pathFromUtf8(out1));
+    CHECK(q->jobs()[0].settings.codec == VideoCodec::MPEG4);
+    auto* panel = g.w.findChild<RenderQueuePanel*>("renderQueuePanel");
+    REQUIRE(panel);
+    CHECK(panel->isVisible());
+
+    // Keep editing while job 1 renders: the second clip is NOT in job 1's snapshot.
+    appendClip(g, makeMedia("gui-b.mp4", 2));
+    REQUIRE(sequenceDuration(g.seq()) == g.rate().frameToTicks(180));
+    ExportSettings s2;
+    s2.path = out2;
+    s2.codec = VideoCodec::MPEG4;
+    QString err;
+    const int job2 = g.w.queueExport(s2, &err);
+    REQUIRE(job2);
+    // The same output twice while pending is refused.
+    CHECK_FALSE(g.w.queueExport(s2, &err));
+    CHECK(err.contains("already"));
+    CHECK(q->busy());
+    auto* bar = g.w.findChild<QProgressBar*>("renderQueueProgress");
+    REQUIRE(bar);
+    CHECK(bar->isVisibleTo(&g.w));
+
+    // A third job, cancelled before it starts: nothing is written.
+    ExportSettings s3 = s2;
+    s3.path = pathToUtf8(workDir() / "queue-3.mp4");
+    const int job3 = g.w.queueExport(s3, &err);
+    REQUIRE(job3);
+    REQUIRE(q->cancel(job3));
+    CHECK(q->job(job3)->status == RenderStatus::Cancelled);
+
+    REQUIRE(q->waitForIdle(180000));
+    REQUIRE(q->jobs().size() == 3);
+    INFO(q->jobs()[0].message.toStdString() << " / " << q->jobs()[1].message.toStdString());
+    CHECK(q->jobs()[0].status == RenderStatus::Done);
+    CHECK(q->jobs()[1].status == RenderStatus::Done);
+    CHECK_FALSE(fs::exists(pathFromUtf8(s3.path)));
+    CHECK_FALSE(bar->isVisibleTo(&g.w));
+    {
+        VideoDecoder dec;
+        REQUIRE(dec.open(out1));
+        const FrameRate r = dec.info().frameRate;
+        CHECK(r.ticksToNearestFrame(dec.info().duration) == 90);  // the snapshot taken when queued
+        CHECK(readFrameCode(*dec.frameAt(r.frameToTicks(10))) == 10);
+        CHECK(readFrameCode(*dec.frameAt(r.frameToTicks(89))) == 89);
+    }
+    {
+        VideoDecoder dec;
+        REQUIRE(dec.open(out2));
+        const FrameRate r = dec.info().frameRate;
+        CHECK(r.ticksToNearestFrame(dec.info().duration) == 180);
+        CHECK(readFrameCode(*dec.frameAt(r.frameToTicks(10))) == 10);
+        CHECK(readFrameCode(*dec.frameAt(r.frameToTicks(100))) == 10);  // gui-b, its frame 10
+    }
+    // The panel lists the results; finished jobs can be removed.
+    auto* table = panel->findChild<QTableWidget*>("renderQueueTable");
+    REQUIRE(table);
+    CHECK(table->rowCount() == 3);
+    CHECK(table->item(0, 3)->text() == "Done");
+    CHECK(table->item(2, 3)->text() == "Cancelled");
+    panel->selectJob(job3);
+    auto* remove = panel->findChild<QPushButton*>("queueRemove");
+    REQUIRE(remove);
+    REQUIRE(remove->isEnabled());
+    remove->click();
+    CHECK(q->jobs().size() == 2);
+    auto* clear = panel->findChild<QPushButton*>("queueClear");
+    clear->click();
+    CHECK(q->jobs().empty());
+}
+
+TEST_CASE("GUI: shortcut remap persists; conflicts are refused or swapped; presets export and import") {
+    IsolatedSettings iso("shortcuts");
+    const QString blade = "Clip/Blade", dissolve = "Clip/Add Cross Dissolve";
+    const QString presetFile = QString::fromStdString(pathToUtf8(workDir() / "my-shortcuts.json"));
+    auto checkUnique = [](MainWindow& w) {
+        std::set<QString> seen;
+        for (QAction* a : w.findChildren<QAction*>())
+            for (const QKeySequence& k : a->shortcuts()) {
+                if (k.isEmpty()) continue;
+                INFO(k.toString().toStdString() << " " << a->text().toStdString());
+                CHECK(seen.insert(k.toString(QKeySequence::PortableText)).second);
+            }
+    };
+    {
+        Gui g;
+        ShortcutManager* sm = g.w.shortcutManager();
+        REQUIRE(sm);
+        REQUIRE(sm->entry(blade));
+        REQUIRE(sm->entry(dissolve));
+        CHECK(sm->entries().size() > 60);  // every menu command is listed
+        CHECK(sm->shortcuts(blade) == QList<QKeySequence>{QKeySequence("Ctrl+B")});
+        CHECK(sm->entry("Edit/Undo"));  // ids use the original text, not "Undo Blade"
+
+        // Remap Blade to a free key; the real keyboard path uses it.
+        REQUIRE(sm->setShortcut(blade, QKeySequence("Ctrl+Shift+K"), ShortcutManager::Conflict::Refuse));
+        CHECK(action(g.w, "Blade")->shortcut() == QKeySequence("Ctrl+Shift+K"));
+        CHECK_FALSE(sm->isDefault(blade));
+        appendClip(g, makeMedia("gui-a.mp4", 1));
+        g.play->seek(g.rate().frameToTicks(30));
+        QTest::keyClick(&g.w, Qt::Key_K, Qt::ControlModifier | Qt::ShiftModifier);
+        if (g.seq().primary.size() == 1) action(g.w, "Blade")->trigger();  // headless focus fallback
+        CHECK(g.seq().primary.size() == 2);
+
+        // Conflict, refused: Ctrl+T belongs to Add Cross Dissolve.
+        QString err;
+        CHECK_FALSE(sm->setShortcut(blade, QKeySequence("Ctrl+T"), ShortcutManager::Conflict::Refuse, &err));
+        CHECK(err.contains("Add Cross Dissolve"));
+        CHECK(sm->shortcuts(blade) == QList<QKeySequence>{QKeySequence("Ctrl+Shift+K")});
+        CHECK(sm->shortcuts(dissolve) == QList<QKeySequence>{QKeySequence("Ctrl+T")});
+
+        // The dialog: search, then assign with a confirmed swap.
+        ShortcutsDialog dlg(sm, &g.w);
+        auto* search = dlg.findChild<QLineEdit*>("shortcutSearch");
+        REQUIRE(search);
+        const int all = dlg.visibleRows();
+        search->setText("cross dissolve");
+        CHECK(dlg.visibleRows() == 1);
+        search->clear();
+        CHECK(dlg.visibleRows() == all);
+        QString askedKey, askedOther;
+        dlg.setConflictHandler([&](const QString& key, const QString& other) {
+            askedKey = key;
+            askedOther = other;
+            return false;  // first: decline
+        });
+        REQUIRE(dlg.selectCommand(blade));
+        CHECK_FALSE(dlg.assignToSelected(QKeySequence("Ctrl+T")));
+        CHECK(askedOther.contains("Add Cross Dissolve"));
+        CHECK(sm->shortcuts(blade) == QList<QKeySequence>{QKeySequence("Ctrl+Shift+K")});
+        dlg.setConflictHandler([](const QString&, const QString&) { return true; });  // now: swap
+        REQUIRE(dlg.assignToSelected(QKeySequence("Ctrl+T")));
+        CHECK(sm->shortcuts(blade) == QList<QKeySequence>{QKeySequence("Ctrl+T")});
+        CHECK(sm->shortcuts(dissolve) == QList<QKeySequence>{QKeySequence("Ctrl+Shift+K")});
+        CHECK(action(g.w, "Add Cross Dissolve")->shortcut() == QKeySequence("Ctrl+Shift+K"));
+        checkUnique(g.w);
+        REQUIRE(sm->exportPreset(presetFile));
+    }
+    {
+        // Persistence: a new window starts with the remapped keys.
+        Gui g;
+        ShortcutManager* sm = g.w.shortcutManager();
+        CHECK(action(g.w, "Blade")->shortcut() == QKeySequence("Ctrl+T"));
+        CHECK(action(g.w, "Add Cross Dissolve")->shortcut() == QKeySequence("Ctrl+Shift+K"));
+        checkUnique(g.w);
+        // Reset to defaults, then import the exported preset.
+        sm->resetAll();
+        CHECK(action(g.w, "Blade")->shortcut() == QKeySequence("Ctrl+B"));
+        CHECK(action(g.w, "Add Cross Dissolve")->shortcut() == QKeySequence("Ctrl+T"));
+        CHECK_FALSE(QSettings().contains("shortcuts/overrides"));
+        QString err;
+        REQUIRE(sm->importPreset(presetFile, &err));
+        CHECK(action(g.w, "Blade")->shortcut() == QKeySequence("Ctrl+T"));
+        checkUnique(g.w);
+        // A preset that gives one key to two commands is refused without changes.
+        const QString bad = QString::fromStdString(pathToUtf8(workDir() / "bad-shortcuts.json"));
+        {
+            QFile f(bad);
+            REQUIRE(f.open(QIODevice::WriteOnly));
+            f.write(R"({"format":"vela.shortcuts","version":1,"shortcuts":{"Clip/Blade":["Ctrl+J"],"Clip/Insert":["Ctrl+J"]}})");
+        }
+        CHECK_FALSE(sm->importPreset(bad, &err));
+        CHECK(err.contains("two commands"));
+        CHECK(action(g.w, "Blade")->shortcut() == QKeySequence("Ctrl+T"));
+        // Reset one command: Blade gets Ctrl+B back; Ctrl+T stays free of duplicates.
+        sm->resetToDefault(blade);
+        CHECK(action(g.w, "Blade")->shortcut() == QKeySequence("Ctrl+B"));
+        checkUnique(g.w);
+        sm->resetAll();
+    }
+}
+
+TEST_CASE("GUI: workspaces switch panels and restore saved layouts") {
+    IsolatedSettings iso("workspaces");
+    QList<int> savedSizes;
+    {
+        Gui g;
+        CHECK(g.w.workspaceNames().mid(0, 3) == QStringList{"Default", "Color", "Audio"});
+        auto* scopes = g.w.findChild<ScopesWidget*>();
+        auto* insp = g.w.findChild<Inspector*>();
+        auto* tabs = g.w.findChild<QTabWidget*>("browserTabs");
+        auto* meter = g.w.findChild<AudioMeter*>("audioMeter");
+        REQUIRE(scopes);
+        REQUIRE(insp);
+        REQUIRE(tabs);
+        REQUIRE(meter);
+        QSplitter* hsplit = qobject_cast<QSplitter*>(tabs->parentWidget());
+        REQUIRE(hsplit);
+
+        REQUIRE(g.w.applyWorkspace("Color"));
+        CHECK(scopes->isVisibleTo(&g.w));
+        CHECK(action(g.w, "Video Scopes")->isChecked());
+        CHECK(tabs->currentIndex() == 1);  // Effects
+        CHECK_FALSE(meter->isVisibleTo(&g.w));
+        REQUIRE(g.w.applyWorkspace("Audio"));
+        CHECK_FALSE(scopes->isVisibleTo(&g.w));
+        CHECK(meter->isVisibleTo(&g.w));
+        CHECK(insp->isVisibleTo(&g.w));
+        REQUIRE(g.w.applyWorkspace("Default"));
+        CHECK(tabs->currentIndex() == 0);
+        CHECK(g.w.currentWorkspace() == "Default");
+
+        // A custom layout: Inspector hidden (View menu), scopes shown, browser narrower.
+        action(g.w, "Inspector")->trigger();
+        CHECK_FALSE(insp->isVisibleTo(&g.w));
+        action(g.w, "Video Scopes")->trigger();
+        CHECK(scopes->isVisibleTo(&g.w));
+        QList<int> sizes = hsplit->sizes();
+        const int total = sizes[0] + sizes[1];
+        hsplit->setSizes({200, total - 200, 0});
+        QApplication::processEvents();
+        savedSizes = hsplit->sizes();
+        REQUIRE(g.w.saveWorkspace("My Edit"));
+        CHECK(g.w.workspaceNames().contains("My Edit"));
+        QString err;
+        CHECK_FALSE(g.w.saveWorkspace("Color", &err));  // built-in names are reserved
+        CHECK_FALSE(err.isEmpty());
+
+        REQUIRE(g.w.applyWorkspace("Default"));
+        CHECK(insp->isVisibleTo(&g.w));
+        CHECK_FALSE(scopes->isVisibleTo(&g.w));
+        REQUIRE(g.w.applyWorkspace("My Edit"));
+        QApplication::processEvents();
+        CHECK_FALSE(insp->isVisibleTo(&g.w));
+        CHECK(scopes->isVisibleTo(&g.w));
+        CHECK(std::abs(hsplit->sizes()[0] - savedSizes[0]) <= 2);
+
+        // View > Workspaces lists it, checked; choosing an item applies it.
+        auto* menu = g.w.findChild<QMenu*>("workspacesMenu");
+        REQUIRE(menu);
+        QAction* mine = nullptr;
+        QAction* def = nullptr;
+        for (QAction* a : menu->actions()) {
+            if (a->text() == "My Edit") mine = a;
+            if (a->text() == "Default") def = a;
+        }
+        REQUIRE(mine);
+        REQUIRE(def);
+        CHECK(mine->isChecked());
+        def->trigger();
+        CHECK(insp->isVisibleTo(&g.w));
+        CHECK(g.w.currentWorkspace() == "Default");
+    }
+    {
+        // Saved workspaces persist across sessions.
+        Gui g;
+        CHECK(g.w.workspaceNames().contains("My Edit"));
+        REQUIRE(g.w.applyWorkspace("My Edit"));
+        CHECK(g.w.findChild<ScopesWidget*>()->isVisibleTo(&g.w));
+        CHECK_FALSE(g.w.findChild<Inspector*>()->isVisibleTo(&g.w));
+        REQUIRE(g.w.removeWorkspace("My Edit"));
+        CHECK_FALSE(g.w.workspaceNames().contains("My Edit"));
+        CHECK_FALSE(g.w.applyWorkspace("My Edit"));
+        REQUIRE(g.w.applyWorkspace("Default"));
+    }
+}
+
+TEST_CASE("GUI: effect preset saved from one clip and applied to another; user export presets") {
+    IsolatedSettings iso("presets");
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    appendClip(g, makeMedia("gui-b.mp4", 2));
+    REQUIRE(g.seq().primary.size() == 2);
+    const ObjectId id0 = g.seq().primary[0].id, id1 = g.seq().primary[1].id;
+    const FrameRate r = g.rate();
+    auto* fx = g.w.findChild<EffectsBrowser*>();
+    REQUIRE(fx);
+    auto* save = fx->findChild<QPushButton*>("effectsSavePreset");
+    auto* apply = fx->findChild<QPushButton*>("effectsApply");
+    REQUIRE(save);
+    REQUIRE(apply);
+
+    // Clip 0: Black & White with an animated amount, plus an audio Gain of -6 dB.
+    g.doc->setSelection({id0});
+    CHECK_FALSE(save->isEnabled());  // no effects yet
+    REQUIRE(fx->selectItem(EffectsBrowser::EffectsPage, "black-white"));
+    REQUIRE(fx->applyCurrent());
+    REQUIRE(fx->selectItem(EffectsBrowser::EffectsPage, "audio:gain"));
+    REQUIRE(fx->applyCurrent());
+    REQUIRE(g.doc->edit("Animate", [&](Timeline& t) {
+        auto pc = t.find(id0);
+        std::vector<Effect> v = pc->clip->effects;
+        v[0].params["amount"].keys = {{pc->clip->start + r.frameToTicks(10), 0.0, Interp::Linear},
+                                      {pc->clip->start + r.frameToTicks(20), 1.0, Interp::Linear}};
+        std::vector<Effect> a = pc->clip->audioEffects;
+        a[0].params["gain"].value = -6.0;
+        if (auto e = t.setEffects(id0, v); !e) return e;
+        return t.setAudioEffects(id0, a);
+    }));
+    CHECK(save->isEnabled());
+    REQUIRE(fx->saveSelectedAsPreset("Mono Quiet"));
+    QString err;
+    g.doc->setSelection({});
+    CHECK_FALSE(fx->saveSelectedAsPreset("Nothing", &err));
+
+    // Clip 1 trimmed at its start: the preset's keyframes follow the clip's first frame.
+    REQUIRE(g.doc->edit("Trim", [&](Timeline& t) { return t.rippleTrimStart(id1, r.frameToTicks(15)); }));
+    g.doc->setSelection({id1});
+    REQUIRE(fx->selectItem(EffectsBrowser::EffectsPage, "preset:Mono Quiet"));
+    REQUIRE(apply->isEnabled());
+    QTest::mouseClick(apply, Qt::LeftButton);
+    {
+        auto pc = g.doc->timeline().find(id1);
+        REQUIRE(pc);
+        const Clip& c = *pc->clip;
+        REQUIRE(c.effects.size() == 1);
+        CHECK(c.effects[0].type == "black-white");
+        REQUIRE(c.effects[0].params.at("amount").keys.size() == 2);
+        CHECK(c.effects[0].params.at("amount").keys[0].t == c.start + r.frameToTicks(10));
+        CHECK(c.effects[0].params.at("amount").keys[1].t == c.start + r.frameToTicks(20));
+        REQUIRE(c.audioEffects.size() == 1);
+        CHECK(c.audioEffects[0].type == "gain");
+        CHECK(c.audioEffects[0].params.at("gain").value == -6.0);
+        // Rendered: grey once the animation has finished (25 frames into clip 1).
+        const Ticks at = pc->range.start + r.frameToTicks(25);
+        CHECK(maxChroma(*renderAt(g, at)) <= 1);
+        CHECK(maxChroma(*renderAt(g, pc->range.start)) > 20);  // amount 0 at the clip start
+    }
+    CHECK(g.doc->undoLabel() == "Apply Preset Mono Quiet");
+    action(g.w, "Undo")->trigger();
+    CHECK(g.doc->timeline().find(id1)->clip->effects.empty());
+
+    // Presets are global (QSettings): another browser lists it; it can be removed.
+    {
+        EffectsBrowser other(g.doc, {});
+        CHECK(other.selectItem(EffectsBrowser::EffectsPage, "preset:Mono Quiet"));
+    }
+    REQUIRE(fx->removePreset("Mono Quiet"));
+    CHECK_FALSE(fx->selectItem(EffectsBrowser::EffectsPage, "preset:Mono Quiet"));
+
+    // Export presets: save the dialog's settings, list them after the built-in ones.
+    const QString out = QString::fromStdString(pathToUtf8(workDir() / "preset-out.mp4"));
+    {
+        ExportDialog dlg(g.doc->snapshot(), out);
+        const int builtIns = dlg.presetNames().size();
+        dlg.setCodec(VideoCodec::MPEG4);
+        auto* audio = dlg.findChild<QComboBox*>("exportAudio");
+        REQUIRE(audio);
+        audio->setCurrentIndex(audio->findData(0));  // no audio
+        REQUIRE(dlg.saveUserPreset("Silent Draft"));
+        CHECK(dlg.presetNames().size() == builtIns + 1);
+        CHECK(dlg.presetNames().last() == "Silent Draft");
+        CHECK_FALSE(dlg.saveUserPreset("Web 720p (H.264)", &err));  // built-in names are reserved
+    }
+    {
+        ExportDialog dlg(g.doc->snapshot(), out);
+        REQUIRE(dlg.presetNames().contains("Silent Draft"));
+        CHECK(dlg.settings().audioCodec == AudioCodec::AAC);
+        REQUIRE(dlg.selectPreset("Silent Draft"));
+        CHECK(dlg.settings().codec == VideoCodec::MPEG4);
+        CHECK(dlg.settings().audioCodec == AudioCodec::None);
+        REQUIRE(dlg.deleteUserPreset("Silent Draft"));
+        CHECK_FALSE(dlg.presetNames().contains("Silent Draft"));
+    }
 }
 
 int main(int argc, char** argv) {

@@ -22,6 +22,7 @@ FFmpeg directly. MLT was evaluated on paper but not prototyped; see RESEARCH.md 
 │ MainWindow  MediaBrowser  ViewerWidget  TimelineWidget  Inspector  ExportDialog │
 │ Document (project, selection, undo/redo, gestures)   PlaybackEngine (threads)  │
 │ AiPanel (AI jobs, worker thread)   ModelManager (Qt Network: downloads only)    │
+│ ProxyManager (proxy jobs)  RenderQueue (+panel)  Shortcuts  Workspaces  Presets │
 └───────────────────────────────┬─────────────────────────────────────────────────┘
                                 │ immutable Snapshot (shared_ptr<const>)
 ┌───────────────────────────────▼──── src/ai (no Qt) ─────────────────────────────┐
@@ -31,6 +32,7 @@ FFmpeg directly. MLT was evaluated on paper but not prototyped; see RESEARCH.md 
 ┌───────────────────────────────▼──── src/media (FFmpeg, no Qt) ─────────────────┐
 │ probeMedia  VideoDecoder  AudioDecoder   FrameRenderer  AudioMixer  AudioFx    │
 │ MediaWriter  exportSequence  encoder selection   TestMedia (frame-code media)  │
+│ createProxy (proxy media, Proxy.h)                                              │
 └───────────────────────────────┬─────────────────────────────────────────────────┘
 ┌───────────────────────────────▼──── src/core (pure C++20) ─────────────────────┐
 │ Time (ticks, FrameRate, mulDiv)  Model (Project/Asset/Sequence/Clip)            │
@@ -168,6 +170,50 @@ slower than whisper.cpp's native builds (measured: tiny model, 11 s of speech in
   It encodes with the first encoder that opens from a platform list, supports cancel, reports progress
   and ETA, and deletes partial files.
 
+### Proxy media
+- **Model:** `Asset::proxyPath` (absolute; saved with a `proxyRelativePath` so a moved project folder finds
+  its `<project>.vela-proxies` folder again). No project format bump: older builds ignore the keys.
+  Relinking an asset drops its proxy reference (it was made from the previous file).
+- **Generation** (`media/Proxy.h`, no Qt): decode the original with `VideoDecoder` at half the display size and
+  write frame *n* = the source frame displayed at *n*/rate at pts *n* with `MediaWriter` (video only, `.mov`,
+  ~0.5 s GOP for scrubbing). Frame count = ceil(duration / frame duration), so frame rate, duration, start
+  (local time 0) and every frame code match the original (tested at 30 and 29.97 fps, every codec of the
+  plan). Codec plan: macOS ProRes 422 Proxy (`prores_videotoolbox` → `prores_ks`), then H.264 platform
+  encoder, then MPEG-4 Part 2 (qscale 2). Temporary file + rename; cancel/failure leaves nothing.
+- **Jobs** (`app/ProxyManager`): a FIFO with one worker `std::thread` at a time (bounded), progress in an atomic
+  polled by a 100 ms timer, cancel flag. Results are applied on the UI thread through
+  `Document::setAssetProxy` (not an undo step; marks the project modified) only if
+  `Document::projectEpoch()` is unchanged, otherwise the file is discarded.
+- **Preview:** `FrameRenderer::setUseProxies` (set by `PlaybackEngine::setUseProxies` from the View menu /
+  viewer combo). Decoder-pool entries are keyed by asset **and file**; a proxy that cannot be opened is
+  remembered and the original is used (retried ~300 renders later). Each `render()` closes proxy decoders
+  that are no longer wanted (preview off, proxy removed or replaced), so Windows can delete the file;
+  `ProxyManager` retries deletions until then. Only video comes from a proxy: `AudioMixer` always reads the
+  original. Export never enables proxies.
+
+### Render queue
+`app/RenderQueue` holds jobs {snapshot, settings, status, progress, ETA}. Queuing captures the current
+immutable `Snapshot` (`shared_ptr<const>`), so later edits never change a queued job. Jobs run sequentially on
+one worker `std::thread` calling `exportSequence` (same renderer/mixer as preview, originals only); progress
+is an atomic polled by a 100 ms UI timer, cancel is a flag checked per frame (partial files deleted by
+`exportSequence`). A finished job drops its snapshot. Two pending jobs may not write the same file. Closing
+the window with unfinished jobs asks: wait (modal progress, can stop waiting), cancel them, or keep working;
+destroying the queue cancels and joins. `RenderQueuePanel` (a tool window) shows the jobs; the status bar
+shows a compact progress bar.
+
+### Preferences (app, QSettings per user)
+- **Shortcuts** (`Shortcuts.h`): every menu action is registered after the menus are built (id =
+  "Menu/Submenu/Command" from the original text); defaults are the built-in keys; only overrides are stored
+  (`shortcuts/overrides`, JSON). One key never maps to two actions: assignments that conflict are refused or
+  swapped (the other command gets this command's previous key); imported presets with duplicates are
+  rejected whole; a stored set with duplicates resets to the defaults.
+- **Workspaces** (`Workspaces.h`): panel visibility (browser, Inspector, scopes, meters), browser tab and the
+  three splitters. Built-ins use proportions of the current window; user workspaces store
+  `QSplitter::saveState` (`workspaces/user`).
+- **Presets** (`Presets.h`): export presets (codec, size, bitrate, audio) and effect presets (the
+  `effectChainToJson` format of `ProjectIO.h`; keyframe times stored relative to the clip's first frame and
+  re-based on the target clip; applying appends the effects, one undo step).
+
 ### Audio pipeline
 `AudioMixer::mix(startSample, frames)` (media, no Qt) is the only audio renderer; playback (1024-sample
 chunks), export (one video frame per call), AI analysis and tests all call it. Per call:
@@ -246,8 +292,9 @@ Reconsider only if the custom engine fails Phase 0/1 validation.
 
 ## 6. Threading rules
 - Main thread: UI, `Document`, `QAudioSink`.
-- Background work runs on dedicated threads (playback video/audio workers, export worker) or on the
-  bounded `QThreadPool` (2 threads, for thumbnails). Never block the main thread on decode or encode.
+- Background work runs on dedicated threads (playback video/audio workers, export worker, one proxy worker,
+  one render-queue worker) or on the bounded `QThreadPool` (2 threads, for thumbnails). Never block the main
+  thread on decode or encode.
 - Threads share only immutable `Snapshot`s plus mutex-guarded queues. FFmpeg contexts are never shared
   between threads; each worker owns its own decoders.
 - FFmpeg decoders use at most 8 threads each.

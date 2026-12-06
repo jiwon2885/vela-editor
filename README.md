@@ -33,7 +33,25 @@ workflow and contains no Apple code or design assets. "Final Cut Pro" is a trade
 - **Projects:** JSON project files with atomic saves, autosave and crash recovery, and relinking when a
   folder is moved.
 - **Export:** H.264/HEVC through platform encoders (VideoToolbox, NVENC, Media Foundation),
-  ProRes 422/HQ and MPEG-4, with progress, time remaining and cancel.
+  ProRes 422/HQ and MPEG-4, with progress, time remaining and cancel. Exports always read the original
+  media (never proxies).
+- **Proxy media:** File > Create Proxy Media (or the browser's context menu) writes half-resolution copies in
+  the background (ProRes 422 Proxy on macOS; H.264 through the platform encoder elsewhere; MPEG-4 fallback)
+  to `<project>.vela-proxies` next to the project (the app cache for unsaved projects), with progress and
+  cancel in the status bar. Proxies keep the exact frame rate, frame count and timestamps, so edits are
+  frame-identical. View > Preview Media (or the viewer's Original/Proxy combo) switches the preview; missing
+  proxies fall back to the originals; audio always plays from the originals. Remove Proxy Media deletes them.
+- **Render queue:** "Add to Queue" in the Export dialog renders in the background while you keep editing; each
+  job renders the timeline as it was when queued. View > Render Queue (Ctrl+9) lists jobs with status,
+  progress and time remaining (cancel, remove, reveal output); a compact indicator sits in the status bar, and
+  quitting with unfinished jobs asks whether to cancel them or wait.
+- **Preferences:** Edit > Customize Shortcuts (Ctrl+Alt+K): every menu command with search, key editor,
+  conflict detection (refuse or swap), reset, and JSON preset import/export; saved per user.
+  View > Workspaces: Default, Color (scopes, Effects tab), Audio (meters, wide Inspector, tall timeline) and
+  your own saved layouts (panel visibility and sizes). View > Browser / Inspector (Ctrl+4) / Audio Meters.
+- **User presets:** "Save Preset…" in the Export dialog (listed after the built-in presets) and in the Effects
+  browser (the selected clip's video and audio effect chain; apply it to other clips from the **Presets**
+  category, keyframes follow each clip's first frame).
 
 ## AI features (on-device)
 The **AI** menu and the **AI** tab next to the Effects browser. Everything runs on this computer, media never
@@ -71,6 +89,8 @@ native whisper.cpp builds.
 | Ctrl+I, Ctrl+E | Import / export | Ctrl+S | Save |
 | Alt+G | New compound clip | Ctrl+Shift+G | Break apart clip items |
 | Ctrl+[ | Back to parent timeline | Ctrl+G | Create storyline |
+| Ctrl+Alt+K | Customize shortcuts | Ctrl+9 | Render queue |
+| Ctrl+4 | Show/hide Inspector | Ctrl+7 | Video scopes |
 On macOS, Ctrl maps to ⌘.
 
 ## Build

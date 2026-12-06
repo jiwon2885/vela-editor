@@ -150,6 +150,28 @@ void PlaybackEngine::setPreviewSize(int w, int h) {
     cv_.notify_all();
 }
 
+void PlaybackEngine::setUseProxies(bool on) {
+    {
+        std::lock_guard l(mutex_);
+        if (useProxies_ == on) return;
+        useProxies_ = on;
+        // Show the current frame from the other source (same picture content, different file).
+        if (playing_) {
+            queue_.clear();
+            ++generation_;
+            if (snapshot_) {
+                const FrameRate r = snapshot_->sequence().format.frameRate;
+                nextRenderIndex_ = r.ticksToFrame(clockNow()) + direction_;
+                renderExhausted_ = false;
+            }
+        } else {
+            scrubPending_ = true;
+            scrubTime_ = position_;
+        }
+    }
+    cv_.notify_all();
+}
+
 void PlaybackEngine::seek(Ticks t) {
     bool wasPlaying = playing_;
     if (wasPlaying) pause();
@@ -375,6 +397,7 @@ void PlaybackEngine::videoLoop() {
             epoch = snap->projectEpoch;
             renderer.clear();
         }
+        renderer.setUseProxies(useProxies_.load());
         const auto& seq = snap->sequence();
         // Fit the preview size to the sequence aspect ratio.
         double s = std::min(double(w) / seq.format.width, double(h) / seq.format.height);

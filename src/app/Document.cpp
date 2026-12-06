@@ -179,9 +179,22 @@ bool Document::relinkAsset(ObjectId id, const QString& path, QString* error) {
     it->second.path = QFileInfo(path).absoluteFilePath().toStdString();
     it->second.info = r.info;
     it->second.online = true;
+    // A proxy was made from the previous file and may not match the new one: drop the
+    // reference (the file stays on disk; Create Proxy Media makes a new one).
+    it->second.proxyPath.clear();
     ++projectEpoch_;  // decoders keyed by asset id must reopen the new file
     touch();
     emit mediaRelinked();
+    emit assetsChanged();
+    return true;
+}
+
+bool Document::setAssetProxy(ObjectId id, const std::string& proxyPath) {
+    auto it = project_.assets.find(id);
+    if (it == project_.assets.end()) return false;
+    if (it->second.proxyPath == proxyPath) return true;
+    it->second.proxyPath = proxyPath;
+    touch();
     emit assetsChanged();
     return true;
 }

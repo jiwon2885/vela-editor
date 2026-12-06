@@ -71,6 +71,13 @@ public:
     // compatible: same kinds of streams and at least as long as the clips that use it.
     bool relinkAsset(ObjectId id, const QString& path, QString* error);
 
+    // Sets (or clears, with an empty path) an asset's proxy file. Not an undo step (like
+    // relinking); marks the project modified and updates the snapshot.
+    bool setAssetProxy(ObjectId id, const std::string& proxyPath);
+    // Changes whenever a different project is loaded or media is relinked (asset ids or
+    // their files change meaning); background jobs compare it before applying results.
+    uint64_t projectEpoch() const { return projectEpoch_; }
+
     // Imports media files; returns ids of new assets. Errors are collected per file.
     std::vector<ObjectId> importFiles(const QStringList& paths, QStringList* errors);
 

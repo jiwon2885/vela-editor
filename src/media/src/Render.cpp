@@ -245,14 +245,35 @@ FrameRenderer::~FrameRenderer() = default;
 void FrameRenderer::clear() {
     pool_.clear();
     titleCache_.clear();
+    badProxies_.clear();
+}
+
+size_t FrameRenderer::proxyDecoderCount() const {
+    return size_t(std::count_if(pool_.begin(), pool_.end(), [](const Entry& e) { return e.proxy; }));
 }
 
 VideoDecoder* FrameRenderer::acquire(const Asset& asset, Ticks t) {
-    // Prefer a decoder of this asset positioned just before t (sequential decode, no seek).
+    if (useProxies_ && !asset.proxyPath.empty()) {
+        auto bad = badProxies_.find(asset.proxyPath);
+        if (bad == badProxies_.end() || frame_ >= bad->second) {
+            if (VideoDecoder* d = acquireFile(asset, asset.proxyPath, true, t)) {
+                if (bad != badProxies_.end()) badProxies_.erase(bad);
+                return d;
+            }
+            // Missing or unreadable proxy: use the original; try again ~300 frames later.
+            if (badProxies_.size() > 256) badProxies_.clear();  // bounded
+            badProxies_[asset.proxyPath] = frame_ + 300;
+        }
+    }
+    return acquireFile(asset, asset.path, false, t);
+}
+
+VideoDecoder* FrameRenderer::acquireFile(const Asset& asset, const std::string& path, bool proxy, Ticks t) {
+    // Prefer a decoder of this file positioned just before t (sequential decode, no seek).
     Entry* best = nullptr;
     Ticks bestDist = INT64_MAX;
     for (auto& e : pool_) {
-        if (e.assetId != asset.id || e.frameStamp == frame_) continue;
+        if (e.assetId != asset.id || e.proxy != proxy || e.path != path || e.frameStamp == frame_) continue;
         Ticks d = t >= e.lastSourceTime ? t - e.lastSourceTime : (INT64_MAX / 2);
         if (!best || d < bestDist) {
             best = &e;
@@ -261,13 +282,18 @@ VideoDecoder* FrameRenderer::acquire(const Asset& asset, Ticks t) {
     }
     if (!best || (bestDist > 2 * kTicksPerSecond && pool_.size() < max_)) {
         auto dec = std::make_unique<VideoDecoder>();
-        if (!dec->open(asset.path, nullptr, /*hardware=*/true)) return best ? best->decoder.get() : nullptr;
+        if (!dec->open(path, nullptr, /*hardware=*/true)) return best ? best->decoder.get() : nullptr;
         if (pool_.size() >= max_) {
             auto lru = std::min_element(pool_.begin(), pool_.end(),
                                         [](const Entry& a, const Entry& b) { return a.lastUse < b.lastUse; });
             pool_.erase(lru);
         }
-        pool_.push_back(Entry{asset.id, std::move(dec)});
+        Entry e;
+        e.assetId = asset.id;
+        e.path = path;
+        e.proxy = proxy;
+        e.decoder = std::move(dec);
+        pool_.push_back(std::move(e));
         best = &pool_.back();
     }
     best->lastUse = ++clock_;
@@ -332,6 +358,13 @@ void FrameRenderer::drawClip(Image& canvas, const Project& project, const Clip& 
 
 ImagePtr FrameRenderer::render(const Project& project, const Sequence& seq, Ticks t, int w, int h) {
     ++frame_;
+    // Close proxy decoders that are no longer wanted (preview switched to the originals, or
+    // the asset's proxy was removed or replaced) so their files can be deleted or rewritten.
+    for (auto it = pool_.begin(); it != pool_.end();) {
+        const Asset* a = it->proxy ? project.findAsset(it->assetId) : nullptr;
+        if (it->proxy && (!useProxies_ || !a || a->proxyPath != it->path)) it = pool_.erase(it);
+        else ++it;
+    }
     auto out = std::make_shared<Image>(w, h);
     out->pts = t;
     for (size_t i = 3; i < out->pixels.size(); i += 4) out->pixels[i] = 255;  // opaque black

@@ -176,3 +176,53 @@ TEST_CASE("a project whose compound contains itself is rejected") {
     CHECK_FALSE(r.ok);
     CHECK(r.error.find("contains itself") != std::string::npos);
 }
+
+TEST_CASE("proxy paths are saved and follow a moved project folder") {
+    auto dir = tempDir("proxy");
+    auto original = dir / "orig";
+    fs::create_directories(original / "media");
+    fs::create_directories(original / "p.vela-proxies");
+    { std::ofstream(original / "media" / "a.mov") << "x"; }
+    { std::ofstream(original / "p.vela-proxies" / "a-proxy.mov") << "y"; }
+    Project p = sampleProject();
+    p.assets.at(1).path = pathToUtf8(original / "media" / "a.mov");
+    p.assets.at(1).proxyPath = pathToUtf8(original / "p.vela-proxies" / "a-proxy.mov");
+    REQUIRE(saveProject(p, original / "p.vela"));
+    {
+        Project q;
+        REQUIRE(loadProject(original / "p.vela", q));
+        CHECK(q.assets.at(1).proxyPath == p.assets.at(1).proxyPath);
+    }
+    auto moved = dir / "moved";
+    fs::rename(original, moved);
+    Project q;
+    REQUIRE(loadProject(moved / "p.vela", q));
+    CHECK(pathFromUtf8(q.assets.at(1).proxyPath) == (moved / "p.vela-proxies" / "a-proxy.mov").lexically_normal());
+    // No proxy: no keys written, and the field stays empty.
+    Project none = sampleProject();
+    const std::string text = projectToJson(none);
+    CHECK(text.find("proxyPath") == std::string::npos);
+    Project r;
+    REQUIRE(projectFromJson(text, r));
+    CHECK(r.assets.at(1).proxyPath.empty());
+}
+
+TEST_CASE("effect chains round trip through the preset JSON") {
+    Effect blur;
+    blur.type = "blur";
+    blur.params["radius"].value = 4.5;
+    blur.params["radius"].keys = {{0, 1.0, Interp::Linear}, {kTicksPerSecond, 8.0, Interp::Ease}};
+    Effect lut;
+    lut.type = "lut";
+    lut.enabled = false;
+    lut.data = "C:/luts/film.cube";
+    Effect gain;
+    gain.type = "gain";
+    gain.params["gain"].value = -6;
+    std::vector<Effect> video{blur, lut}, audio{gain}, v2, a2;
+    REQUIRE(effectChainFromJson(effectChainToJson(video, audio), v2, a2));
+    CHECK(v2 == video);
+    CHECK(a2 == audio);
+    CHECK_FALSE(effectChainFromJson("{\"format\":\"something\"}", v2, a2).ok);
+    CHECK_FALSE(effectChainFromJson("not json", v2, a2).ok);
+}

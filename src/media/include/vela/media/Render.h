@@ -52,9 +52,21 @@ public:
     void clear();
     size_t decoderCount() const { return pool_.size(); }
 
+    // Preview only (export never enables it): decode video from Asset::proxyPath when it is
+    // set and opens, otherwise from the original. Proxies have the original's frame rate,
+    // frame count and start (vela/media/Proxy.h), so a local time shows the same frame.
+    // A proxy that cannot be opened (missing, damaged) falls back to the original; it is
+    // retried after a while, so a recreated proxy is picked up.
+    void setUseProxies(bool on) { useProxies_ = on; }
+    bool useProxies() const { return useProxies_; }
+    // Open decoders reading proxy files (diagnostics and tests).
+    size_t proxyDecoderCount() const;
+
 private:
     struct Entry {
         ObjectId assetId = 0;
+        std::string path;   // file this decoder reads (original or proxy)
+        bool proxy = false;
         std::unique_ptr<VideoDecoder> decoder;
         Ticks lastSourceTime = INT64_MIN;
         uint64_t lastUse = 0;
@@ -66,6 +78,7 @@ private:
         ImagePtr image;
     };
     VideoDecoder* acquire(const Asset& asset, Ticks sourceTime);
+    VideoDecoder* acquireFile(const Asset& asset, const std::string& path, bool proxy, Ticks sourceTime);
     ImagePtr titleImage(const TitleSettings& t, int w, int h);
     void drawClip(Image& canvas, const Project& project, const Clip& c, Ticks local, double weight, int depth);
     // Composites every visible clip of `seq` at t over `out` (compound clips recurse).
@@ -76,6 +89,8 @@ private:
     size_t max_;
     uint64_t clock_ = 0;
     uint64_t frame_ = 0;
+    bool useProxies_ = false;
+    std::unordered_map<std::string, uint64_t> badProxies_;  // proxy path -> render call to retry at
 };
 
 class AudioFxChain;

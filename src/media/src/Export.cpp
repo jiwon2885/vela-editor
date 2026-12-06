@@ -29,7 +29,9 @@ std::string avErr(int code) {
     return buf;
 }
 
-bool isProRes(VideoCodec c) { return c == VideoCodec::ProRes422 || c == VideoCodec::ProRes422HQ; }
+bool isProRes(VideoCodec c) {
+    return c == VideoCodec::ProRes422 || c == VideoCodec::ProRes422HQ || c == VideoCodec::ProRes422Proxy;
+}
 
 AVPixelFormat choosePixelFormat(const AVCodec* codec, VideoCodec family) {
     const void* cfg = nullptr;
@@ -72,6 +74,7 @@ const char* videoCodecName(VideoCodec c) {
         case VideoCodec::HEVC: return "HEVC";
         case VideoCodec::ProRes422: return "Apple ProRes 422";
         case VideoCodec::ProRes422HQ: return "Apple ProRes 422 HQ";
+        case VideoCodec::ProRes422Proxy: return "Apple ProRes 422 Proxy";
         case VideoCodec::MPEG4: return "MPEG-4 Part 2";
         case VideoCodec::FFV1: return "FFV1 (lossless)";
     }
@@ -99,6 +102,7 @@ std::vector<std::string> encoderCandidates(VideoCodec c, bool preferHardware) {
 #endif
         case VideoCodec::ProRes422:
         case VideoCodec::ProRes422HQ:
+        case VideoCodec::ProRes422Proxy:
 #if defined(__APPLE__)
             return {"prores_videotoolbox", "prores_ks"};
 #else
@@ -144,10 +148,12 @@ AVCodecContext* openVideoEncoder(const std::string& name, const WriterParams& p,
     if (p.codec == VideoCodec::MPEG4) {
         ctx->flags |= AV_CODEC_FLAG_QSCALE;
         ctx->global_quality = FF_QP2LAMBDA * 2;
-        ctx->gop_size = fpsNominal;
+        ctx->gop_size = p.keyframeInterval > 0 ? p.keyframeInterval : fpsNominal;
         ctx->max_b_frames = 0;
     } else if (isProRes(p.codec)) {
-        ctx->profile = p.codec == VideoCodec::ProRes422HQ ? AV_PROFILE_PRORES_HQ : AV_PROFILE_PRORES_STANDARD;
+        ctx->profile = p.codec == VideoCodec::ProRes422HQ      ? AV_PROFILE_PRORES_HQ
+                       : p.codec == VideoCodec::ProRes422Proxy ? AV_PROFILE_PRORES_PROXY
+                                                               : AV_PROFILE_PRORES_STANDARD;
         if (name == "prores_ks") av_dict_set(&opts, "vendor", "apl0", 0);
         if (name == "prores_videotoolbox") av_dict_set(&opts, "allow_sw", "1", 0);  // VMs lack the HW encoder
     } else if (p.codec == VideoCodec::FFV1) {
@@ -157,7 +163,7 @@ AVCodecContext* openVideoEncoder(const std::string& name, const WriterParams& p,
         ctx->bit_rate = p.videoBitrate > 0 ? p.videoBitrate : autoBitrate(p.codec, p.width, p.height, p.frameRate);
         ctx->rc_max_rate = ctx->bit_rate * 3 / 2;
         ctx->rc_buffer_size = int(ctx->bit_rate * 2);
-        ctx->gop_size = std::max(1, fpsNominal * 2);
+        ctx->gop_size = p.keyframeInterval > 0 ? p.keyframeInterval : std::max(1, fpsNominal * 2);
         if (name.find("nvenc") != std::string::npos) {
             av_dict_set(&opts, "preset", "p5", 0);
             av_dict_set(&opts, "rc", "vbr", 0);

@@ -23,6 +23,8 @@ public:
 signals:
     void importRequested();
     void assetActivated(ObjectId id);
+    void createProxiesRequested();  // for the selected assets
+    void removeProxiesRequested();
 
 private:
     void rebuild();

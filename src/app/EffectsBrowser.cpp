@@ -1,11 +1,17 @@
 #include "EffectsBrowser.h"
 
+#include "Presets.h"
+
 #include "vela/media/AudioEffects.h"
 #include "vela/media/Effects.h"
 
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QLabel>
+#include <QLineEdit>
+#include <QMenu>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QTabWidget>
 #include <QTreeWidget>
@@ -177,6 +183,7 @@ std::vector<ObjectId> audioEffectTargets(const Document& doc) {
 namespace {
 constexpr int kIdRole = Qt::UserRole + 1;
 const QString kAudioPrefix = QStringLiteral("audio:");  // ids of audio effect items
+const QString kPresetPrefix = QStringLiteral("preset:");  // ids of user effect presets
 
 QTreeWidget* makeTree(const QString& name) {
     auto* t = new QTreeWidget;
@@ -229,7 +236,28 @@ EffectsBrowser::EffectsBrowser(Document* doc, std::function<Ticks()> playhead, Q
                                   .arg(QString::fromStdString(spec.name), QString::fromStdString(spec.category)));
         }
     }
+    // User effect presets (saved effect chains): "Presets" category, filled by rebuildPresets().
+    {
+        presetsCat_ = new QTreeWidgetItem(effects_, {tr("Presets")});
+        presetsCat_->setFlags(Qt::ItemIsEnabled);
+        QFont f = presetsCat_->font(0);
+        f.setBold(true);
+        presetsCat_->setFont(0, f);
+    }
     effects_->expandAll();
+    effects_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(effects_, &QTreeWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
+        QTreeWidgetItem* it = effects_->itemAt(pos);
+        const QString id = it ? it->data(0, kIdRole).toString() : QString();
+        if (!id.startsWith(kPresetPrefix)) return;
+        QMenu menu(this);
+        QAction* apply = menu.addAction(tr("Apply to Selected Clips"));
+        apply->setEnabled(apply_->isEnabled());
+        QAction* remove = menu.addAction(tr("Remove Preset"));
+        QAction* chosen = menu.exec(effects_->viewport()->mapToGlobal(pos));
+        if (chosen == apply) applyPreset(id.mid(kPresetPrefix.size()));
+        if (chosen == remove) removePreset(id.mid(kPresetPrefix.size()));
+    });
     tabs_->addTab(effects_, tr("Effects"));
 
     transitions_ = makeTree("transitionsList");
@@ -253,11 +281,24 @@ EffectsBrowser::EffectsBrowser(Document* doc, std::function<Ticks()> playhead, Q
     row->setContentsMargins(6, 0, 6, 6);
     apply_ = new QPushButton(tr("Apply"));
     apply_->setObjectName("effectsApply");
+    savePreset_ = new QPushButton(tr("Save Preset…"));
+    savePreset_->setObjectName("effectsSavePreset");
+    savePreset_->setToolTip(tr("Save the selected clip's video and audio effects as a preset"));
+    row->addWidget(savePreset_);
     row->addStretch(1);
     row->addWidget(apply_);
+    rebuildPresets();
     lay->addLayout(row);
 
     connect(apply_, &QPushButton::clicked, this, [this] { applyCurrent(); });
+    connect(savePreset_, &QPushButton::clicked, this, [this] {
+        bool ok = false;
+        const QString name = QInputDialog::getText(this, tr("Save Effect Preset"), tr("Preset name:"), QLineEdit::Normal,
+                                                   QString(), &ok);
+        if (!ok) return;
+        QString err;
+        if (!saveSelectedAsPreset(name, &err)) QMessageBox::warning(this, tr("Save Effect Preset"), err);
+    });
     for (QTreeWidget* t : {effects_, transitions_, titles_}) {
         connect(t, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* it) {
             if (it && it->data(0, kIdRole).isValid()) applyCurrent();
@@ -289,12 +330,79 @@ bool EffectsBrowser::selectItem(Page page, const QString& id) {
     return false;
 }
 
+void EffectsBrowser::rebuildPresets() {
+    const QString keep = effects_->currentItem() ? effects_->currentItem()->data(0, kIdRole).toString() : QString();
+    qDeleteAll(presetsCat_->takeChildren());
+    const auto presets = userEffectPresets();
+    for (const auto& p : presets) {
+        auto* it = new QTreeWidgetItem(presetsCat_, {p.name});
+        it->setData(0, kIdRole, kPresetPrefix + p.name);
+        QStringList parts;
+        for (const auto& e : p.video)
+            if (const EffectSpec* spec = findEffect(e.type)) parts << QString::fromStdString(spec->name);
+        for (const auto& e : p.audio)
+            if (const AudioEffectSpec* spec = findAudioEffect(e.type)) parts << QString::fromStdString(spec->name);
+        it->setToolTip(0, tr("Preset: %1 — adds these effects to the selected clips").arg(parts.join(", ")));
+        if (keep == kPresetPrefix + p.name) effects_->setCurrentItem(it);
+    }
+    if (presets.empty()) {
+        auto* hint = new QTreeWidgetItem(presetsCat_, {tr("(select a clip with effects, then Save Preset…)")});
+        hint->setFlags(Qt::NoItemFlags);
+    }
+    presetsCat_->setExpanded(true);
+}
+
+const Clip* EffectsBrowser::presetSource() const {
+    if (doc_->selection().size() != 1) return nullptr;
+    const ObjectId id = *doc_->selection().begin();
+    for (const auto& pc : layoutSequence(doc_->sequence()))
+        if (pc.clip->id == id) return pc.clip->effects.empty() && pc.clip->audioEffects.empty() ? nullptr : pc.clip;
+    return nullptr;
+}
+
+bool EffectsBrowser::saveSelectedAsPreset(const QString& name, QString* error) {
+    const Clip* c = presetSource();
+    if (!c) {
+        if (error) *error = tr("Select one clip that has effects.");
+        return false;
+    }
+    if (!saveEffectPreset(name, *c, error)) return false;
+    rebuildPresets();
+    selectItem(EffectsPage, kPresetPrefix + name.trimmed());
+    emit statusMessage(tr("Saved effect preset %1").arg(name.trimmed()));
+    return true;
+}
+
+bool EffectsBrowser::removePreset(const QString& name) {
+    if (!removeEffectPreset(name)) return false;
+    rebuildPresets();
+    updateApply();
+    return true;
+}
+
+bool EffectsBrowser::applyPreset(const QString& name) {
+    const auto all = userEffectPresets();
+    const EffectPreset* p = findEffectPreset(all, name);
+    if (!p) return false;
+    EditResult r = applyEffectPreset(*doc_, *p, effectTargets(*doc_), audioEffectTargets(*doc_));
+    if (!r) {
+        emit statusMessage(QString::fromStdString(r.error));
+        return false;
+    }
+    emit statusMessage(tr("Applied preset %1").arg(name));
+    return true;
+}
+
 void EffectsBrowser::updateApply() {
+    savePreset_->setEnabled(presetSource() != nullptr);
     QTreeWidgetItem* it = currentTree()->currentItem();
     bool ok = it && it->data(0, kIdRole).isValid();
     switch (tabs_->currentIndex()) {
         case EffectsPage:
-            if (ok && it->data(0, kIdRole).toString().startsWith(kAudioPrefix)) {
+            if (ok && it->data(0, kIdRole).toString().startsWith(kPresetPrefix)) {
+                ok = !effectTargets(*doc_).empty() || !audioEffectTargets(*doc_).empty();
+                apply_->setToolTip(tr("Add the preset's effects to the selected clips"));
+            } else if (ok && it->data(0, kIdRole).toString().startsWith(kAudioPrefix)) {
                 ok = !audioEffectTargets(*doc_).empty();
                 apply_->setToolTip(tr("Add the audio effect to the selected clips"));
             } else {
@@ -319,6 +427,7 @@ bool EffectsBrowser::applyCurrent() {
     const QString id = it->data(0, kIdRole).toString();
     switch (tabs_->currentIndex()) {
         case EffectsPage:
+            if (id.startsWith(kPresetPrefix)) return applyPreset(id.mid(kPresetPrefix.size()));
             return id.startsWith(kAudioPrefix) ? applyAudioEffect(id.mid(kAudioPrefix.size()).toStdString())
                                                : applyEffect(id.toStdString());
         case TransitionsPage: return applyTransitionType(id.toStdString());

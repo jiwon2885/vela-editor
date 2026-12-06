@@ -334,12 +334,26 @@ std::string projectToJson(const Project& p, const fs::path& projectFile) {
                 rel.assign(reinterpret_cast<const char*>(g.data()), g.size());
             }
         }
-        assets.push_back({{"id", a.id},
-                          {"name", a.name},
-                          {"path", a.path},
-                          {"relativePath", rel},
-                          {"marked", json::array({a.marked.start, a.marked.duration})},
-                          {"info", mediaInfoJson(a.info)}});
+        json ja{{"id", a.id},
+                {"name", a.name},
+                {"path", a.path},
+                {"relativePath", rel},
+                {"marked", json::array({a.marked.start, a.marked.duration})},
+                {"info", mediaInfoJson(a.info)}};
+        if (!a.proxyPath.empty()) {
+            // Absolute plus relative (proxies usually live in "<project>.vela-proxies" next
+            // to the project file, so the relative path survives moving the folder).
+            ja["proxyPath"] = a.proxyPath;
+            if (!baseDir.empty()) {
+                std::error_code ec;
+                auto r = fs::relative(pathFromUtf8(a.proxyPath), baseDir, ec);
+                if (!ec && !r.empty()) {
+                    auto g = r.generic_u8string();
+                    ja["proxyRelativePath"] = std::string(reinterpret_cast<const char*>(g.data()), g.size());
+                }
+            }
+        }
+        assets.push_back(std::move(ja));
     }
     j["assets"] = std::move(assets);
     json seqs = json::array();
@@ -379,6 +393,16 @@ IOResult projectFromJson(const std::string& text, Project& out, const fs::path& 
                 if (fs::exists(candidate, ec)) a.path = pathToUtf8(candidate);
             }
             a.online = fs::exists(pathFromUtf8(a.path), ec);
+            a.proxyPath = ja.value("proxyPath", "");
+            if (!a.proxyPath.empty() && !fs::exists(pathFromUtf8(a.proxyPath), ec) && !baseDir.empty()) {
+                const std::string rel = ja.value("proxyRelativePath", "");
+                if (!rel.empty()) {
+                    auto candidate = (baseDir / pathFromUtf8(rel)).lexically_normal();
+                    if (fs::exists(candidate, ec)) a.proxyPath = pathToUtf8(candidate);
+                }
+            }
+            // A proxy that cannot be found is kept: rendering falls back to the original,
+            // and the user can recreate it.
             p.nextId = std::max(p.nextId, a.id + 1);
             p.assets[a.id] = std::move(a);
         }
@@ -462,6 +486,24 @@ IOResult writeFileAtomic(const fs::path& file, const std::string& data) {
     }
 #endif
     return {};
+}
+
+std::string effectChainToJson(const std::vector<Effect>& video, const std::vector<Effect>& audio) {
+    json j{{"format", "vela.effects"}, {"version", 1}, {"video", effectsJson(video)}, {"audio", effectsJson(audio)}};
+    return j.dump();
+}
+
+IOResult effectChainFromJson(const std::string& text, std::vector<Effect>& video, std::vector<Effect>& audio) {
+    try {
+        json j = json::parse(text);
+        if (j.value("format", "") != "vela.effects") return {false, "Not a Vela effect preset"};
+        if (j.value("version", 0) != 1) return {false, "Unknown effect preset version"};
+        video = effectsFrom(j.value("video", json::array()));
+        audio = effectsFrom(j.value("audio", json::array()));
+        return {};
+    } catch (const std::exception& e) {
+        return {false, std::string("Effect preset is damaged: ") + e.what()};
+    }
 }
 
 IOResult saveProject(const Project& p, const fs::path& file) { return writeFileAtomic(file, projectToJson(p, file)); }

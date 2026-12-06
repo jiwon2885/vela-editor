@@ -3,8 +3,10 @@
 #include "Document.h"
 
 #include <QMainWindow>
+#include <QPointer>
 
 class QLabel;
+class QProgressBar;
 class QAction;
 class QSplitter;
 class QComboBox;
@@ -25,6 +27,12 @@ class ScopesWidget;
 class AiPanel;
 class ModelManager;
 class AudioMeter;
+class ProxyManager;
+class RenderQueue;
+class RenderQueuePanel;
+class ShortcutManager;
+struct WorkspaceLayout;
+struct ExportSettings;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -33,6 +41,24 @@ public:
     ~MainWindow() override;
     bool openFile(const QString& path);
     void importPaths(const QStringList& paths);
+
+    // Background services (also used by GUI tests).
+    ProxyManager* proxyManager() const { return proxies_; }
+    RenderQueue* renderQueue() const { return queue_; }
+    ShortcutManager* shortcutManager() const { return shortcuts_; }
+    // Queues an export of the current timeline (a snapshot taken now). Returns the job id
+    // (0 on error, with the reason in `error`) and shows the Render Queue.
+    int queueExport(const ExportSettings& s, QString* error = nullptr);
+    void showRenderQueue();
+    // Preview: proxy media (where available) or the original media. Export is unaffected.
+    void setProxyPreview(bool on);
+    bool proxyPreview() const;
+    // Workspaces (View > Workspaces): built-in Default / Color / Audio plus saved ones.
+    QStringList workspaceNames() const;
+    bool applyWorkspace(const QString& name);
+    bool saveWorkspace(const QString& name, QString* error = nullptr);
+    bool removeWorkspace(const QString& name);
+    QString currentWorkspace() const { return currentWorkspace_; }
 
 protected:
     void closeEvent(QCloseEvent*) override;
@@ -87,6 +113,17 @@ private:
     void switchSequence(int index);
     void deleteSequence();
     void showAiPanel();
+    // Proxy media for the browser selection; background status in the status bar.
+    void createProxyMedia();
+    void removeProxyMedia();
+    void updateBackgroundStatus();
+    // Panels and workspaces.
+    void setPanelVisible(QWidget* panel, QAction* act, bool on);
+    void applyLayout(const WorkspaceLayout& w);
+    void rebuildWorkspacesMenu();
+    void saveWorkspaceAs();
+    void removeWorkspaceAsk();
+    void showShortcuts();
     // Compound clips: Alt+G, and the timeline toolbar's back button / path.
     void newCompoundClip();
     void updateBreadcrumb();
@@ -111,6 +148,23 @@ private:
     std::vector<Ticks> navPlayheads_;  // parent playheads while compound clips are open
     QMenu* sequencesMenu_ = nullptr;
     QAction* scopesAct_ = nullptr;
+    QAction* browserAct_ = nullptr;
+    QAction* inspectorAct_ = nullptr;
+    QAction* metersAct_ = nullptr;
+    QAction* proxyOriginalAct_ = nullptr;
+    QAction* proxyMediaAct_ = nullptr;
+    QAction* cancelProxiesAct_ = nullptr;
+    QMenu* workspacesMenu_ = nullptr;
+    QSplitter* centre_ = nullptr;
+    QComboBox* proxyCombo_ = nullptr;
+    QProgressBar* proxyProgress_ = nullptr;
+    QProgressBar* queueProgress_ = nullptr;
+    QToolButton* queueButton_ = nullptr;
+    ProxyManager* proxies_ = nullptr;
+    RenderQueue* queue_ = nullptr;
+    QPointer<RenderQueuePanel> queuePanel_;
+    ShortcutManager* shortcuts_ = nullptr;
+    QString currentWorkspace_;
     MediaCache* cache_;
     QSplitter* vsplit_ = nullptr;
     QSplitter* hsplit_ = nullptr;

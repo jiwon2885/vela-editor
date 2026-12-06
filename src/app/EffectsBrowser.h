@@ -59,6 +59,10 @@ public:
     bool selectItem(Page page, const QString& id);
     // Applies the current item of the current page (same as the Apply button).
     bool applyCurrent();
+    // Saves the selected clip's video and audio effects as a user preset (Effects page,
+    // "Presets" category, id "preset:" + name). Exactly one clip with effects must be selected.
+    bool saveSelectedAsPreset(const QString& name, QString* error = nullptr);
+    bool removePreset(const QString& name);
 
 signals:
     void statusMessage(const QString& msg);
@@ -69,6 +73,9 @@ private:
     bool applyAudioEffect(const std::string& type);
     bool applyTransitionType(const std::string& type);
     bool applyTitle(int preset);
+    bool applyPreset(const QString& name);
+    void rebuildPresets();
+    const Clip* presetSource() const;  // the single selected clip with effects, if any
     QTreeWidget* currentTree() const;
 
     Document* doc_;
@@ -78,6 +85,8 @@ private:
     QTreeWidget* transitions_;
     QTreeWidget* titles_;
     QPushButton* apply_;
+    QPushButton* savePreset_;
+    QTreeWidgetItem* presetsCat_ = nullptr;
 };
 
 }  // namespace vela

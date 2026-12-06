@@ -24,6 +24,11 @@ IOResult saveProject(const Project& p, const std::filesystem::path& file);
 // project file (supports moving a project folder together with its media).
 IOResult loadProject(const std::filesystem::path& file, Project& out);
 
+// Effect chains (user effect presets): {"format":"vela.effects","version":1,"video":[...],
+// "audio":[...]} with the same effect representation as project files.
+std::string effectChainToJson(const std::vector<Effect>& video, const std::vector<Effect>& audio);
+IOResult effectChainFromJson(const std::string& json, std::vector<Effect>& video, std::vector<Effect>& audio);
+
 // Atomic file write used by save/autosave.
 IOResult writeFileAtomic(const std::filesystem::path& file, const std::string& data);
 

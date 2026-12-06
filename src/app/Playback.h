@@ -52,6 +52,10 @@ public:
 
     void setSnapshot(SnapshotPtr s);
     void setPreviewSize(int w, int h);  // render resolution for the viewer
+    // Proxy preview: video is decoded from Asset::proxyPath where available (missing proxies
+    // fall back to the original). Audio and export always use the originals.
+    void setUseProxies(bool on);
+    bool useProxies() const { return useProxies_.load(); }
 
     void seek(Ticks t);  // stops playback if needed is NOT implied; keeps state
     void play();
@@ -105,6 +109,7 @@ private:
     std::condition_variable cv_;
     SnapshotPtr snapshot_;
     int previewW_ = 960, previewH_ = 540;
+    std::atomic<bool> useProxies_{false};
     bool quit_ = false;
     bool scrubPending_ = false;
     Ticks scrubTime_ = 0;

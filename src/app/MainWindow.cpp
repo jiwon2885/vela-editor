@@ -10,10 +10,15 @@
 #include "MediaCache.h"
 #include "ModelManager.h"
 #include "Playback.h"
+#include "ProxyManager.h"
+#include "RenderQueue.h"
+#include "RenderQueuePanel.h"
 #include "ScopesWidget.h"
+#include "Shortcuts.h"
 #include "Theme.h"
 #include "TimelineWidget.h"
 #include "ViewerWidget.h"
+#include "Workspaces.h"
 
 #include "vela/interchange/Fcpxml.h"
 #include "vela/interchange/Srt.h"
@@ -29,16 +34,21 @@
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QLabel>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QProgressBar>
+#include <QProgressDialog>
+#include <QPushButton>
 #include <QSettings>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStandardPaths>
 #include <QStatusBar>
 #include <QTabWidget>
+#include <QThread>
 #include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
@@ -56,10 +66,30 @@ const char* kMediaFilter =
 MainWindow::MainWindow() {
     doc_ = new Document(this);
     playback_ = new PlaybackEngine(this);
+    proxies_ = new ProxyManager(doc_, this);
+    queue_ = new RenderQueue(this);
+    shortcuts_ = new ShortcutManager(this);
     autosaveId_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
     buildUi();
     buildActions();
     setAcceptDrops(true);
+
+    // Background work: proxy creation and the render queue report in the status bar.
+    connect(proxies_, &ProxyManager::progressChanged, this, &MainWindow::updateBackgroundStatus);
+    connect(proxies_, &ProxyManager::proxyFinished, this,
+            [this](quint64, bool, const QString& message) { statusBar()->showMessage(message, 6000); });
+    connect(queue_, &RenderQueue::changed, this, &MainWindow::updateBackgroundStatus);
+    connect(queue_, &RenderQueue::jobFinished, this, [this](int, bool ok, const QString& message) {
+        statusBar()->showMessage(ok ? tr("Render finished: %1").arg(message) : tr("Render: %1").arg(message), 8000);
+    });
+    {
+        QSettings st;
+        setProxyPreview(st.value("view/proxyPreview", false).toBool());
+        setPanelVisible(leftTabs_, browserAct_, st.value("window/browserVisible", true).toBool());
+        setPanelVisible(inspector_, inspectorAct_, st.value("window/inspectorVisible", true).toBool());
+        setPanelVisible(meter_, metersAct_, st.value("window/metersVisible", true).toBool());
+    }
+    updateBackgroundStatus();
 
     connect(doc_, &Document::changed, this, [this] {
         if (!sourceAsset_) playback_->setSnapshot(doc_->snapshot());
@@ -124,6 +154,12 @@ MainWindow::~MainWindow() {
     s.setValue("window/geometry", saveGeometry());
     s.setValue("window/vsplit", vsplit_->saveState());
     s.setValue("window/hsplit", hsplit_->saveState());
+    s.setValue("window/browserVisible", browserAct_->isChecked());
+    s.setValue("window/inspectorVisible", inspectorAct_->isChecked());
+    s.setValue("window/metersVisible", metersAct_->isChecked());
+    // Workers stop before the document they read from goes away.
+    proxies_->cancelAll();
+    queue_->cancelAll();
 }
 
 void MainWindow::buildUi() {
@@ -179,6 +215,13 @@ void MainWindow::buildUi() {
         return b;
     };
     tl->addWidget(quality_);
+    proxyCombo_ = new QComboBox;
+    proxyCombo_->setObjectName("proxyMode");
+    proxyCombo_->addItem(tr("Original Media"), false);
+    proxyCombo_->addItem(tr("Proxy Media"), true);
+    proxyCombo_->setToolTip(tr("Preview from proxy media where it exists (export always uses the original media)"));
+    connect(proxyCombo_, &QComboBox::activated, this, [this](int i) { setProxyPreview(proxyCombo_->itemData(i).toBool()); });
+    tl->addWidget(proxyCombo_);
     tl->addStretch(1);
     tl->addWidget(mkBtn(icons::Id::GoStart, tr("Go to start (Home)"), [this] { playback_->seek(0); }));
     tl->addWidget(mkBtn(icons::Id::StepBack, tr("Previous frame (Left)"), [this] { stepFrames(-1); }));
@@ -202,6 +245,7 @@ void MainWindow::buildUi() {
     leftTabs->addTab(effects_, tr("Effects"));
     leftTabs->addTab(ai_, tr("AI"));
     auto* centre = new QSplitter(Qt::Horizontal);
+    centre_ = centre;
     centre->addWidget(scopes_);
     centre->addWidget(viewerPanel);
     centre->setStretchFactor(0, 2);
@@ -244,6 +288,27 @@ void MainWindow::buildUi() {
     connect(inspector_, &Inspector::statusMessage, this, showStatus);
     connect(effects_, &EffectsBrowser::statusMessage, this, showStatus);
     connect(ai_, &AiPanel::statusMessage, this, showStatus);
+    connect(browser_, &MediaBrowser::createProxiesRequested, this, &MainWindow::createProxyMedia);
+    connect(browser_, &MediaBrowser::removeProxiesRequested, this, &MainWindow::removeProxyMedia);
+
+    // Compact background-task indicators (hidden while idle).
+    proxyProgress_ = new QProgressBar;
+    proxyProgress_->setObjectName("proxyProgress");
+    proxyProgress_->setRange(0, 1000);
+    proxyProgress_->setMaximumWidth(220);
+    statusBar()->addPermanentWidget(proxyProgress_);
+    queueProgress_ = new QProgressBar;
+    queueProgress_->setObjectName("renderQueueProgress");
+    queueProgress_->setRange(0, 1000);
+    queueProgress_->setMaximumWidth(240);
+    statusBar()->addPermanentWidget(queueProgress_);
+    queueButton_ = new QToolButton;
+    queueButton_->setObjectName("renderQueueButton");
+    queueButton_->setText(tr("Render Queue"));
+    queueButton_->setAutoRaise(true);
+    queueButton_->setToolTip(tr("Show the Render Queue"));
+    connect(queueButton_, &QToolButton::clicked, this, &MainWindow::showRenderQueue);
+    statusBar()->addPermanentWidget(queueButton_);
     statusBar()->showMessage(tr("Ready"));
 }
 
@@ -267,6 +332,12 @@ void MainWindow::buildActions() {
     add(file, tr("&Import Media…"), QKeySequence("Ctrl+I"), [this] { importMedia(); });
     add(file, tr("&Export…"), QKeySequence("Ctrl+E"), [this] { exportMovie(); });
     file->addSeparator();
+    // Proxy media: half-resolution copies for smoother preview (export uses the originals).
+    add(file, tr("Create Proxy Media"), QKeySequence(), [this] { createProxyMedia(); })
+        ->setToolTip(tr("Create proxy media for the clips selected in the browser (in the background)"));
+    add(file, tr("Remove Proxy Media"), QKeySequence(), [this] { removeProxyMedia(); });
+    cancelProxiesAct_ = add(file, tr("Cancel Proxy Creation"), QKeySequence(), [this] { proxies_->cancelAll(); });
+    file->addSeparator();
     add(file, tr("Import FCPXML…"), QKeySequence(), [this] { importFcpxml(); });
     add(file, tr("Export FCPXML…"), QKeySequence(), [this] { exportFcpxml(); });
     add(file, tr("Import Captions (SRT)…"), QKeySequence(), [this] { importSrt(); });
@@ -289,6 +360,8 @@ void MainWindow::buildActions() {
     });
     edit->addSeparator();
     add(edit, tr("Add Title"), QKeySequence("Ctrl+Shift+T"), [this] { addTitle(); });
+    edit->addSeparator();
+    add(edit, tr("Customize Shortcuts…"), QKeySequence("Ctrl+Alt+K"), [this] { showShortcuts(); });
     edit->addSeparator();
     add(edit, tr("Select &All"), QKeySequence::SelectAll, [this] {
         std::set<ObjectId> ids;
@@ -419,6 +492,28 @@ void MainWindow::buildActions() {
     scopesAct_ = add(view, tr("Video Scopes"), QKeySequence("Ctrl+7"), [this] { scopes_->setVisible(scopesAct_->isChecked()); });
     scopesAct_->setCheckable(true);
     scopesAct_->setChecked(false);
+    browserAct_ = add(view, tr("Browser"), QKeySequence(), [this] { setPanelVisible(leftTabs_, browserAct_, browserAct_->isChecked()); });
+    inspectorAct_ = add(view, tr("Inspector"), QKeySequence("Ctrl+4"),
+                        [this] { setPanelVisible(inspector_, inspectorAct_, inspectorAct_->isChecked()); });
+    metersAct_ = add(view, tr("Audio Meters"), QKeySequence(), [this] { setPanelVisible(meter_, metersAct_, metersAct_->isChecked()); });
+    for (QAction* a : {browserAct_, inspectorAct_, metersAct_}) {
+        a->setCheckable(true);
+        a->setChecked(true);
+    }
+    view->addSeparator();
+    {
+        QMenu* media = view->addMenu(tr("Preview Media"));
+        auto* g = new QActionGroup(this);
+        proxyOriginalAct_ = add(media, tr("Original Media"), QKeySequence(), [this] { setProxyPreview(false); });
+        proxyMediaAct_ = add(media, tr("Proxy Media"), QKeySequence(), [this] { setProxyPreview(true); });
+        proxyMediaAct_->setToolTip(tr("Preview from proxy media where it exists; missing proxies show the original"));
+        for (QAction* a : {proxyOriginalAct_, proxyMediaAct_}) {
+            a->setCheckable(true);
+            g->addAction(a);
+        }
+        proxyOriginalAct_->setChecked(true);
+    }
+    add(view, tr("Render Queue"), QKeySequence("Ctrl+9"), [this] { showRenderQueue(); });
 
     QMenu* tools = menuBar()->addMenu(tr("&Tools"));
     auto* group = new QActionGroup(this);
@@ -437,6 +532,8 @@ void MainWindow::buildActions() {
 
     view->addSeparator();
     sequencesMenu_ = view->addMenu(tr("Sequences"));
+    workspacesMenu_ = view->addMenu(tr("Workspaces"));
+    workspacesMenu_->setObjectName("workspacesMenu");
 
     // AI: on-device assistants. Each item runs the same code as the AI panel's buttons.
     QMenu* aiMenu = menuBar()->addMenu(tr("A&I"));
@@ -466,6 +563,13 @@ void MainWindow::buildActions() {
                            tr("<b>Vela</b> %1<br>Cross-platform professional video editor.<br><br>%2<br>Qt %3")
                                .arg(QApplication::applicationVersion(), QString::fromStdString(ffmpegVersionString()), qVersion()));
     });
+
+    // Every menu command is customizable (Edit > Customize Shortcuts); dynamic menus
+    // (sequences, workspaces) are rebuilt at run time and are not listed.
+    for (QAction* m : menuBar()->actions())
+        if (m->menu()) shortcuts_->registerMenu(m->menu(), {sequencesMenu_, workspacesMenu_});
+    shortcuts_->loadSettings();
+    rebuildWorkspacesMenu();
 
     // Timeline toolbar
     auto* tbar = findChild<QToolBar*>("timelineToolbar");
@@ -746,6 +850,11 @@ void MainWindow::exportMovie() {
                                                     QFileInfo(doc_->filePath()).completeBaseName();
     ExportDialog dlg(doc_->snapshot(), base + ".mp4", this);
     if (dlg.exec() != QDialog::Accepted) return;
+    if (dlg.addToQueue()) {
+        QString err;
+        if (!queueExport(dlg.settings(), &err)) QMessageBox::warning(this, tr("Add to Render Queue"), err);
+        return;
+    }
     QString msg;
     bool ok = ExportDialog::runExport(doc_->snapshot(), dlg.settings(), this, &msg);
     if (ok) statusBar()->showMessage(msg, 8000);
@@ -914,10 +1023,44 @@ void MainWindow::checkRecovery() {
 }
 
 void MainWindow::closeEvent(QCloseEvent* e) {
+    if (queue_->busy()) {
+        // Background exports: cancel them, wait for them, or keep the window open.
+        QMessageBox box(QMessageBox::Question, tr("Exports in Progress"),
+                        tr("%n export(s) in the Render Queue have not finished.", nullptr, queue_->remaining()),
+                        QMessageBox::NoButton, this);
+        QPushButton* wait = box.addButton(tr("Wait, Then Quit"), QMessageBox::AcceptRole);
+        QPushButton* stop = box.addButton(tr("Cancel Exports and Quit"), QMessageBox::DestructiveRole);
+        QPushButton* keep = box.addButton(tr("Keep Working"), QMessageBox::RejectRole);
+        box.setDefaultButton(keep);
+        box.exec();
+        if (box.clickedButton() == wait) {
+            QProgressDialog dlg(tr("Waiting for the Render Queue to finish…"), tr("Stop Waiting"), 0, 1000, this);
+            dlg.setWindowModality(Qt::WindowModal);
+            dlg.setMinimumDuration(0);
+            while (queue_->busy() && !dlg.wasCanceled()) {
+                const RenderJob* j = queue_->job(queue_->runningId());
+                dlg.setValue(j ? int(j->progress * 1000) : 0);
+                dlg.setLabelText(tr("Waiting for %n export(s) to finish…", nullptr, queue_->remaining()));
+                QApplication::processEvents(QEventLoop::AllEvents, 50);
+                QThread::msleep(20);
+            }
+            if (queue_->busy()) {  // stopped waiting: stay open
+                e->ignore();
+                return;
+            }
+        } else if (box.clickedButton() == stop) {
+            queue_->cancelAll();
+            queue_->waitForIdle(30000);
+        } else {
+            e->ignore();
+            return;
+        }
+    }
     if (!maybeSave()) {
         e->ignore();
         return;
     }
+    proxies_->cancelAll();
     playback_->pause();
     QFile::remove(autosavePath());
     QSettings().remove("autosave/" + autosaveId_);
@@ -1204,6 +1347,210 @@ void MainWindow::jumpEdit(int dir) {
         auto it = std::lower_bound(pts.begin(), pts.end(), t);
         if (it != pts.begin()) playback_->seek(*std::prev(it));
     }
+}
+
+// ---------------------------------------------------------------------------------
+// Proxy media, render queue, panels, workspaces, shortcuts
+// ---------------------------------------------------------------------------------
+
+void MainWindow::createProxyMedia() {
+    const auto ids = browser_->selectedAssets();
+    if (ids.empty()) return statusBar()->showMessage(tr("Select clips in the browser to create proxy media for"), 4000);
+    QString note;
+    const int n = proxies_->createProxies(ids, &note);
+    QString msg = n ? tr("Creating proxy media for %n clip(s) in the background", nullptr, n) : tr("No proxy media to create");
+    if (!note.isEmpty()) msg += "  —  " + note;
+    statusBar()->showMessage(msg, 6000);
+}
+
+void MainWindow::removeProxyMedia() {
+    const auto ids = browser_->selectedAssets();
+    if (ids.empty()) return statusBar()->showMessage(tr("Select clips in the browser first"), 4000);
+    const int n = proxies_->removeProxies(ids);
+    statusBar()->showMessage(n ? tr("Removed proxy media of %n clip(s)", nullptr, n) : tr("The selected clips have no proxy media"), 4000);
+}
+
+void MainWindow::updateBackgroundStatus() {
+    const bool proxyBusy = proxies_->busy();
+    proxyProgress_->setVisible(proxyBusy);
+    cancelProxiesAct_->setEnabled(proxyBusy);
+    if (proxyBusy) {
+        proxyProgress_->setValue(int(proxies_->currentProgress() * 1000));
+        proxyProgress_->setFormat(tr("Proxy %p%"));
+        proxyProgress_->setToolTip(tr("Creating proxy media: %1 (%2 done, %3 left)")
+                                       .arg(proxies_->currentName())
+                                       .arg(proxies_->finishedInBatch())
+                                       .arg(proxies_->pendingJobs()));
+    }
+    const int remaining = queue_->remaining();
+    queueProgress_->setVisible(remaining > 0);
+    if (remaining > 0) {
+        const RenderJob* j = queue_->job(queue_->runningId());
+        queueProgress_->setValue(j ? int(j->progress * 1000) : 0);
+        queueProgress_->setFormat(tr("Rendering %p% (%1 left)").arg(remaining));
+        QString tip = j ? tr("%1 → %2").arg(j->name, QString::fromStdString(j->settings.path)) : QString();
+        if (j && j->eta >= 0) tip += tr("\nAbout %1 s remaining").arg(int(j->eta + 0.5));
+        queueProgress_->setToolTip(tip);
+    }
+    queueButton_->setVisible(!queue_->jobs().empty());
+}
+
+int MainWindow::queueExport(const ExportSettings& s, QString* error) {
+    QString name = QString::fromStdString(doc_->rootSequence().name);
+    if (doc_->inCompound()) name = doc_->breadcrumb().join(QStringLiteral(" \u203A "));
+    const int id = queue_->add(name, doc_->snapshot(), s, error);
+    if (!id) return 0;
+    showRenderQueue();
+    queuePanel_->selectJob(id);
+    statusBar()->showMessage(tr("Added to the Render Queue: %1").arg(QDir::toNativeSeparators(QString::fromStdString(s.path))), 5000);
+    return id;
+}
+
+void MainWindow::showRenderQueue() {
+    if (!queuePanel_) queuePanel_ = new RenderQueuePanel(queue_, this);
+    queuePanel_->show();
+    queuePanel_->raise();
+    queuePanel_->activateWindow();
+}
+
+void MainWindow::setProxyPreview(bool on) {
+    playback_->setUseProxies(on);
+    proxyCombo_->setCurrentIndex(on ? 1 : 0);
+    (on ? proxyMediaAct_ : proxyOriginalAct_)->setChecked(true);
+    QSettings().setValue("view/proxyPreview", on);
+    if (!on) return;
+    int with = 0;
+    for (const auto& [id, a] : doc_->project().assets) with += a.proxyPath.empty() ? 0 : 1;
+    if (!with)
+        statusBar()->showMessage(tr("No proxy media yet: the original media is shown (File > Create Proxy Media)"), 5000);
+}
+
+bool MainWindow::proxyPreview() const { return playback_->useProxies(); }
+
+void MainWindow::setPanelVisible(QWidget* panel, QAction* act, bool on) {
+    panel->setVisible(on);
+    act->setChecked(on);
+}
+
+QStringList MainWindow::workspaceNames() const {
+    QStringList names;
+    for (const auto& w : builtInWorkspaces()) names << w.name;
+    for (const auto& w : userWorkspaces()) names << w.name;
+    return names;
+}
+
+void MainWindow::applyLayout(const WorkspaceLayout& w) {
+    setPanelVisible(leftTabs_, browserAct_, w.browser);
+    setPanelVisible(inspector_, inspectorAct_, w.inspector);
+    setPanelVisible(scopes_, scopesAct_, w.scopes);
+    setPanelVisible(meter_, metersAct_, w.meters);
+    leftTabs_->setCurrentIndex(std::clamp(w.browserTab, 0, leftTabs_->count() - 1));
+    if (w.builtIn) {
+        // Proportions of the current size, so built-ins fit any window.
+        auto scale = [](QSplitter* sp, const QList<int>& ratio) {
+            if (ratio.size() != sp->count()) return;
+            int total = 0;
+            for (int v : sp->sizes()) total += v;
+            if (total <= 0) total = sp->orientation() == Qt::Horizontal ? sp->width() : sp->height();
+            int sum = 0;
+            for (int r : ratio) sum += r;
+            QList<int> sizes;
+            for (int r : ratio) sizes << (sum > 0 ? total * r / sum : 0);
+            sp->setSizes(sizes);
+        };
+        scale(hsplit_, w.hRatio);
+        scale(vsplit_, w.vRatio);
+        scale(centre_, w.cRatio);
+    } else {
+        if (!w.hsplit.isEmpty()) hsplit_->restoreState(w.hsplit);
+        if (!w.vsplit.isEmpty()) vsplit_->restoreState(w.vsplit);
+        if (!w.centre.isEmpty()) centre_->restoreState(w.centre);
+    }
+}
+
+bool MainWindow::applyWorkspace(const QString& name) {
+    for (const auto& w : builtInWorkspaces())
+        if (w.name == name) {
+            applyLayout(w);
+            currentWorkspace_ = name;
+            rebuildWorkspacesMenu();
+            return true;
+        }
+    for (const auto& w : userWorkspaces())
+        if (w.name == name) {
+            applyLayout(w);
+            currentWorkspace_ = name;
+            rebuildWorkspacesMenu();
+            return true;
+        }
+    return false;
+}
+
+bool MainWindow::saveWorkspace(const QString& name, QString* error) {
+    WorkspaceLayout w;
+    w.name = name.trimmed();
+    w.browser = browserAct_->isChecked();
+    w.inspector = inspectorAct_->isChecked();
+    w.scopes = scopesAct_->isChecked();
+    w.meters = metersAct_->isChecked();
+    w.browserTab = leftTabs_->currentIndex();
+    w.hsplit = hsplit_->saveState();
+    w.vsplit = vsplit_->saveState();
+    w.centre = centre_->saveState();
+    if (!saveUserWorkspace(w, error)) return false;
+    currentWorkspace_ = w.name;
+    rebuildWorkspacesMenu();
+    return true;
+}
+
+bool MainWindow::removeWorkspace(const QString& name) {
+    if (!removeUserWorkspace(name)) return false;
+    if (currentWorkspace_ == name) currentWorkspace_.clear();
+    rebuildWorkspacesMenu();
+    return true;
+}
+
+void MainWindow::rebuildWorkspacesMenu() {
+    workspacesMenu_->clear();
+    auto addItem = [this](const QString& name) {
+        QAction* a = workspacesMenu_->addAction(name);
+        a->setCheckable(true);
+        a->setChecked(name == currentWorkspace_);
+        connect(a, &QAction::triggered, this, [this, name] { applyWorkspace(name); });
+    };
+    for (const auto& w : builtInWorkspaces()) addItem(w.name);
+    const auto user = userWorkspaces();
+    if (!user.empty()) workspacesMenu_->addSeparator();
+    for (const auto& w : user) addItem(w.name);
+    workspacesMenu_->addSeparator();
+    connect(workspacesMenu_->addAction(tr("Save Workspace As…")), &QAction::triggered, this, &MainWindow::saveWorkspaceAs);
+    QAction* rm = workspacesMenu_->addAction(tr("Remove Workspace…"));
+    rm->setEnabled(!user.empty());
+    connect(rm, &QAction::triggered, this, &MainWindow::removeWorkspaceAsk);
+}
+
+void MainWindow::saveWorkspaceAs() {
+    bool ok = false;
+    const QString name = QInputDialog::getText(this, tr("Save Workspace"), tr("Workspace name:"), QLineEdit::Normal,
+                                               currentWorkspace_, &ok);
+    if (!ok) return;
+    QString err;
+    if (!saveWorkspace(name, &err)) QMessageBox::warning(this, tr("Save Workspace"), err);
+    else statusBar()->showMessage(tr("Saved workspace %1").arg(name.trimmed()), 3000);
+}
+
+void MainWindow::removeWorkspaceAsk() {
+    QStringList names;
+    for (const auto& w : userWorkspaces()) names << w.name;
+    if (names.isEmpty()) return;
+    bool ok = false;
+    const QString name = QInputDialog::getItem(this, tr("Remove Workspace"), tr("Workspace:"), names, 0, false, &ok);
+    if (ok) removeWorkspace(name);
+}
+
+void MainWindow::showShortcuts() {
+    ShortcutsDialog dlg(shortcuts_, this);
+    dlg.exec();
 }
 
 }  // namespace vela

@@ -7,8 +7,10 @@
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QProgressDialog>
 #include <QPushButton>
 #include <QSpinBox>
@@ -56,6 +58,7 @@ ExportDialog::ExportDialog(SnapshotPtr snapshot, QString defaultPath, QWidget* p
     auto* form = new QFormLayout;
 
     codec_ = new QComboBox;
+    codec_->setObjectName("exportCodec");
     for (const auto& c : choices()) {
         auto enc = availableEncoders(c.codec, 640, 360);
         codec_->addItem(c.label, int(c.codec));
@@ -80,6 +83,7 @@ ExportDialog::ExportDialog(SnapshotPtr snapshot, QString defaultPath, QWidget* p
     form->addRow(tr("Format"), codec_);
 
     size_ = new QComboBox;
+    size_->setObjectName("exportSize");
     size_->addItem(tr("Sequence (%1×%2)").arg(seq.format.width).arg(seq.format.height), QSize(0, 0));
     for (QSize s : {QSize(1280, 720), QSize(1920, 1080), QSize(3840, 2160)}) {
         if (s.width() == seq.format.width && s.height() == seq.format.height) continue;
@@ -91,12 +95,14 @@ ExportDialog::ExportDialog(SnapshotPtr snapshot, QString defaultPath, QWidget* p
     form->addRow(tr("Frame rate"), new QLabel(QString::fromStdString(seq.format.frameRate.toString()) + " fps"));
 
     bitrate_ = new QSpinBox;
+    bitrate_->setObjectName("exportBitrate");
     bitrate_->setRange(0, 400);
     bitrate_->setSuffix(" Mbps");
     bitrate_->setSpecialValueText(tr("Automatic"));
     form->addRow(tr("Video bitrate"), bitrate_);
 
     audio_ = new QComboBox;
+    audio_->setObjectName("exportAudio");
     audio_->addItem(tr("AAC 192 kbps"), 192000);
     audio_->addItem(tr("AAC 320 kbps"), 320000);
     audio_->addItem(tr("AAC 128 kbps"), 128000);
@@ -105,6 +111,7 @@ ExportDialog::ExportDialog(SnapshotPtr snapshot, QString defaultPath, QWidget* p
 
     auto* pathRow = new QHBoxLayout;
     path_ = new QLineEdit(defaultPath);
+    path_->setObjectName("exportPath");
     auto* browseBtn = new QPushButton(tr("Choose…"));
     pathRow->addWidget(path_, 1);
     pathRow->addWidget(browseBtn);
@@ -113,50 +120,142 @@ ExportDialog::ExportDialog(SnapshotPtr snapshot, QString defaultPath, QWidget* p
     encoderInfo_ = new QLabel;
     encoderInfo_->setStyleSheet("color: #a0a0a8;");
     form->addRow(QString(), encoderInfo_);
+    // Proxies are a preview aid only: exports always read the original files.
+    auto* mediaNote = new QLabel(tr("Renders from the original media (never proxy media)."));
+    mediaNote->setObjectName("exportMediaNote");
+    mediaNote->setStyleSheet("color: #a0a0a8;");
+    form->addRow(QString(), mediaNote);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     buttons->button(QDialogButtonBox::Ok)->setText(tr("Export"));
+    auto* queueBtn = buttons->addButton(tr("Add to Queue"), QDialogButtonBox::ActionRole);
+    queueBtn->setObjectName("exportAddToQueue");
+    queueBtn->setToolTip(tr("Render in the background (Render Queue) and keep editing"));
     auto* lay = new QVBoxLayout(this);
     lay->addLayout(form);
     lay->addWidget(buttons);
 
-    connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::accepted, this, [this] {
+        queue_ = false;
+        accept();
+    });
+    connect(queueBtn, &QPushButton::clicked, this, [this] {
+        queue_ = true;
+        accept();
+    });
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     connect(browseBtn, &QPushButton::clicked, this, &ExportDialog::browse);
     connect(codec_, &QComboBox::currentIndexChanged, this, &ExportDialog::updateCodecState);
 
-    // Presets set the fields below; any field can still be changed afterwards.
-    struct Preset {
-        QString name;
-        VideoCodec codec;
-        QSize size;  // (0,0) = sequence size
-        int mbps;    // 0 = automatic
-        int audio;   // AAC bitrate, 0 = no audio
-    };
-    static const std::vector<Preset> presets = {
-        {tr("Web 1080p (H.264)"), VideoCodec::H264, QSize(1920, 1080), 12, 192000},
-        {tr("Web 720p (H.264)"), VideoCodec::H264, QSize(1280, 720), 6, 192000},
-        {tr("High quality 4K (HEVC)"), VideoCodec::HEVC, QSize(3840, 2160), 40, 320000},
-        {tr("Master (ProRes 422 HQ)"), VideoCodec::ProRes422HQ, QSize(0, 0), 0, 320000},
-        {tr("Sequence settings (H.264)"), VideoCodec::H264, QSize(0, 0), 0, 192000},
-    };
-    auto* preset = new QComboBox;
-    preset->addItem(tr("Custom"));
-    for (const auto& p : presets) preset->addItem(p.name);
-    form->insertRow(0, tr("Preset"), preset);
-    connect(preset, &QComboBox::currentIndexChanged, this, [this, preset](int i) {
+    // Presets set the fields below; any field can still be changed afterwards. User
+    // presets (Save Preset…) follow the built-in ones.
+    auto* presetRow = new QHBoxLayout;
+    preset_ = new QComboBox;
+    preset_->setObjectName("exportPreset");
+    auto* savePreset = new QPushButton(tr("Save Preset…"));
+    savePreset->setObjectName("exportSavePreset");
+    savePreset->setToolTip(tr("Save the current settings as a preset"));
+    deletePreset_ = new QPushButton(tr("Delete Preset"));
+    deletePreset_->setObjectName("exportDeletePreset");
+    presetRow->addWidget(preset_, 1);
+    presetRow->addWidget(savePreset);
+    presetRow->addWidget(deletePreset_);
+    form->insertRow(0, tr("Preset"), presetRow);
+    rebuildPresets();
+    connect(preset_, &QComboBox::currentIndexChanged, this, [this](int i) {
+        deletePreset_->setEnabled(i > 0 && !presets_[size_t(i - 1)].builtIn);
         if (i <= 0) return;
-        const Preset& p = presets[size_t(i - 1)];
-        int ci = codec_->findData(int(p.codec));
-        if (ci >= 0 && !codec_->itemText(ci).endsWith(tr(" — unavailable"))) codec_->setCurrentIndex(ci);
-        int si = size_->findData(p.size);
-        size_->setCurrentIndex(si >= 0 ? si : 0);  // same as sequence size => "Sequence"
-        bitrate_->setValue(p.mbps);
-        int ai = audio_->findData(p.audio);
-        if (ai >= 0) audio_->setCurrentIndex(ai);
-        preset->setToolTip(codec_->itemText(codec_->currentIndex()));
+        applyPreset(presets_[size_t(i - 1)]);
+        preset_->setToolTip(codec_->itemText(codec_->currentIndex()));
+    });
+    connect(savePreset, &QPushButton::clicked, this, [this] {
+        bool ok = false;
+        const QString name = QInputDialog::getText(this, tr("Save Export Preset"), tr("Preset name:"), QLineEdit::Normal,
+                                                   QString(), &ok);
+        if (!ok) return;
+        QString err;
+        if (!saveUserPreset(name, &err)) QMessageBox::warning(this, tr("Save Preset"), err);
+    });
+    connect(deletePreset_, &QPushButton::clicked, this, [this] {
+        const int i = preset_->currentIndex();
+        if (i <= 0 || presets_[size_t(i - 1)].builtIn) return;
+        deleteUserPreset(presets_[size_t(i - 1)].name);
     });
     updateCodecState();
+}
+
+void ExportDialog::rebuildPresets(const QString& select) {
+    presets_ = builtInExportPresets();
+    for (auto& p : userExportPresets()) presets_.push_back(p);
+    preset_->blockSignals(true);
+    preset_->clear();
+    preset_->addItem(tr("Custom"));
+    int sel = 0;
+    for (size_t i = 0; i < presets_.size(); ++i) {
+        preset_->addItem(presets_[i].builtIn ? presets_[i].name : presets_[i].name + tr("  (user)"));
+        if (!select.isEmpty() && presets_[i].name == select) sel = int(i) + 1;
+    }
+    preset_->setCurrentIndex(sel);
+    preset_->blockSignals(false);
+    deletePreset_->setEnabled(sel > 0 && !presets_[size_t(sel - 1)].builtIn);
+}
+
+void ExportDialog::applyPreset(const ExportPreset& p) {
+    int ci = codec_->findData(int(p.codec));
+    if (ci >= 0 && !codec_->itemText(ci).endsWith(tr(" — unavailable"))) codec_->setCurrentIndex(ci);
+    int si = size_->findData(p.size);
+    if (si < 0 && p.size.width() > 0 && p.size.height() > 0) {  // a user size not in the list
+        size_->addItem(QString("%1×%2").arg(p.size.width()).arg(p.size.height()), p.size);
+        si = size_->count() - 1;
+    }
+    size_->setCurrentIndex(si >= 0 ? si : 0);  // same as sequence size => "Sequence"
+    bitrate_->setValue(p.mbps);
+    int ai = audio_->findData(p.audio);
+    if (ai >= 0) audio_->setCurrentIndex(ai);
+}
+
+QStringList ExportDialog::presetNames() const {
+    QStringList names;
+    for (const auto& p : presets_) names << p.name;
+    return names;
+}
+
+bool ExportDialog::selectPreset(const QString& name) {
+    for (size_t i = 0; i < presets_.size(); ++i)
+        if (presets_[i].name == name) {
+            preset_->setCurrentIndex(int(i) + 1);
+            return true;
+        }
+    return false;
+}
+
+bool ExportDialog::saveUserPreset(const QString& name, QString* error) {
+    const ExportSettings s = settings();
+    ExportPreset p;
+    p.name = name.trimmed();
+    p.codec = s.codec;
+    p.size = size_->currentData().toSize();
+    p.mbps = bitrate_->value();
+    p.audio = audio_->currentData().toInt();
+    if (!saveUserExportPreset(p, error)) return false;
+    rebuildPresets(p.name);
+    return true;
+}
+
+bool ExportDialog::deleteUserPreset(const QString& name) {
+    if (!removeUserExportPreset(name)) return false;
+    rebuildPresets();
+    return true;
+}
+
+void ExportDialog::setOutputPath(const QString& path) {
+    path_->setText(path);
+    updateCodecState();
+}
+
+void ExportDialog::setCodec(VideoCodec c) {
+    int ci = codec_->findData(int(c));
+    if (ci >= 0) codec_->setCurrentIndex(ci);
 }
 
 void ExportDialog::updateCodecState() {

@@ -56,6 +56,15 @@ QString describe(const Asset& a) {
     return parts.join(" · ");
 }
 
+bool proxySupportedAsset(const Asset& a) { return a.online && a.info.hasVideo && !a.info.isStill; }
+
+QString proxyLine(const Asset& a) {
+    if (a.proxyPath.empty()) return QObject::tr("Proxy: none");
+    return QFileInfo::exists(QString::fromStdString(a.proxyPath))
+               ? QObject::tr("Proxy: %1").arg(QString::fromStdString(a.proxyPath))
+               : QObject::tr("Proxy: missing (%1); the original is shown").arg(QString::fromStdString(a.proxyPath));
+}
+
 QIcon placeholderIcon(const Asset& a) {
     QPixmap pm(kThumb);
     pm.fill(a.info.hasVideo ? QColor(44, 52, 66) : QColor(40, 62, 52));
@@ -111,8 +120,19 @@ MediaBrowser::MediaBrowser(Document* doc, QWidget* parent) : QWidget(parent), do
         QMenu menu(this);
         QAction* open = menu.addAction(tr("Open in Viewer"));
         QAction* relink = menu.addAction(a->online ? tr("Relink File…") : tr("Relink Missing File…"));
+        menu.addSeparator();
+        QAction* makeProxy = menu.addAction(tr("Create Proxy Media"));
+        makeProxy->setEnabled(proxySupportedAsset(*a));
+        QAction* dropProxy = menu.addAction(tr("Remove Proxy Media"));
+        dropProxy->setEnabled(!a->proxyPath.empty());
+        if (!it->isSelected()) {  // the commands act on the selection: include the clicked item
+            list_->clearSelection();
+            it->setSelected(true);
+        }
         QAction* chosen = menu.exec(list_->viewport()->mapToGlobal(pos));
         if (chosen == open) emit assetActivated(id);
+        if (chosen == makeProxy) emit createProxiesRequested();
+        if (chosen == dropProxy) emit removeProxiesRequested();
         if (chosen == relink) {
             QString f = QFileDialog::getOpenFileName(this, tr("Relink %1").arg(QString::fromStdString(a->name)),
                                                      QFileInfo(QString::fromStdString(a->path)).absolutePath());
@@ -153,7 +173,9 @@ void MediaBrowser::rebuild() {
     for (const Asset* a : assets) {
         auto* it = new QListWidgetItem(QString::fromStdString(a->name));
         it->setData(kRoleAssetId, quint64(a->id));
-        it->setToolTip(QString::fromStdString(a->path) + "\n" + describe(*a) + (a->online ? "" : tr("\nOFFLINE: file not found")));
+        it->setToolTip(QString::fromStdString(a->path) + "\n" + describe(*a) + (a->online ? "" : tr("\nOFFLINE: file not found")) +
+                       (a->info.hasVideo && !a->info.isStill ? "\n" + proxyLine(*a) : QString()));
+        if (!a->proxyPath.empty()) it->setText(it->text() + QStringLiteral("  \u25C6"));  // has proxy media
         if (thumbs_.contains(a->id)) {
             it->setIcon(thumbs_.value(a->id));
         } else {

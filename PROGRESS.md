@@ -10,6 +10,8 @@
 - **Local Windows:** full build OK; 144 tests pass; NVENC export 60 fps at 1080p; GUI runs on the real desktop
   (window screenshot reviewed 2026-12-07).
 - **Open bugs:** B-029 (reverse retime first frame). See BUGS.md.
+- **Proxies, render queue, preferences (T2-PROXY, T2-PREFS):** implemented, Testing (local 197/197 incl. 3
+  opt-in skips, smoke OK; CI pending, not committed yet).
 - **Next steps:** integrate the audio agent's work → icon/UI polish (src/app/Icons.cpp is ready, not yet in CMake)
   → proxies / render queue → performance profiling and GPU compositing. Compound clips, blend modes and
   shape masks are implemented (T2-COMPOUND, Testing: local 186/186, CI pending).
