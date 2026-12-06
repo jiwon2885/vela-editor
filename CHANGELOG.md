@@ -1,6 +1,20 @@
 # CHANGELOG
 
-## [Unreleased] — Phase 0
+## [Unreleased]
+### Added — Phase 2 audio
+- Per-clip audio effects (`Clip::audioEffects`, project key `audioEffects`; older version-2 files load with
+  none): 3-band parametric EQ, high-pass, low-pass, compressor, limiter, spectral-gating noise reduction
+  (adaptive noise estimate, latency compensated), gain, pan. Animatable parameters; applied after
+  decode/retime and before volume, fades and crossfades in `AudioMixer`, so preview and export match.
+  Stateful processing is chunk-size independent; seeks prime the effect state from preceding clip audio.
+- Inspector "Audio Effects" section (add menu, enable, reorder, remove, parameter rows with keyframes) and an
+  "Add Effect" menu in the video Effects section; Effects browser "Audio" category.
+- Master bus limiter at −1 dBFS (Sequence Settings, on by default, undoable) before the final hard clip.
+- Stereo level meter next to the viewer (peak + 300 ms RMS, −60..0 dBFS, peak hold, latching clip
+  indicator), synchronised with the audio clock; also works without an audio device.
+- Through edits require equal audio effects; Detach Audio moves the audio effects to the audio clip.
+
+## Phase 0
 ### Added
 - Exact integer time base (705,600,000 ticks/s) with 128-bit mul/div and timecode/FCPXML rational formatting.
 - Magnetic timeline engine: primary storyline, gaps, connected clips pinned to parent media (FCPXML model),

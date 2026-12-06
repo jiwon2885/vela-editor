@@ -7,6 +7,7 @@
 #include <QMetaObject>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace vela {
@@ -17,6 +18,11 @@ constexpr int kRate = 48000;
 constexpr int kChannels = 2;
 constexpr int kAheadFrames = kRate / 4;  // keep ~250 ms of mixed audio ready
 constexpr int kChunk = 1024;
+constexpr int kMeterBlock = 256;               // frames per meter block (~5 ms)
+constexpr int kMeterRmsWindow = kRate * 3 / 10;  // 300 ms
+constexpr size_t kMaxMeterBlocks = 2048;       // ~11 s of blocks: bounded even if nobody reads
+
+double toDb(double v) { return v > 0 ? std::max(kMeterFloorDb, 20.0 * std::log10(v)) : kMeterFloorDb; }
 
 QImage toQImage(const ImagePtr& img) {
     if (!img) return {};
@@ -45,6 +51,14 @@ public:
     }
     // Real (non-padding) sample frames handed to the device: the basis of the clock.
     int64_t consumedFrames() const { return consumed_.load(); }
+    // Without an output device: drop samples up to `total` consumed frames (wall clock).
+    void discardTo(int64_t total) {
+        std::lock_guard l(m_);
+        const int64_t n = std::min<int64_t>(total - consumed_.load(), int64_t(data_.size() / kChannels));
+        if (n <= 0) return;
+        data_.erase(data_.begin(), data_.begin() + std::ptrdiff_t(n * kChannels));
+        consumed_ += n;
+    }
     bool isSequential() const override { return true; }
     qint64 bytesAvailable() const override { return 4096 + QIODevice::bytesAvailable(); }
 
@@ -80,6 +94,9 @@ PlaybackEngine::PlaybackEngine(QObject* parent) : QObject(parent) {
     tick_.setTimerType(Qt::PreciseTimer);
     tick_.setInterval(4);
     connect(&tick_, &QTimer::timeout, this, &PlaybackEngine::onTick);
+    meterTimer_.setTimerType(Qt::PreciseTimer);  // coarse timers round 33 ms up to ~47 ms on Windows
+    meterTimer_.setInterval(33);                 // ~30 Hz
+    connect(&meterTimer_, &QTimer::timeout, this, &PlaybackEngine::onMeterTick);
     videoThread_ = std::thread([this] { videoLoop(); });
     audioThread_ = std::thread([this] { audioLoop(); });
 }
@@ -177,10 +194,17 @@ void PlaybackEngine::play() {
         playing_ = true;
         dropped_ = 0;
     }
+    {
+        std::lock_guard l(meterMutex_);
+        meterBlocks_.clear();
+    }
+    meterReported_ = ticksToSamples(playStart_, kRate);
     if (rate_ == 1.0) startAudio(playStart_);  // other speeds play silently (pitch-corrected scrub audio: later)
     wallClock_.start();
     cv_.notify_all();
     tick_.start();
+    meterIdleTicks_ = 0;
+    meterTimer_.start();
     emit playingChanged(true);
 }
 
@@ -239,23 +263,29 @@ void PlaybackEngine::startAudio(Ticks from) {
     stopAudio();
     QAudioDevice dev = QMediaDevices::defaultAudioOutput();
     audioOk_ = false;
-    if (dev.isNull()) return;
     QAudioFormat fmt;
     fmt.setSampleRate(kRate);
     fmt.setChannelCount(kChannels);
     fmt.setSampleFormat(QAudioFormat::Float);
     bool int16 = false;
-    if (!dev.isFormatSupported(fmt)) {
+    bool device = !dev.isNull();
+    if (device && !dev.isFormatSupported(fmt)) {
         fmt.setSampleFormat(QAudioFormat::Int16);
         int16 = true;
-        if (!dev.isFormatSupported(fmt)) return;
+        device = dev.isFormatSupported(fmt);
     }
+    // The ring (and so the audio worker) runs even without a device: the wall clock then
+    // drains it (onTick), which keeps the mixer path and the level meters live.
     {
         std::lock_guard l(mutex_);
         ring_ = std::make_unique<AudioRing>(int16);
         ring_->open(QIODevice::ReadOnly);
     }
     (void)from;
+    if (!device) {
+        cv_.notify_all();
+        return;
+    }
     sink_ = new QAudioSink(dev, fmt, this);
     sink_->setBufferSize(int(kRate / 20) * kChannels * (int16 ? 2 : 4));  // ~50 ms device buffer
     sink_->start(ring_.get());
@@ -305,6 +335,8 @@ void PlaybackEngine::onTick() {
         }
     }
     cv_.notify_all();
+    // No audio device (or it failed): consume the mixed audio at the wall-clock rate.
+    if (!audioOk_ && ring_) ring_->discardTo(std::max<int64_t>(0, ticksToSamples(now - playStart_, kRate)));
     if (show.index >= 0) emit frameReady(show.image, show.time);
     position_ = std::clamp<Ticks>(now, 0, end);
     emit positionChanged(position_);
@@ -417,8 +449,63 @@ void PlaybackEngine::audioLoop() {
         l.lock();
         if (epoch != audioEpoch_ || ring_.get() != ring) continue;
         ring->push(buf.data(), kChunk);
+        pushMeterBlocks(pos, buf.data(), kChunk);
         pos += kChunk;
     }
+}
+
+}  // namespace vela
+
+namespace vela {
+
+// Audio worker: per-block peak and energy of what was just mixed (before it is heard).
+void PlaybackEngine::pushMeterBlocks(int64_t startSample, const float* buf, int frames) {
+    std::lock_guard l(meterMutex_);
+    for (int b = 0; b < frames; b += kMeterBlock) {
+        MeterBlock m;
+        m.frames = std::min(kMeterBlock, frames - b);
+        m.end = startSample + b + m.frames;
+        for (int i = b; i < b + m.frames; ++i)
+            for (int c = 0; c < kChannels; ++c) {
+                const float v = buf[size_t(i) * kChannels + size_t(c)];
+                m.peak[c] = std::max(m.peak[c], std::abs(v));
+                m.sumSq[c] += double(v) * v;
+            }
+        meterBlocks_.push_back(m);
+    }
+    while (meterBlocks_.size() > kMaxMeterBlocks) meterBlocks_.pop_front();
+}
+
+// Main thread, ~30 Hz: levels of the blocks heard by now (the audio clock).
+void PlaybackEngine::onMeterTick() {
+    AudioLevels lv{{kMeterFloorDb, kMeterFloorDb}, {kMeterFloorDb, kMeterFloorDb}};
+    if (playing_) {
+        meterIdleTicks_ = 0;
+        const int64_t heard = ticksToSamples(clockNow(), kRate);
+        double peak[2] = {0, 0}, sum[2] = {0, 0};
+        int64_t frames = 0;
+        {
+            std::lock_guard l(meterMutex_);
+            while (!meterBlocks_.empty() && meterBlocks_.front().end <= heard - kMeterRmsWindow) meterBlocks_.pop_front();
+            for (const auto& m : meterBlocks_) {
+                if (m.end > heard) break;  // mixed but not heard yet
+                for (int c = 0; c < kChannels; ++c) {
+                    if (m.end > meterReported_) peak[c] = std::max(peak[c], double(m.peak[c]));
+                    sum[c] += m.sumSq[c];
+                }
+                frames += m.frames;
+            }
+        }
+        meterReported_ = std::max(meterReported_, heard);
+        for (int c = 0; c < kChannels; ++c) {
+            lv.peakDb[c] = toDb(peak[c]);
+            lv.rmsDb[c] = frames > 0 ? toDb(std::sqrt(sum[c] / double(frames))) : kMeterFloorDb;
+        }
+    } else if (++meterIdleTicks_ > 60) {  // ~2 s of silence after stopping: meters have fallen
+        meterTimer_.stop();
+    }
+    levels_ = lv;
+    emit levelsChanged(lv.peakDb[0], lv.peakDb[1], lv.rmsDb[0], lv.rmsDb[1]);
 }
 
 }  // namespace vela

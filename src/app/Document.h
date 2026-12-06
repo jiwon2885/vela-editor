@@ -77,6 +77,8 @@ public:
     void redo();
 
     void setSequenceFormat(const VideoFormat& f);
+    // Master-bus limiter of the active sequence (undoable, like the format).
+    void setMasterLimiter(bool on);
 
     // ---- multiple sequences ------------------------------------------------------
     size_t sequenceIndex() const { return seqIndex_; }

@@ -2,6 +2,7 @@
 
 #include "EffectsBrowser.h"
 
+#include "vela/media/AudioEffects.h"
 #include "vela/media/Effects.h"
 
 #include <QCheckBox>
@@ -19,6 +20,7 @@
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QMenu>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
@@ -102,6 +104,27 @@ void setKey(std::vector<Keyframe>& keys, Ticks t, double v, Ticks tol) {
     k.v = v;
     auto it = std::lower_bound(keys.begin(), keys.end(), t, [](const Keyframe& a, Ticks x) { return a.t < x; });
     keys.insert(it, k);
+}
+
+// Registry entry of a video or audio effect, as the Inspector needs it.
+struct FxSpecView {
+    QString name;
+    const std::vector<EffectParamSpec>* params = nullptr;
+    bool needsData = false;
+};
+std::optional<FxSpecView> fxSpec(bool audio, const std::string& type) {
+    if (audio) {
+        if (const AudioEffectSpec* s = findAudioEffect(type)) return FxSpecView{QString::fromStdString(s->name), &s->params, false};
+    } else if (const EffectSpec* s = findEffect(type)) {
+        return FxSpecView{QString::fromStdString(s->name), &s->params, s->needsData};
+    }
+    return std::nullopt;
+}
+double paramDefault(bool audio, const std::string& type, const std::string& name, double fallback) {
+    if (auto sp = fxSpec(audio, type))
+        for (const auto& ps : *sp->params)
+            if (ps.name == name) return ps.def;
+    return fallback;
 }
 
 void setButtonColor(QPushButton* b, uint32_t argbValue) {
@@ -249,14 +272,9 @@ Inspector::Inspector(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc
     tff->addRow(tr("Position Y"), titleY_);
     lay->addWidget(titleBox_);
 
-    // ---- Effects ----
-    effectsBox_ = new QGroupBox(tr("Effects"));
-    effectsLay_ = new QVBoxLayout(effectsBox_);
-    effectsEmpty_ = new QLabel(tr("No effects. Add one from the Effects browser."));
-    effectsEmpty_->setStyleSheet("color: #8a8a92;");
-    effectsEmpty_->setWordWrap(true);
-    effectsLay_->addWidget(effectsEmpty_);
-    lay->addWidget(effectsBox_);
+    // ---- Effects (video, audio) ----
+    buildFxSection(videoFx_, false, lay);
+    buildFxSection(audioFx_, true, lay);
     lay->addStretch(1);
     for (QGroupBox* b : {videoBox_, audioBox_, speedBox_, transBox_, titleBox_})
         if (auto* f = qobject_cast<QFormLayout*>(b->layout())) f->setRowWrapPolicy(QFormLayout::WrapLongRows);
@@ -335,6 +353,43 @@ Inspector::Inspector(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc
     connect(doc_, &Document::selectionChanged, this, &Inspector::refresh);
     connect(doc_, &Document::changed, this, &Inspector::refresh);
     refresh();
+}
+
+void Inspector::buildFxSection(FxSection& sec, bool audio, QVBoxLayout* parentLayout) {
+    sec.audio = audio;
+    sec.box = new QGroupBox(audio ? tr("Audio Effects") : tr("Effects"));
+    sec.box->setObjectName(audio ? "audioEffectsBox" : "effectsBox");
+    sec.lay = new QVBoxLayout(sec.box);
+    sec.empty = new QLabel(audio ? tr("No audio effects.") : tr("No effects. Add one here or from the Effects browser."));
+    sec.empty->setStyleSheet("color: #8a8a92;");
+    sec.empty->setWordWrap(true);
+    sec.lay->addWidget(sec.empty);
+    // Add menu: every registered effect, grouped by category.
+    auto* add = new QToolButton;
+    add->setObjectName(audio ? "afxAdd" : "fxAdd");
+    add->setText(audio ? tr("Add Audio Effect") : tr("Add Effect"));
+    add->setToolTip(audio ? tr("Add an audio effect to this clip (applied before volume and fades)")
+                          : tr("Add a video effect to this clip"));
+    add->setPopupMode(QToolButton::InstantPopup);
+    auto* menu = new QMenu(add);
+    menu->setObjectName(audio ? "afxAddMenu" : "fxAddMenu");
+    std::string category;
+    auto addItem = [&](const std::string& cat, const std::string& type, const std::string& name) {
+        if (cat != category) {
+            category = cat;
+            menu->addSection(QString::fromStdString(cat));
+        }
+        QAction* a = menu->addAction(QString::fromStdString(name));
+        a->setData(QString::fromStdString(type));
+        connect(a, &QAction::triggered, this, [this, audio, type] { addEffect(audio, type); });
+    };
+    if (audio)
+        for (const auto& spec : audioEffectSpecs()) addItem(spec.category, spec.type, spec.name);
+    else
+        for (const auto& spec : videoEffects()) addItem(spec.category, spec.type, spec.name);
+    add->setMenu(menu);
+    sec.lay->addWidget(add, 0, Qt::AlignLeft);
+    parentLayout->addWidget(sec.box);
 }
 
 QWidget* Inspector::makePropRow(PropRow& row, double lo, double hi, double step, int decimals, const QString& suffix) {
@@ -434,15 +489,16 @@ void Inspector::toggleKey(const PropRow& row) {
     });
 }
 
-void Inspector::editEffects(const QString& label, const std::function<void(std::vector<Effect>&)>& change, bool preview) {
+void Inspector::editEffects(bool audio, const QString& label, const std::function<void(std::vector<Effect>&)>& change,
+                            bool preview) {
     ObjectId id = current();
     if (!id) return;
     auto op = [&](Timeline& tl) -> EditResult {
         auto pc = tl.find(id);
         if (!pc) return EditResult::fail("Clip not found");
-        std::vector<Effect> fx = pc->clip->effects;
+        std::vector<Effect> fx = audio ? pc->clip->audioEffects : pc->clip->effects;
         change(fx);
-        return tl.setEffects(id, std::move(fx));
+        return audio ? tl.setAudioEffects(id, std::move(fx)) : tl.setEffects(id, std::move(fx));
     };
     EditResult r = preview && doc_->inGesture() ? doc_->previewGesture(op) : doc_->edit(label, op);
     if (!r) emit statusMessage(QString::fromStdString(r.error));
@@ -454,7 +510,7 @@ void Inspector::setParam(const ParamRow& row, double v, bool preview) {
     const Ticks t = localTime(*pc), tol = keyTolerance();
     const size_t idx = row.effect;
     const std::string name = row.name;
-    editEffects(tr("Change Effect Parameter"), [&](std::vector<Effect>& fx) {
+    editEffects(row.audio, tr("Change Effect Parameter"), [&](std::vector<Effect>& fx) {
         if (idx >= fx.size()) return;
         EffectParam& p = fx[idx].params[name];
         if (!p.keys.empty()) setKey(p.keys, t, v, tol);
@@ -472,12 +528,9 @@ void Inspector::toggleParamKey(const ParamRow& row) {
     const Ticks t = localTime(*pc), tol = keyTolerance();
     const size_t idx = row.effect;
     const std::string name = row.name;
-    const EffectSpec* spec = idx < pc->clip->effects.size() ? findEffect(pc->clip->effects[idx].type) : nullptr;
-    double def = 0;
-    if (spec)
-        for (const auto& ps : spec->params)
-            if (ps.name == name) def = ps.def;
-    editEffects(tr("Keyframe Effect Parameter"), [&](std::vector<Effect>& fx) {
+    const auto& list = row.audio ? pc->clip->audioEffects : pc->clip->effects;
+    const double def = idx < list.size() ? paramDefault(row.audio, list[idx].type, name, 0.0) : 0.0;
+    editEffects(row.audio, tr("Keyframe Effect Parameter"), [&](std::vector<Effect>& fx) {
         if (idx >= fx.size()) return;
         auto it = fx[idx].params.find(name);
         if (it == fx[idx].params.end()) it = fx[idx].params.emplace(name, EffectParam{def, {}}).first;
@@ -500,9 +553,17 @@ void Inspector::chooseLut(size_t effect) {
         emit statusMessage(tr("Cannot use LUT: %1").arg(QString::fromStdString(err)));
         return;
     }
-    editEffects(tr("Choose LUT"), [&](std::vector<Effect>& fx) {
+    editEffects(false, tr("Choose LUT"), [&](std::vector<Effect>& fx) {
         if (effect < fx.size()) fx[effect].data = path;
     });
+}
+
+void Inspector::addEffect(bool audio, const std::string& type) {
+    auto sp = fxSpec(audio, type);
+    if (!sp || !current()) return;
+    const Effect e = audio ? makeAudioEffect(type) : makeEffect(type);
+    editEffects(audio, tr("Add %1").arg(sp->name), [&](std::vector<Effect>& fx) { fx.push_back(e); });
+    if (sp->needsData) emit statusMessage(tr("Added %1 — choose a .cube file below").arg(sp->name));
 }
 
 void Inspector::editTitle(const QString& label, const std::function<void(TitleSettings&)>& change) {
@@ -600,7 +661,7 @@ void Inspector::refresh() {
     auto pc = placed();
     const bool show = pc && !pc->clip->isGap() && !pc->clip->isStoryline();
     enabled_->setVisible(show);
-    for (QGroupBox* b : {videoBox_, audioBox_, speedBox_, transBox_, titleBox_, effectsBox_}) b->setVisible(false);
+    for (QGroupBox* b : {videoBox_, audioBox_, speedBox_, transBox_, titleBox_, videoFx_.box, audioFx_.box}) b->setVisible(false);
     if (!show) {
         title_->setText(doc_->selection().size() > 1 ? tr("%1 clips selected").arg(doc_->selection().size())
                                                      : tr("No clip selected"));
@@ -637,7 +698,8 @@ void Inspector::refresh() {
     audioBox_->setVisible(audio);
     speedBox_->setVisible(c.kind == ClipKind::Media);
     titleBox_->setVisible(c.isTitle());
-    effectsBox_->setVisible(video);
+    videoFx_.box->setVisible(video);
+    audioFx_.box->setVisible(audio);
     // Transitions render on primary-storyline edit points.
     bool hasNext = false;
     if (pc->depth == 0) {
@@ -650,7 +712,9 @@ void Inspector::refresh() {
         titleDirty_ = false;
         titleClip_ = c.isTitle() ? c.id : 0;
     }
-    if (video) rebuildEffects(c);
+    // Rebuilt even when hidden so no stale rows of another clip remain.
+    rebuildEffects(videoFx_, c);
+    rebuildEffects(audioFx_, c);
     updating_ = false;
     refreshValues(false);
     // Never let the splitter squeeze the panel below its content (no horizontal scrolling).
@@ -689,21 +753,21 @@ void Inspector::refreshValues(bool fromPlayhead) {
     for (const auto& r : videoRows_) showProp(r);
     showProp(volumeRow_);
 
-    for (const auto& row : paramRows_) {
-        if (row.effect >= c.effects.size()) continue;
-        const Effect& e = c.effects[row.effect];
-        auto it = e.params.find(row.name);
-        double def = row.min;
-        if (const EffectSpec* spec = findEffect(e.type))
-            for (const auto& ps : spec->params)
-                if (ps.name == row.name) def = ps.def;
-        const double v = it == e.params.end() ? def : it->second.at(t);
-        if (!row.slider->isSliderDown()) {
-            const double span = row.max - row.min;
-            row.slider->setValue(span > 0 ? int(std::lround(std::clamp((v - row.min) / span, 0.0, 1.0) * kSliderSteps)) : 0);
+    for (const FxSection* sec : {&videoFx_, &audioFx_}) {
+        const auto& list = sec->audio ? c.audioEffects : c.effects;
+        for (const auto& row : sec->paramRows) {
+            if (row.effect >= list.size()) continue;
+            const Effect& e = list[row.effect];
+            auto it = e.params.find(row.name);
+            const double def = paramDefault(sec->audio, e.type, row.name, row.min);
+            const double v = it == e.params.end() ? def : it->second.at(t);
+            if (!row.slider->isSliderDown()) {
+                const double span = row.max - row.min;
+                row.slider->setValue(span > 0 ? int(std::lround(std::clamp((v - row.min) / span, 0.0, 1.0) * kSliderSteps)) : 0);
+            }
+            setSpin(row.spin, v);
+            showKey(row.key, it == e.params.end() ? nullptr : &it->second.keys);
         }
-        setSpin(row.spin, v);
-        showKey(row.key, it == e.params.end() ? nullptr : &it->second.keys);
     }
 
     if (!fromPlayhead) {
@@ -750,39 +814,46 @@ void Inspector::refreshValues(bool fromPlayhead) {
             titleY_->setValue(ts.y * 100.0);
         }
 
-        for (size_t i = 0; i < effectRows_.size() && i < c.effects.size(); ++i) {
-            const Effect& e = c.effects[i];
-            effectRows_[i].enabled->setChecked(e.enabled);
-            if (effectRows_[i].lutLabel)
-                effectRows_[i].lutLabel->setText(e.data.empty() ? tr("No .cube file chosen (no effect)")
-                                                                : QFileInfo(QString::fromStdString(e.data)).fileName());
+        for (const FxSection* sec : {&videoFx_, &audioFx_}) {
+            const auto& list = sec->audio ? c.audioEffects : c.effects;
+            for (size_t i = 0; i < sec->effectRows.size() && i < list.size(); ++i) {
+                const Effect& e = list[i];
+                sec->effectRows[i].enabled->setChecked(e.enabled);
+                if (sec->effectRows[i].lutLabel)
+                    sec->effectRows[i].lutLabel->setText(e.data.empty() ? tr("No .cube file chosen (no effect)")
+                                                                        : QFileInfo(QString::fromStdString(e.data)).fileName());
+            }
         }
     }
     updating_ = wasUpdating;
 }
 
-void Inspector::rebuildEffects(const Clip& c) {
+void Inspector::rebuildEffects(FxSection& sec, const Clip& c) {
+    const bool audio = sec.audio;
+    const std::vector<Effect>& list = audio ? c.audioEffects : c.effects;
     std::string sig = std::to_string(c.id);
-    for (const auto& e : c.effects) sig += "|" + e.type;
-    if (sig == effectsSignature_ && effectsList_) return;
-    effectsSignature_ = sig;
-    paramRows_.clear();
-    effectRows_.clear();
-    if (effectsList_) {
+    for (const auto& e : list) sig += "|" + e.type;
+    if (sig == sec.signature && sec.list) return;
+    sec.signature = sig;
+    sec.paramRows.clear();
+    sec.effectRows.clear();
+    if (sec.list) {
         // May contain the sender of the current signal: detach now, delete later.
-        effectsList_->hide();
-        effectsList_->setParent(nullptr);
-        effectsList_->deleteLater();
+        sec.list->hide();
+        sec.list->setParent(nullptr);
+        sec.list->deleteLater();
     }
-    effectsList_ = new QWidget;
-    auto* vl = new QVBoxLayout(effectsList_);
+    sec.list = new QWidget;
+    auto* vl = new QVBoxLayout(sec.list);
     vl->setContentsMargins(0, 0, 0, 0);
     vl->setSpacing(6);
-    effectsEmpty_->setVisible(c.effects.empty());
+    sec.empty->setVisible(list.empty());
+    const QString px = audio ? QStringLiteral("afx") : QStringLiteral("fx");  // object name prefix
+    FxSection* secp = &sec;  // sections are members: stable addresses
 
-    for (size_t i = 0; i < c.effects.size(); ++i) {
-        const Effect& e = c.effects[i];
-        const EffectSpec* spec = findEffect(e.type);
+    for (size_t i = 0; i < list.size(); ++i) {
+        const Effect& e = list[i];
+        const auto spec = fxSpec(audio, e.type);
         const QString idx = QString::number(i);
         auto* frame = new QFrame;
         frame->setFrameShape(QFrame::StyledPanel);
@@ -790,8 +861,8 @@ void Inspector::rebuildEffects(const Clip& c) {
         fl->setContentsMargins(6, 4, 6, 6);
 
         EffectRow er;
-        er.enabled = new QCheckBox(spec ? QString::fromStdString(spec->name) : QString::fromStdString(e.type));
-        er.enabled->setObjectName("fxEnabled-" + idx);
+        er.enabled = new QCheckBox(spec ? spec->name : QString::fromStdString(e.type));
+        er.enabled->setObjectName(px + "Enabled-" + idx);
         QFont bf = er.enabled->font();
         bf.setBold(true);
         er.enabled->setFont(bf);
@@ -799,46 +870,46 @@ void Inspector::rebuildEffects(const Clip& c) {
         auto mk = [&](const QString& text, const QString& name, const QString& tip, bool enabled) {
             auto* b = new QToolButton;
             b->setText(text);
-            b->setObjectName(name + "-" + idx);
+            b->setObjectName(px + name + "-" + idx);
             b->setToolTip(tip);
             b->setAutoRaise(true);
             b->setEnabled(enabled);
             return b;
         };
-        QToolButton* up = mk(QStringLiteral("▲"), "fxUp", tr("Move up (applied earlier)"), i > 0);
-        QToolButton* down = mk(QStringLiteral("▼"), "fxDown", tr("Move down (applied later)"), i + 1 < c.effects.size());
-        QToolButton* remove = mk(QStringLiteral("✕"), "fxRemove", tr("Remove the effect"), true);
+        QToolButton* up = mk(QStringLiteral("▲"), "Up", tr("Move up (applied earlier)"), i > 0);
+        QToolButton* down = mk(QStringLiteral("▼"), "Down", tr("Move down (applied later)"), i + 1 < list.size());
+        QToolButton* remove = mk(QStringLiteral("✕"), "Remove", tr("Remove the effect"), true);
         fl->addWidget(hbox({er.enabled, up, down, remove}));
-        connect(er.enabled, &QCheckBox::toggled, this, [this, i](bool on) {
+        connect(er.enabled, &QCheckBox::toggled, this, [this, audio, i](bool on) {
             if (updating_) return;
-            editEffects(on ? tr("Enable Effect") : tr("Disable Effect"), [&](std::vector<Effect>& fx) {
+            editEffects(audio, on ? tr("Enable Effect") : tr("Disable Effect"), [&](std::vector<Effect>& fx) {
                 if (i < fx.size()) fx[i].enabled = on;
             });
         });
-        connect(up, &QToolButton::clicked, this, [this, i] {
-            editEffects(tr("Reorder Effects"), [&](std::vector<Effect>& fx) {
+        connect(up, &QToolButton::clicked, this, [this, audio, i] {
+            editEffects(audio, tr("Reorder Effects"), [&](std::vector<Effect>& fx) {
                 if (i > 0 && i < fx.size()) std::swap(fx[i], fx[i - 1]);
             });
         });
-        connect(down, &QToolButton::clicked, this, [this, i] {
-            editEffects(tr("Reorder Effects"), [&](std::vector<Effect>& fx) {
+        connect(down, &QToolButton::clicked, this, [this, audio, i] {
+            editEffects(audio, tr("Reorder Effects"), [&](std::vector<Effect>& fx) {
                 if (i + 1 < fx.size()) std::swap(fx[i], fx[i + 1]);
             });
         });
-        connect(remove, &QToolButton::clicked, this, [this, i] {
-            editEffects(tr("Remove Effect"), [&](std::vector<Effect>& fx) {
+        connect(remove, &QToolButton::clicked, this, [this, audio, i] {
+            editEffects(audio, tr("Remove Effect"), [&](std::vector<Effect>& fx) {
                 if (i < fx.size()) fx.erase(fx.begin() + std::ptrdiff_t(i));
             });
         });
 
         if (!spec) {
-            auto* l = new QLabel(tr("Unknown effect type (not rendered)"));
+            auto* l = new QLabel(audio ? tr("Unknown audio effect type (not applied)") : tr("Unknown effect type (not rendered)"));
             l->setStyleSheet("color: #c08080;");
             fl->addWidget(l);
         } else {
             if (spec->needsData) {
                 auto* choose = new QPushButton(tr("Choose .cube…"));
-                choose->setObjectName("fxLut-" + idx);
+                choose->setObjectName(px + "Lut-" + idx);
                 er.lutLabel = new QLabel;
                 er.lutLabel->setStyleSheet("color: #a0a0a8;");
                 er.lutLabel->setWordWrap(true);
@@ -849,37 +920,38 @@ void Inspector::rebuildEffects(const Clip& c) {
             grid->setContentsMargins(0, 0, 0, 0);
             grid->setHorizontalSpacing(4);
             int gr = 0;
-            for (const auto& ps : spec->params) {
+            for (const auto& ps : *spec->params) {
                 ParamRow row;
+                row.audio = audio;
                 row.effect = i;
                 row.name = ps.name;
                 row.min = ps.min;
                 row.max = ps.max;
                 const QString base = idx + "-" + QString::fromStdString(ps.name);
                 row.slider = new QSlider(Qt::Horizontal);
-                row.slider->setObjectName("fxSlider-" + base);
+                row.slider->setObjectName(px + "Slider-" + base);
                 row.slider->setRange(0, kSliderSteps);
                 const double span = ps.max - ps.min;
                 row.spin = spin(ps.min, ps.max, span / 100.0, span <= 2.5 ? 3 : span <= 20 ? 2 : 1, QString());
-                row.spin->setObjectName("fx-" + base);
+                row.spin->setObjectName(px + "-" + base);
                 row.spin->setFixedWidth(72);
-                row.key = keyButton("fxKey-" + base);
+                row.key = keyButton(px + "Key-" + base);
                 grid->addWidget(new QLabel(QString::fromStdString(ps.label)), gr, 0);
                 grid->addWidget(row.slider, gr, 1);
                 grid->addWidget(row.spin, gr, 2);
                 grid->addWidget(row.key, gr, 3);
                 ++gr;
-                const size_t ri = paramRows_.size();
+                const size_t ri = sec.paramRows.size();
                 QDoubleSpinBox* sp = row.spin;
                 QSlider* sl = row.slider;
-                paramRows_.push_back(row);
-                auto valid = [this, ri, sp] { return ri < paramRows_.size() && paramRows_[ri].spin == sp; };
+                sec.paramRows.push_back(row);
+                auto valid = [secp, ri, sp] { return ri < secp->paramRows.size() && secp->paramRows[ri].spin == sp; };
                 connect(sl, &QSlider::sliderPressed, this, [this, valid] {
                     if (!updating_ && valid()) doc_->beginGesture();
                 });
-                connect(sl, &QSlider::valueChanged, this, [this, ri, sp, sl, valid](int pos) {
+                connect(sl, &QSlider::valueChanged, this, [this, secp, ri, sp, sl, valid](int pos) {
                     if (updating_ || !valid()) return;
-                    const ParamRow& r = paramRows_[ri];
+                    const ParamRow& r = secp->paramRows[ri];
                     const double v = r.min + (r.max - r.min) * pos / double(kSliderSteps);
                     {
                         QSignalBlocker block(sp);
@@ -891,19 +963,19 @@ void Inspector::rebuildEffects(const Clip& c) {
                 connect(sl, &QSlider::sliderReleased, this, [this] {
                     if (doc_->inGesture()) doc_->commitGesture(tr("Change Effect Parameter"));
                 });
-                connect(sp, &QDoubleSpinBox::valueChanged, this, [this, ri, valid](double v) {
-                    if (!updating_ && valid()) setParam(paramRows_[ri], v, false);
+                connect(sp, &QDoubleSpinBox::valueChanged, this, [this, secp, ri, valid](double v) {
+                    if (!updating_ && valid()) setParam(secp->paramRows[ri], v, false);
                 });
-                connect(row.key, &QToolButton::clicked, this, [this, ri, valid] {
-                    if (valid()) toggleParamKey(paramRows_[ri]);
+                connect(row.key, &QToolButton::clicked, this, [this, secp, ri, valid] {
+                    if (valid()) toggleParamKey(secp->paramRows[ri]);
                 });
             }
             fl->addLayout(grid);
         }
-        effectRows_.push_back(er);
+        sec.effectRows.push_back(er);
         vl->addWidget(frame);
     }
-    effectsLay_->addWidget(effectsList_);
+    sec.lay->insertWidget(sec.lay->count() - 1, sec.list);  // above the Add button
 }
 
 }  // namespace vela

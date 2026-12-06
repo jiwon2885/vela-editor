@@ -5,6 +5,7 @@ add_library(vela_media STATIC
     src/Export.cpp
     src/TestMedia.cpp
     src/Effects.cpp
+    src/AudioEffects.cpp
 )
 target_include_directories(vela_media PUBLIC include ${FFMPEG_INCLUDE_DIRS})
 target_link_directories(vela_media PUBLIC ${FFMPEG_LIBRARY_DIRS})

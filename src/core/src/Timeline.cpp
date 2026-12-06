@@ -527,7 +527,7 @@ EditResult Timeline::joinThroughEdit(ObjectId leftId) {
     ls.fadeIn = rs.fadeIn = 0;
     bool continuous = l.kind == r.kind && l.assetId == r.assetId && l.end() == r.start && ls == rs &&
                       l.speed == r.speed && l.retimeAnchor == r.retimeAnchor && l.mediaAnchor == r.mediaAnchor &&
-                      l.effects == r.effects && l.title == r.title;
+                      l.effects == r.effects && l.audioEffects == r.audioEffects && l.title == r.title;
     if (!continuous) return EditResult::fail("Not a through edit");
     l.duration += r.duration;
     l.settings.fadeOut = r.settings.fadeOut;
@@ -802,8 +802,10 @@ EditResult Timeline::detachAudio(ObjectId id) {
     audio.name = pc->clip->name + " (audio)";
     audio.lane = -1;
     Ticks at = pc->range.start;
+    audio.effects.clear();  // video effects stay with the picture, audio effects move with the sound
     Clip* video = clipById(id);
     video->settings.audioEnabled = false;
+    video->audioEffects.clear();
     attachAt(std::move(audio), at, true);
     return {};
 }
@@ -871,6 +873,13 @@ EditResult Timeline::setEffects(ObjectId id, std::vector<Effect> effects) {
     Clip* c = clipById(id);
     if (!c || c->isGap() || c->isStoryline()) return EditResult::fail("Select a clip");
     c->effects = std::move(effects);
+    return {};
+}
+
+EditResult Timeline::setAudioEffects(ObjectId id, std::vector<Effect> effects) {
+    Clip* c = clipById(id);
+    if (!c || c->kind != ClipKind::Media) return EditResult::fail("Select a clip with audio");
+    c->audioEffects = std::move(effects);
     return {};
 }
 

@@ -1,18 +1,19 @@
 # PROGRESS.md — Session log and recovery point
 
 ## Current state (update at the end of every session)
-- **Phase:** 0 (technology validation). All Phase 0 tasks are done except T0-1 (local FFmpeg build) and
-  T0-9 (manual GUI scenario).
-- **Last good build:** CI run 47683234307, commit a52f481. Windows x64 and macOS arm64 are both green:
-  53/53 tests each, CLI end-to-end, GUI smoke, and the packaged .app/.dmg (ad-hoc signed).
-- **Local Windows build:** the FFmpeg vcpkg build was stopped by Claude Code during compilation because the PC
-  was critically low on memory (16 GB RAM, other heavy apps running). It has not been restarted and needs the user's OK.
-  The core pre-check (direct cl build) passes: 34 test cases / 1,512 assertions.
-- **Open failures:** none in CI. BUGS.md open items: B-017 (Blade All inside connected storylines), B-018 (MPEG-4 at 119.88 fps).
-- **Next steps:**
-  1. With enough free RAM, run ./scripts/dev.ps1 test, then ./scripts/dev.ps1 run, and execute TEST_PLAN §4 manually (T0-9).
-     Verify NVENC on the GTX 1660 (`vela-cli encoders`).
-  2. Phase 1: T1-PERF baseline, T1-HWDEC, T1-THUMBS, T1-JKL, T1-RANGE (see TASKS.md).
+- **Phase:** 0 + 1 + 2 core + 3 (AI) implemented. Remaining: Phase 2 audio effects/meters (agent working),
+  UI polish (icons), compound clips, proxies, render queue, multicam, shortcut editor; then performance phase
+  (§19), re-verification (§20), release packaging (§21).
+- **Last good build:** commit f047873, CI run 47704888594, green on Windows x64 and macOS arm64: 144 tests
+  (141 pass + 3 opt-in skips), GUI E2E, CLI E2E, packaged .app/.dmg. Real whisper transcription in CI
+  (Windows gated step; macOS CLI printed the correct JFK transcript).
+- **Local Windows:** full build OK; 144 tests pass; NVENC export 60 fps at 1080p; GUI runs on the real desktop
+  (window screenshot reviewed 2026-12-07).
+- **Open bugs:** B-029 (reverse retime first frame). See BUGS.md.
+- **Next steps:** integrate the audio agent's work → icon/UI polish (src/app/Icons.cpp is ready, not yet in CMake)
+  → compound clips / proxies / render queue → performance profiling and GPU compositing.
+- **Commands:** `./scripts/dev.ps1 build`; tests: set PATH to Qt bin + CMake bin, `QT_QPA_PLATFORM=offscreen`,
+  `ctest --test-dir E:\dev\vela-build\windows-release -j 3`.
 ## Environment facts (verified 2026-12-07)
 - Windows 11 Pro 26300, i5-9400F, GTX 1660, 16 GB RAM. Disks: C 56 GB free, E 92 GB free.
 - Tools: git 2.53, gh 2.95 (account `jiwon2885`, scopes repo+workflow), Python 3.11, Node 24,

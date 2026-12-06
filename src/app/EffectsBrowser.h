@@ -1,4 +1,5 @@
-// Effects browser: video effects by category, transitions and title presets.
+// Effects browser: video effects by category, audio effects (category "Audio"),
+// transitions and title presets.
 // Applying an item performs a real, undoable edit through Document::edit.
 #pragma once
 
@@ -43,6 +44,8 @@ EditResult addTitleClip(Document& doc, Ticks at, const TitleSettings& t, ObjectI
 
 // Clips the selection-based effect commands apply to (media with video, titles).
 std::vector<ObjectId> effectTargets(const Document& doc);
+// Selected clips audio effects apply to (media clips whose asset has audio).
+std::vector<ObjectId> audioEffectTargets(const Document& doc);
 
 class EffectsBrowser : public QWidget {
     Q_OBJECT
@@ -50,8 +53,9 @@ public:
     EffectsBrowser(Document* doc, std::function<Ticks()> playhead, QWidget* parent = nullptr);
 
     enum Page { EffectsPage = 0, TransitionsPage = 1, TitlesPage = 2 };
-    // Selects the item with this id (effect type, transition type or title preset index)
-    // on the given page; returns false if not found. Used by tests and keyboard focus.
+    // Selects the item with this id (effect type, "audio:" + audio effect type, transition
+    // type or title preset index) on the given page; returns false if not found. Used by
+    // tests and keyboard focus.
     bool selectItem(Page page, const QString& id);
     // Applies the current item of the current page (same as the Apply button).
     bool applyCurrent();
@@ -62,6 +66,7 @@ signals:
 private:
     void updateApply();
     bool applyEffect(const std::string& type);
+    bool applyAudioEffect(const std::string& type);
     bool applyTransitionType(const std::string& type);
     bool applyTitle(int preset);
     QTreeWidget* currentTree() const;

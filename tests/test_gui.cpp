@@ -2,6 +2,7 @@
 // mouse (Qt Test), then check the document, playback and exported files.
 // Automates TEST_PLAN.md §4 (manual scenario) so it runs on every CI build.
 #include "AiPanel.h"
+#include "AudioMeter.h"
 #include "Document.h"
 #include "EffectsBrowser.h"
 #include "ModelManager.h"
@@ -14,11 +15,13 @@
 #include "TitleRenderer.h"
 
 #include "vela/core/ProjectIO.h"
+#include "vela/media/AudioEffects.h"
 #include "vela/media/Media.h"
 #include "vela/media/Render.h"
 #include "vela/media/TestMedia.h"
 
 #define CATCH_CONFIG_RUNNER
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_session.hpp>
 #include <catch2/catch_test_macros.hpp>
 
@@ -36,10 +39,12 @@
 #include <QSlider>
 #include <QToolButton>
 #include <QListWidget>
+#include <QMenu>
 #include <QSignalSpy>
 #include <QTest>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
@@ -47,6 +52,7 @@
 #include <random>
 
 using namespace vela;
+using Catch::Approx;
 namespace fs = std::filesystem;
 
 namespace {
@@ -797,6 +803,179 @@ TEST_CASE("GUI: model download writes atomically and verifies SHA-256 (local fil
     CHECK(done.at(1).at(2).toString().contains("Checksum"));
     CHECK_FALSE(fs::exists(dir / "ggml-test.bin"));
     CHECK_FALSE(fs::exists(dir / "ggml-test.bin.part"));
+}
+
+namespace {
+
+// RMS (dBFS) of the timeline audio over [from, from + n) samples, mixed like playback/export.
+double mixRmsDb(Gui& g, int64_t from, int n) {
+    AudioMixer mixer(48000, 2);
+    auto snap = g.doc->snapshot();
+    std::vector<float> buf(size_t(n) * 2);
+    mixer.mix(snap->project, snap->sequence(), from, n, buf.data());
+    double s = 0;
+    for (float v : buf) s += double(v) * v;
+    return 10.0 * std::log10(std::max(1e-30, s / double(buf.size())));
+}
+
+}  // namespace
+
+TEST_CASE("GUI: audio effects from the Inspector add menu and the Effects browser Audio category") {
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    REQUIRE(g.seq().primary.size() == 1);
+    const ObjectId id = g.seq().primary[0].id;
+    g.doc->setSelection({id});
+    QApplication::processEvents();
+    auto clip = [&]() -> const Clip& { return g.seq().primary.at(0); };
+    const double before = mixRmsDb(g, 6000, 24000);  // 0.125..0.625 s: the 440 Hz tone only
+
+    // Inspector: Audio Effects section, add menu lists the audio effects.
+    auto* add = g.w.findChild<QToolButton*>("afxAdd");
+    REQUIRE(add);
+    REQUIRE(add->menu());
+    QAction* gainAct = nullptr;
+    int listed = 0;
+    for (QAction* a : add->menu()->actions()) {
+        if (a->isSeparator() || !a->data().isValid()) continue;
+        ++listed;
+        if (a->data().toString() == "gain") gainAct = a;
+    }
+    CHECK(listed == int(audioEffectSpecs().size()));
+    REQUIRE(gainAct);
+    gainAct->trigger();
+    REQUIRE(clip().audioEffects.size() == 1);
+    CHECK(clip().audioEffects[0].type == "gain");
+    CHECK(clip().effects.empty());  // video effects untouched
+    QApplication::processEvents();
+
+    // Parameter row: -12 dB through the spin box, audible in the mix (preview == export path).
+    auto* gain = g.w.findChild<QDoubleSpinBox*>("afx-0-gain");
+    REQUIRE(gain);
+    CHECK(gain->value() == 0.0);
+    gain->setValue(-12.0);
+    CHECK(clip().audioEffects[0].params.at("gain").value == -12.0);
+    CHECK(mixRmsDb(g, 6000, 24000) - before == Approx(-12).margin(0.2));
+
+    // Keyframe toggle at the playhead creates a key on the parameter.
+    g.play->seek(g.rate().frameToTicks(10));
+    QApplication::processEvents();
+    auto* key = g.w.findChild<QToolButton*>("afxKey-0-gain");
+    REQUIRE(key);
+    REQUIRE(key->isEnabled());
+    key->click();
+    REQUIRE(clip().audioEffects[0].params.at("gain").keys.size() == 1);
+    CHECK(clip().audioEffects[0].params.at("gain").keys[0].v == -12.0);
+
+    // Enable checkbox bypasses it.
+    auto* enabled = g.w.findChild<QCheckBox*>("afxEnabled-0");
+    REQUIRE(enabled);
+    enabled->setChecked(false);
+    CHECK_FALSE(clip().audioEffects[0].enabled);
+    CHECK(std::abs(mixRmsDb(g, 6000, 24000) - before) < 0.01);
+
+    // Effects browser: the Audio category applies to the selected clips with audio.
+    auto* fx = g.w.findChild<EffectsBrowser*>();
+    REQUIRE(fx);
+    auto* apply = fx->findChild<QPushButton*>("effectsApply");
+    REQUIRE(apply);
+    REQUIRE(fx->selectItem(EffectsBrowser::EffectsPage, "audio:compressor"));
+    g.doc->setSelection({});
+    CHECK_FALSE(apply->isEnabled());
+    g.doc->setSelection({id});
+    REQUIRE(apply->isEnabled());
+    QTest::mouseClick(apply, Qt::LeftButton);
+    REQUIRE(clip().audioEffects.size() == 2);
+    CHECK(clip().audioEffects[1].type == "compressor");
+    CHECK(clip().effects.empty());
+    // Video effects in the same browser keep working on the same clip.
+    REQUIRE(fx->selectItem(EffectsBrowser::EffectsPage, "black-white"));
+    REQUIRE(fx->applyCurrent());
+    CHECK(clip().effects.size() == 1);
+    CHECK(clip().audioEffects.size() == 2);
+    QApplication::processEvents();
+
+    // Reorder and remove in the Audio Effects section (independent of the video section).
+    auto* up = g.w.findChild<QToolButton*>("afxUp-1");
+    REQUIRE(up);
+    up->click();
+    CHECK(clip().audioEffects[0].type == "compressor");
+    QApplication::processEvents();
+    auto* remove = g.w.findChild<QToolButton*>("afxRemove-0");
+    REQUIRE(remove);
+    remove->click();
+    QApplication::processEvents();
+    REQUIRE(clip().audioEffects.size() == 1);
+    CHECK(clip().audioEffects[0].type == "gain");
+    CHECK(clip().effects.size() == 1);
+
+    // Every step is one undo: remove, reorder, add B&W, add compressor, disable, key, spin, add.
+    for (int i = 0; i < 4; ++i) action(g.w, "Undo")->trigger();
+    REQUIRE(clip().audioEffects.size() == 1);
+    CHECK_FALSE(clip().audioEffects[0].enabled);
+    CHECK(clip().effects.empty());
+    for (int i = 0; i < 3; ++i) action(g.w, "Undo")->trigger();
+    REQUIRE(clip().audioEffects.size() == 1);
+    CHECK(clip().audioEffects[0].params.at("gain").value == 0.0);
+    action(g.w, "Undo")->trigger();
+    CHECK(clip().audioEffects.empty());
+
+    // Save/reopen keeps audio effects.
+    action(g.w, "Redo")->trigger();
+    action(g.w, "Redo")->trigger();
+    REQUIRE(clip().audioEffects.size() == 1);
+    const auto file = workDir() / "audiofx.vela";
+    REQUIRE(saveProject(g.doc->project(), file));
+    Project reopened;
+    REQUIRE(loadProject(file, reopened));
+    CHECK(reopened.sequences.at(0).primary.at(0).audioEffects == clip().audioEffects);
+}
+
+TEST_CASE("GUI: the level meter shows the mixed audio during playback") {
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    auto* meter = g.w.findChild<AudioMeter*>("audioMeter");
+    REQUIRE(meter);
+    CHECK(meter->isVisible());
+    QSignalSpy levels(g.play, &PlaybackEngine::levelsChanged);
+    const int updatesBefore = meter->updateCount();
+    g.play->seek(0);
+    action(g.w, "Play/Pause")->trigger();
+    REQUIRE(g.play->isPlaying());
+    // The test media: 440 Hz tone at -26 dBFS plus a -2 dBFS burst every second.
+    double maxPeak = kMeterFloorDb;
+    QTest::qWait(1200);  // includes the bursts at 0 s and 1 s
+    INFO("audio device: " << (g.play->hasAudioOutput() ? "yes" : "no (wall clock; the meters use the mixer path)"));
+    for (const auto& args : levels) maxPeak = std::max({maxPeak, args.at(0).toDouble(), args.at(1).toDouble()});
+    CHECK(levels.count() >= 20);                     // ~30 Hz for 1.2 s
+    CHECK(meter->updateCount() - updatesBefore >= 20);
+    CHECK(maxPeak > -30.0);                          // something audible was measured
+    CHECK(maxPeak <= 0.0);
+    CHECK(g.play->levels().rmsDb[0] > -40.0);        // the tone, averaged over 300 ms
+    CHECK(meter->heldPeakDb(0) > -30.0);
+    action(g.w, "Play/Pause")->trigger();
+    CHECK_FALSE(g.play->isPlaying());
+    // After stopping the engine reports silence so the meter falls back.
+    QTest::qWait(200);
+    REQUIRE(levels.count() > 0);
+    CHECK(levels.last().at(0).toDouble() == kMeterFloorDb);
+    CHECK(g.play->levels().rmsDb[1] == kMeterFloorDb);
+    // A -0 dBFS level latches the clip indicator until clicked.
+    meter->setLevels(0.0, -10.0, -3.0, -12.0);
+    CHECK(meter->clipped(0));
+    CHECK_FALSE(meter->clipped(1));
+    QTest::mouseClick(meter, Qt::LeftButton);
+    CHECK_FALSE(meter->clipped(0));
+}
+
+TEST_CASE("GUI: master limiter toggle is a sequence setting with undo") {
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    REQUIRE(g.seq().masterLimiter);
+    g.doc->setMasterLimiter(false);
+    CHECK_FALSE(g.seq().masterLimiter);
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().masterLimiter);
 }
 
 int main(int argc, char** argv) {

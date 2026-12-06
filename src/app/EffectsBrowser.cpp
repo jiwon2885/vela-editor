@@ -1,5 +1,6 @@
 #include "EffectsBrowser.h"
 
+#include "vela/media/AudioEffects.h"
 #include "vela/media/Effects.h"
 
 #include <QHBoxLayout>
@@ -154,12 +155,23 @@ std::vector<ObjectId> effectTargets(const Document& doc) {
     return out;
 }
 
+std::vector<ObjectId> audioEffectTargets(const Document& doc) {
+    std::vector<ObjectId> out;
+    for (const auto& pc : layoutSequence(doc.sequence())) {
+        if (!doc.selection().count(pc.clip->id) || pc.clip->kind != ClipKind::Media) continue;
+        const Asset* a = doc.project().findAsset(pc.clip->assetId);
+        if (a && a->info.hasAudio) out.push_back(pc.clip->id);
+    }
+    return out;
+}
+
 // ---------------------------------------------------------------------------------
 // EffectsBrowser
 // ---------------------------------------------------------------------------------
 
 namespace {
 constexpr int kIdRole = Qt::UserRole + 1;
+const QString kAudioPrefix = QStringLiteral("audio:");  // ids of audio effect items
 
 QTreeWidget* makeTree(const QString& name) {
     auto* t = new QTreeWidget;
@@ -197,6 +209,20 @@ EffectsBrowser::EffectsBrowser(Document* doc, std::function<Ticks()> playhead, Q
         it->setData(0, kIdRole, QString::fromStdString(spec.type));
         it->setToolTip(0, spec.needsData ? tr("%1 — choose a .cube file in the Inspector after applying").arg(QString::fromStdString(spec.name))
                                           : QString::fromStdString(spec.name));
+    }
+    // Audio effects: one "Audio" category; applied to the selected clips' audio.
+    {
+        auto* cat = new QTreeWidgetItem(effects_, {tr("Audio")});
+        cat->setFlags(Qt::ItemIsEnabled);
+        QFont f = cat->font(0);
+        f.setBold(true);
+        cat->setFont(0, f);
+        for (const auto& spec : audioEffectSpecs()) {
+            auto* it = new QTreeWidgetItem(cat, {QString::fromStdString(spec.name)});
+            it->setData(0, kIdRole, kAudioPrefix + QString::fromStdString(spec.type));
+            it->setToolTip(0, tr("%1 (%2) — adds the audio effect to the selected clips with audio")
+                                  .arg(QString::fromStdString(spec.name), QString::fromStdString(spec.category)));
+        }
     }
     effects_->expandAll();
     tabs_->addTab(effects_, tr("Effects"));
@@ -263,8 +289,13 @@ void EffectsBrowser::updateApply() {
     bool ok = it && it->data(0, kIdRole).isValid();
     switch (tabs_->currentIndex()) {
         case EffectsPage:
-            ok = ok && !effectTargets(*doc_).empty();
-            apply_->setToolTip(tr("Add the effect to the selected clips"));
+            if (ok && it->data(0, kIdRole).toString().startsWith(kAudioPrefix)) {
+                ok = !audioEffectTargets(*doc_).empty();
+                apply_->setToolTip(tr("Add the audio effect to the selected clips"));
+            } else {
+                ok = ok && !effectTargets(*doc_).empty();
+                apply_->setToolTip(tr("Add the effect to the selected clips"));
+            }
             break;
         case TransitionsPage:
             ok = ok && doc_->sequence().primary.size() >= 2;
@@ -282,7 +313,9 @@ bool EffectsBrowser::applyCurrent() {
     if (!it || !it->data(0, kIdRole).isValid()) return false;
     const QString id = it->data(0, kIdRole).toString();
     switch (tabs_->currentIndex()) {
-        case EffectsPage: return applyEffect(id.toStdString());
+        case EffectsPage:
+            return id.startsWith(kAudioPrefix) ? applyAudioEffect(id.mid(kAudioPrefix.size()).toStdString())
+                                               : applyEffect(id.toStdString());
         case TransitionsPage: return applyTransitionType(id.toStdString());
         default: return applyTitle(id.toInt());
     }
@@ -311,6 +344,31 @@ bool EffectsBrowser::applyEffect(const std::string& type) {
     }
     emit statusMessage(spec->needsData ? tr("Added %1 — choose a .cube file in the Inspector").arg(QString::fromStdString(spec->name))
                                        : tr("Added %1").arg(QString::fromStdString(spec->name)));
+    return true;
+}
+
+bool EffectsBrowser::applyAudioEffect(const std::string& type) {
+    const AudioEffectSpec* spec = findAudioEffect(type);
+    auto ids = audioEffectTargets(*doc_);
+    if (!spec || ids.empty()) {
+        emit statusMessage(tr("Select one or more clips with audio first"));
+        return false;
+    }
+    EditResult r = doc_->edit(tr("Add %1").arg(QString::fromStdString(spec->name)), [&](Timeline& tl) -> EditResult {
+        for (ObjectId id : ids) {
+            auto pc = tl.find(id);
+            if (!pc) continue;
+            std::vector<Effect> fx = pc->clip->audioEffects;
+            fx.push_back(makeAudioEffect(type));
+            if (auto e = tl.setAudioEffects(id, std::move(fx)); !e) return e;
+        }
+        return {};
+    });
+    if (!r) {
+        emit statusMessage(QString::fromStdString(r.error));
+        return false;
+    }
+    emit statusMessage(tr("Added %1").arg(QString::fromStdString(spec->name)));
     return true;
 }
 

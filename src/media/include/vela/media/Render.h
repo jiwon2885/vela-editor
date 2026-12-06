@@ -12,6 +12,8 @@
 #include <list>
 #include <memory>
 #include <optional>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace vela {
@@ -69,6 +71,8 @@ private:
     uint64_t frame_ = 0;
 };
 
+class AudioFxChain;
+
 class AudioMixer {
 public:
     explicit AudioMixer(int sampleRate = 48000, int channels = 2, size_t maxDecoders = 8);
@@ -76,11 +80,21 @@ public:
 
     // Mixes timeline audio for samples [startSample, startSample + frames) into `out`
     // (interleaved float, `channels` wide). Output is overwritten, not accumulated.
-    // Applies volume (incl. keyframes), fades, transitions (equal-power) and retiming.
+    // Per clip: decode + retime -> audio effects (Clip::audioEffects) -> volume (incl.
+    // keyframes), fades and transition crossfades. Master bus: optional peak limiter at
+    // -1 dBFS (Sequence::masterLimiter), then a hard clip to [-1, 1].
+    //
+    // Audio effects and the master limiter keep state between calls. Consecutive calls
+    // (startSample == previous end) continue that state, so the output does not depend on
+    // the chunk size. Any other start (a seek) resets it; a clip's effect chain is then
+    // primed with up to ~1.2 s of preceding clip audio so it settles to the same output
+    // as uninterrupted rendering. Effect latency (noise reduction) is compensated by
+    // reading the clip that many samples ahead: output stays sample-aligned.
     void mix(const Project& project, const Sequence& seq, int64_t startSample, int frames, float* out);
     int sampleRate() const { return rate_; }
     int channels() const { return ch_; }
     void clear();
+    size_t effectChainCount() const { return fx_.size(); }
 
 private:
     struct Entry {
@@ -90,13 +104,26 @@ private:
         uint64_t lastUse = 0;
         uint64_t callStamp = 0;
     };
+    struct FxEntry {
+        std::unique_ptr<AudioFxChain> chain;
+        int64_t nextSample = INT64_MIN;  // timeline sample that continues the stream
+        Ticks nextLocal = INT64_MIN;     // clip-local time of that sample
+        uint64_t lastCall = 0;
+    };
     AudioDecoder* acquire(const Asset& asset, int64_t sourceSample);
     void readClip(const Asset& asset, const Clip& c, Ticks local0, int n, float* out);
+    // readClip followed by the clip's audio effects (state per clip id, see mix()).
+    void readClipWithEffects(const Asset& asset, const Clip& c, int64_t fromSample, Ticks local0, Ticks streamBegin,
+                             int n, float* out);
+    void masterLimit(int64_t startSample, int frames, float* out);
 
     int rate_, ch_;
     size_t max_;
     std::list<Entry> pool_;
-    std::vector<float> scratch_, scratch2_;
+    std::vector<float> scratch_, scratch2_, fxScratch_;
+    std::unordered_map<ObjectId, FxEntry> fx_;
+    double limiterEnv_ = 0;
+    int64_t limiterNext_ = INT64_MIN;
     uint64_t clock_ = 0;
     uint64_t call_ = 0;
 };

@@ -285,6 +285,13 @@ void Document::setSequenceFormat(const VideoFormat& f) {
     touch();
 }
 
+void Document::setMasterLimiter(bool on) {
+    if (sequence().masterLimiter == on) return;
+    history().push(sequence(), on ? "Enable Master Limiter" : "Disable Master Limiter");
+    sequence().masterLimiter = on;
+    touch();
+}
+
 const EditHistory& Document::history() const {
     static const EditHistory empty;
     auto it = histories_.find(sequence().id);

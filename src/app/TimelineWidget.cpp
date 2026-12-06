@@ -325,12 +325,17 @@ void TimelineWidget::paintEvent(QPaintEvent*) {
             QString name = c.isGap() ? tr("Gap") : QString::fromStdString(c.name);
             if (a && !a->online) name += tr(" (offline)");
             QRectF textRect = body.adjusted(6, 3, -6, -3);
-            p.drawText(textRect, Qt::AlignLeft | Qt::AlignTop,
-                       p.fontMetrics().elidedText(name, Qt::ElideRight, int(textRect.width())));
-            if (pc.lane == 0 && !c.isGap() && r.height() > 40) {
-                p.setPen(theme::textDim());
-                p.drawText(textRect, Qt::AlignLeft | Qt::AlignBottom,
-                           QString::fromStdString(formatTimecode(c.duration, rate)));
+            // Header line: name on the left, duration on the right (when there is room), so
+            // neither overlaps the filmstrip or the waveform below.
+            QString dur = QString::fromStdString(formatTimecode(c.duration, rate));
+            const double durW = p.fontMetrics().horizontalAdvance(dur) + 12;
+            const bool showDur = pc.lane == 0 && !c.isGap() && textRect.width() > durW + 60;
+            QRectF nameRect = showDur ? textRect.adjusted(0, 0, -durW, 0) : textRect;
+            p.drawText(nameRect, Qt::AlignLeft | Qt::AlignTop,
+                       p.fontMetrics().elidedText(name, Qt::ElideRight, int(nameRect.width())));
+            if (showDur) {
+                p.setPen(theme::textDim().lighter(130));
+                p.drawText(textRect, Qt::AlignRight | Qt::AlignTop, dur);
             }
         }
         if (!c.isGap()) paintClipBadges(p, pc, body);
@@ -658,9 +663,10 @@ void TimelineWidget::paintClipBadges(QPainter& p, const PlacedClip& pc, const QR
     std::vector<Ticks> times;
     for (const auto& [name, keys] : c.settings.keyframes)
         for (const auto& k : keys) times.push_back(k.t);
-    for (const auto& e : c.effects)
-        for (const auto& [name, param] : e.params)
-            for (const auto& k : param.keys) times.push_back(k.t);
+    for (const auto* list : {&c.effects, &c.audioEffects})
+        for (const auto& e : *list)
+            for (const auto& [name, param] : e.params)
+                for (const auto& k : param.keys) times.push_back(k.t);
     if (times.empty() || body.height() < 16) return;
     std::sort(times.begin(), times.end());
     times.erase(std::unique(times.begin(), times.end()), times.end());

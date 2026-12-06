@@ -1,8 +1,10 @@
 #include "MainWindow.h"
 
 #include "AiPanel.h"
+#include "AudioMeter.h"
 #include "EffectsBrowser.h"
 #include "ExportDialog.h"
+#include "Icons.h"
 #include "Inspector.h"
 #include "MediaBrowser.h"
 #include "MediaCache.h"
@@ -18,6 +20,7 @@
 
 #include <QActionGroup>
 #include <QApplication>
+#include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDialogButtonBox>
@@ -78,7 +81,7 @@ MainWindow::MainWindow() {
         updateTimecode(t);
     });
     connect(playback_, &PlaybackEngine::playingChanged, this, [this](bool playing) {
-        playBtn_->setText(playing ? QStringLiteral("❚❚") : QStringLiteral("▶"));
+        playBtn_->setIcon(icons::icon(playing ? icons::Id::Pause : icons::Id::Play));
         if (!playing && playback_->droppedFrames() > 0)
             statusBar()->showMessage(tr("Playback dropped %1 frames").arg(playback_->droppedFrames()), 4000);
     });
@@ -95,6 +98,7 @@ MainWindow::MainWindow() {
         playback_->endPreview();
         updateTimecode(playback_->position());
     });
+    connect(playback_, &PlaybackEngine::levelsChanged, meter_, &AudioMeter::setLevels);
     connect(playback_, &PlaybackEngine::rateChanged, this, [this](double r) {
         if (r != 1.0) statusBar()->showMessage(tr("Playback speed %1×").arg(r), 2000);
     });
@@ -131,6 +135,7 @@ void MainWindow::buildUi() {
     scopes_ = new ScopesWidget;
     scopes_->hide();  // View > Video Scopes
     viewer_ = new ViewerWidget;
+    meter_ = new AudioMeter;
     timeline_ = new TimelineWidget(doc_);
     cache_ = new MediaCache(this);
     timeline_->setMediaCache(cache_);
@@ -141,7 +146,15 @@ void MainWindow::buildUi() {
     auto* vl = new QVBoxLayout(viewerPanel);
     vl->setContentsMargins(0, 0, 0, 0);
     vl->setSpacing(0);
-    vl->addWidget(viewer_, 1);
+    {
+        // Viewer with the stereo level meter on its right.
+        auto* row = new QHBoxLayout;
+        row->setContentsMargins(0, 0, 0, 0);
+        row->setSpacing(0);
+        row->addWidget(viewer_, 1);
+        row->addWidget(meter_);
+        vl->addLayout(row, 1);
+    }
     auto* transport = new QWidget;
     transport->setStyleSheet("background: #25252a;");
     auto* tl = new QHBoxLayout(transport);
@@ -156,21 +169,23 @@ void MainWindow::buildUi() {
     timecode_->setObjectName("timecode");
     durationLabel_ = new QLabel;
     durationLabel_->setStyleSheet("color: #8a8a92;");
-    auto mkBtn = [&](const QString& text, const QString& tip, auto fn) {
+    auto mkBtn = [&](icons::Id icon, const QString& tip, auto fn) {
         auto* b = new QToolButton;
-        b->setText(text);
+        b->setIcon(icons::icon(icon));
+        b->setIconSize(QSize(20, 20));
+        b->setAutoRaise(true);
         b->setToolTip(tip);
         connect(b, &QToolButton::clicked, this, fn);
         return b;
     };
     tl->addWidget(quality_);
     tl->addStretch(1);
-    tl->addWidget(mkBtn("⏮", tr("Go to start (Home)"), [this] { playback_->seek(0); }));
-    tl->addWidget(mkBtn("◀", tr("Previous frame (Left)"), [this] { stepFrames(-1); }));
-    playBtn_ = mkBtn("▶", tr("Play/Pause (Space)"), [this] { playback_->togglePlay(); });
+    tl->addWidget(mkBtn(icons::Id::GoStart, tr("Go to start (Home)"), [this] { playback_->seek(0); }));
+    tl->addWidget(mkBtn(icons::Id::StepBack, tr("Previous frame (Left)"), [this] { stepFrames(-1); }));
+    playBtn_ = mkBtn(icons::Id::Play, tr("Play/Pause (Space)"), [this] { playback_->togglePlay(); });
     tl->addWidget(playBtn_);
-    tl->addWidget(mkBtn("▶|", tr("Next frame (Right)"), [this] { stepFrames(1); }));
-    tl->addWidget(mkBtn("⏭", tr("Go to end (End)"), [this] {
+    tl->addWidget(mkBtn(icons::Id::StepForward, tr("Next frame (Right)"), [this] { stepFrames(1); }));
+    tl->addWidget(mkBtn(icons::Id::GoEnd, tr("Go to end (End)"), [this] {
         playback_->seek(doc_->sequence().format.frameRate.floorToFrame(std::max<Ticks>(0, sequenceDuration(doc_->sequence()) - 1)));
     }));
     tl->addStretch(1);
@@ -441,6 +456,17 @@ void MainWindow::buildActions() {
 
     // Timeline toolbar
     auto* tbar = findChild<QToolBar*>("timelineToolbar");
+    tbar->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    tbar->setIconSize(QSize(20, 20));
+    auto decorate = [](QAction* a, icons::Id id, const QString& tip) {
+        a->setIcon(icons::icon(id));
+        a->setToolTip(tip);
+    };
+    decorate(selectToolAct_, icons::Id::SelectTool, tr("Select tool (A)"));
+    decorate(trimToolAct_, icons::Id::TrimTool, tr("Trim tool: roll edit points, slip clips, Alt-drag to slide (T)"));
+    decorate(bladeToolAct_, icons::Id::BladeTool, tr("Blade tool (B)"));
+    decorate(rangeToolAct_, icons::Id::RangeTool, tr("Range selection tool (R)"));
+    decorate(snapAct_, icons::Id::Snapping, tr("Snapping (N)"));
     tbar->addAction(selectToolAct_);
     tbar->addAction(trimToolAct_);
     tbar->addAction(bladeToolAct_);
@@ -448,11 +474,14 @@ void MainWindow::buildActions() {
     tbar->addSeparator();
     tbar->addAction(snapAct_);
     tbar->addSeparator();
-    QAction* zi = tbar->addAction(tr("Zoom +"));
+    QAction* zi = tbar->addAction(icons::icon(icons::Id::ZoomIn), tr("Zoom +"));
+    zi->setToolTip(tr("Zoom in (Ctrl+=)"));
     connect(zi, &QAction::triggered, timeline_, &TimelineWidget::zoomIn);
-    QAction* zo = tbar->addAction(tr("Zoom −"));
+    QAction* zo = tbar->addAction(icons::icon(icons::Id::ZoomOut), tr("Zoom −"));
+    zo->setToolTip(tr("Zoom out (Ctrl+-)"));
     connect(zo, &QAction::triggered, timeline_, &TimelineWidget::zoomOut);
-    QAction* zf = tbar->addAction(tr("Fit"));
+    QAction* zf = tbar->addAction(icons::icon(icons::Id::ZoomFit), tr("Fit"));
+    zf->setToolTip(tr("Zoom to fit (Shift+Z)"));
     connect(zf, &QAction::triggered, timeline_, &TimelineWidget::zoomToFit);
     tbar->addSeparator();
     sequenceCombo_ = new QComboBox;
@@ -757,6 +786,11 @@ void MainWindow::sequenceSettings() {
     form->addRow(tr("Width"), w);
     form->addRow(tr("Height"), h);
     form->addRow(tr("Frame rate"), rate);
+    auto* limiter = new QCheckBox(tr("Master limiter (−1 dBFS)"));
+    limiter->setObjectName("masterLimiter");
+    limiter->setToolTip(tr("Limits the mixed audio to −1 dBFS instead of hard clipping at 0 dBFS (preview and export)"));
+    limiter->setChecked(doc_->sequence().masterLimiter);
+    form->addRow(tr("Audio"), limiter);
     auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     form->addRow(bb);
     connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
@@ -766,6 +800,7 @@ void MainWindow::sequenceSettings() {
     f.height = h->value() & ~1;
     if (!locked) f.frameRate = rates[size_t(rate->currentIndex())].second;
     doc_->setSequenceFormat(f);
+    doc_->setMasterLimiter(limiter->isChecked());
 }
 
 QString MainWindow::autosavePath() const {

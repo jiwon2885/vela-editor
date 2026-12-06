@@ -6,7 +6,13 @@
 //  * audio worker  - mixes timeline audio into a bounded ring buffer
 //  * main thread   - QAudioSink pulls from the ring buffer; a timer reads the audio
 //                    clock and presents the matching video frame (late frames drop)
-// Without an audio device the clock falls back to a monotonic timer.
+// Without an audio device the clock falls back to a monotonic timer; the audio worker
+// still mixes (the ring is drained at the wall-clock rate) so level meters keep working.
+//
+// Level meters: the audio worker measures every mixed block (peak, sum of squares per
+// channel, tagged with its timeline sample). A 30 Hz timer reports the blocks that have
+// been *heard* by now (the audio clock, i.e. after the ring and device buffers), so the
+// meters move with the sound, not ahead of it.
 #pragma once
 
 #include "Document.h"
@@ -30,6 +36,13 @@ class QIODevice;
 namespace vela {
 
 class AudioRing;
+
+// Levels of the audio being heard, dBFS (kMeterFloorDb when silent). Stereo.
+struct AudioLevels {
+    double peakDb[2];  // max |sample| since the previous report
+    double rmsDb[2];   // RMS over the last 300 ms
+};
+inline constexpr double kMeterFloorDb = -120.0;
 
 class PlaybackEngine : public QObject {
     Q_OBJECT
@@ -59,12 +72,16 @@ public:
     Ticks position() const { return position_; }
     int droppedFrames() const { return dropped_; }
     bool hasAudioOutput() const { return audioOk_; }
+    // Latest meter reading (also emitted as levelsChanged at ~30 Hz while playing and for
+    // ~2 s after stopping, so meters fall back to silence).
+    AudioLevels levels() const { return levels_; }
 
 signals:
     void frameReady(const QImage& image, qint64 time);
     void positionChanged(qint64 time);
     void playingChanged(bool playing);
     void rateChanged(double rate);
+    void levelsChanged(double peakLeftDb, double peakRightDb, double rmsLeftDb, double rmsRightDb);
 
 private:
     struct Frame {
@@ -80,6 +97,8 @@ private:
     void stopAudio();
     void stopWorkersPlayback();
     void deliverScrubFrame(QImage img, Ticks t);
+    void onMeterTick();
+    void pushMeterBlocks(int64_t startSample, const float* buf, int frames);
 
     // shared state (guarded by mutex_)
     std::mutex mutex_;
@@ -112,6 +131,20 @@ private:
     Ticks position_ = 0;
     std::atomic<int> dropped_{0};
     std::atomic<Ticks> clockShared_{0};  // latest clock, read by the video worker
+
+    // Level metering (blocks written by the audio worker, read by the main thread).
+    struct MeterBlock {
+        int64_t end = 0;  // timeline sample after the block
+        int frames = 0;
+        float peak[2] = {0, 0};
+        double sumSq[2] = {0, 0};
+    };
+    std::mutex meterMutex_;
+    std::deque<MeterBlock> meterBlocks_;  // guarded by meterMutex_, bounded
+    int64_t meterReported_ = INT64_MIN;   // main thread: end of the last block counted for peaks
+    QTimer meterTimer_;
+    int meterIdleTicks_ = 0;
+    AudioLevels levels_{{kMeterFloorDb, kMeterFloorDb}, {kMeterFloorDb, kMeterFloorDb}};
 };
 
 }  // namespace vela

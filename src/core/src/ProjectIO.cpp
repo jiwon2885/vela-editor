@@ -78,6 +78,43 @@ std::vector<Keyframe> keyframesFrom(const json& a) {
     return keys;
 }
 
+// Video and audio effect lists share one representation.
+json effectsJson(const std::vector<Effect>& effects) {
+    json fx = json::array();
+    for (const auto& e : effects) {
+        json je{{"type", e.type}, {"enabled", e.enabled}};
+        if (!e.data.empty()) je["data"] = e.data;
+        json params = json::object();
+        for (const auto& [name, p] : e.params) {
+            json jp{{"value", fin(p.value)}};
+            if (!p.keys.empty()) jp["keys"] = keyframesJson(p.keys);
+            params[name] = std::move(jp);
+        }
+        je["params"] = std::move(params);
+        fx.push_back(std::move(je));
+    }
+    return fx;
+}
+
+std::vector<Effect> effectsFrom(const json& a) {
+    std::vector<Effect> out;
+    for (const auto& je : a) {
+        Effect e;
+        e.type = je.value("type", "");
+        e.enabled = je.value("enabled", true);
+        e.data = je.value("data", "");
+        if (je.contains("params"))
+            for (const auto& [name, jp] : je["params"].items()) {
+                EffectParam p;
+                p.value = jp.value("value", 0.0);
+                if (jp.contains("keys")) p.keys = keyframesFrom(jp["keys"]);
+                e.params[name] = std::move(p);
+            }
+        out.push_back(std::move(e));
+    }
+    return out;
+}
+
 json clipJson(const Clip& c) {
     json j;
     j["id"] = c.id;
@@ -102,22 +139,8 @@ json clipJson(const Clip& c) {
             j["settings"]["keyframes"] = std::move(k);
         }
     }
-    if (!c.effects.empty()) {
-        json fx = json::array();
-        for (const auto& e : c.effects) {
-            json je{{"type", e.type}, {"enabled", e.enabled}};
-            if (!e.data.empty()) je["data"] = e.data;
-            json params = json::object();
-            for (const auto& [name, p] : e.params) {
-                json jp{{"value", fin(p.value)}};
-                if (!p.keys.empty()) jp["keys"] = keyframesJson(p.keys);
-                params[name] = std::move(jp);
-            }
-            je["params"] = std::move(params);
-            fx.push_back(std::move(je));
-        }
-        j["effects"] = std::move(fx);
-    }
+    if (!c.effects.empty()) j["effects"] = effectsJson(c.effects);
+    if (!c.audioEffects.empty()) j["audioEffects"] = effectsJson(c.audioEffects);
     if (c.kind == ClipKind::Title) {
         const auto& t = c.title;
         j["title"] = {{"text", t.text},     {"font", t.font},       {"size", t.size},
@@ -168,21 +191,8 @@ Clip clipFrom(const json& j) {
         if (s.contains("keyframes"))
             for (const auto& [name, keys] : s["keyframes"].items()) o.keyframes[name] = keyframesFrom(keys);
     }
-    if (j.contains("effects"))
-        for (const auto& je : j["effects"]) {
-            Effect e;
-            e.type = je.value("type", "");
-            e.enabled = je.value("enabled", true);
-            e.data = je.value("data", "");
-            if (je.contains("params"))
-                for (const auto& [name, jp] : je["params"].items()) {
-                    EffectParam p;
-                    p.value = jp.value("value", 0.0);
-                    if (jp.contains("keys")) p.keys = keyframesFrom(jp["keys"]);
-                    e.params[name] = std::move(p);
-                }
-            c.effects.push_back(std::move(e));
-        }
+    if (j.contains("effects")) c.effects = effectsFrom(j["effects"]);
+    if (j.contains("audioEffects")) c.audioEffects = effectsFrom(j["audioEffects"]);  // absent (older files) = none
     if (j.contains("title")) {
         const auto& jt = j["title"];
         auto& t = c.title;
@@ -296,6 +306,7 @@ std::string projectToJson(const Project& p, const fs::path& projectFile) {
         js["frameRate"] = rationalJson(s.format.frameRate);
         js["audioRate"] = s.audioSampleRate;
         js["audioChannels"] = s.audioChannels;
+        if (!s.masterLimiter) js["masterLimiter"] = false;  // absent = on (the default)
         json prim = json::array();
         for (const auto& c : s.primary) prim.push_back(clipJson(c));
         js["primary"] = std::move(prim);
@@ -346,6 +357,7 @@ IOResult projectFromJson(const std::string& text, Project& out, const fs::path& 
             if (js.contains("frameRate")) s.format.frameRate = FrameRate(rationalFrom(js["frameRate"]));
             s.audioSampleRate = js.value("audioRate", 48000);
             s.audioChannels = js.value("audioChannels", 2);
+            s.masterLimiter = js.value("masterLimiter", true);
             for (const auto& jc : js.at("primary")) s.primary.push_back(clipFrom(jc));
             if (js.contains("markers"))
                 for (const auto& jm : js["markers"])

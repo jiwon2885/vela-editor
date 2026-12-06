@@ -146,7 +146,10 @@ struct Clip {
     Ticks duration = 0;
 
     ClipSettings settings;
-    std::vector<Effect> effects;   // applied in order (video effects; audio effects later)
+    std::vector<Effect> effects;   // video effects, applied in order
+    // Audio effects (media/AudioEffects.h), applied in order to the clip's decoded and
+    // retimed audio before volume, fades and crossfades. Parameters use clip-local time.
+    std::vector<Effect> audioEffects;
     TitleSettings title;           // ClipKind::Title only
     // Transition on the edit point AFTER this clip (to the next clip in its storyline),
     // centred on the cut; uses handle media from both clips. 0 = cut.
@@ -201,6 +204,8 @@ struct Sequence {
     int audioChannels = 2;
     std::vector<Clip> primary;  // primary storyline
     std::vector<Marker> markers;
+    // Master bus: a peak limiter at -1 dBFS before the final hard clip (preview and export).
+    bool masterLimiter = true;
     bool operator==(const Sequence&) const = default;
 };
 

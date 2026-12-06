@@ -18,7 +18,13 @@ workflow and contains no Apple code or design assets. "Final Cut Pro" is a trade
 - **Timeline:** snapping (N), zoom, markers (M), and undo/redo for every edit.
 - **Frame accuracy:** exact integer time, frame-accurate decoding and seeking, and sample-accurate audio.
 - **Playback:** real-time with audio as the master clock, and Full/Half/Quarter preview resolution.
-- **Inspector:** opacity, scale, position and volume.
+- **Inspector:** opacity, scale, position and volume, video effects and audio effects (add, enable, reorder,
+  remove, keyframe parameters).
+- **Audio effects (per clip, preview = export):** 3-band parametric EQ, high-pass and low-pass filters,
+  compressor, limiter, adaptive noise reduction, gain and pan. Add them from the Inspector or the Effects
+  browser's **Audio** category; parameters are animatable.
+- **Audio metering and master bus:** stereo peak/RMS level meter next to the viewer (peak hold, clip
+  indicator), and a −1 dBFS master limiter (Sequence Settings) in front of the final clip protection.
 - **Projects:** JSON project files with atomic saves, autosave and crash recovery, and relinking when a
   folder is moved.
 - **Export:** H.264/HEVC through platform encoders (VideoToolbox, NVENC, Media Foundation),

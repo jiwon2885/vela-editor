@@ -29,7 +29,7 @@ FFmpeg directly. MLT was evaluated on paper but not prototyped; see RESEARCH.md 
 │ filler words  NL commands (rules)    → results are ordinary Timeline edits      │
 └───────────────────────────────┬─────────────────────────────────────────────────┘
 ┌───────────────────────────────▼──── src/media (FFmpeg, no Qt) ─────────────────┐
-│ probeMedia  VideoDecoder  AudioDecoder   FrameRenderer  AudioMixer             │
+│ probeMedia  VideoDecoder  AudioDecoder   FrameRenderer  AudioMixer  AudioFx    │
 │ MediaWriter  exportSequence  encoder selection   TestMedia (frame-code media)  │
 └───────────────────────────────┬─────────────────────────────────────────────────┘
 ┌───────────────────────────────▼──── src/core (pure C++20) ─────────────────────┐
@@ -116,9 +116,68 @@ slower than whisper.cpp's native builds (measured: tiny model, 11 s of speech in
   ring buffer (~250 ms). `QAudioSink` pulls from that buffer, and the device's processed time is the master
   clock. A 4 ms UI timer presents the newest due frame and drops late frames (counted). Scrubbing is
   coalesced: the latest request wins. Edits during playback swap the snapshot and re-render the queue.
+  Without an audio device the clock is a monotonic timer, and the ring is still filled by the audio worker
+  and drained at the wall-clock rate, so the mixer path (and the level meters) run the same way.
 - **Export:** `exportSequence` runs the same renderer and mixer per frame, so preview and export match.
   It encodes with the first encoder that opens from a platform list, supports cancel, reports progress
   and ETA, and deletes partial files.
+
+### Audio pipeline
+`AudioMixer::mix(startSample, frames)` (media, no Qt) is the only audio renderer; playback (1024-sample
+chunks), export (one video frame per call), AI analysis and tests all call it. Per call:
+
+1. **Layout:** every audible clip overlapping the region (primary, connected, storylines) becomes a span;
+   primary transitions extend both neighbours over the transition region.
+2. **Per clip:** decode (`AudioDecoder`, 48 kHz float, sample-accurate) → retime (linear resampling) →
+   **clip audio effects** (`Clip::audioEffects`, `media/AudioEffects.h`) → volume (incl. keyframes),
+   edge fades, equal-power transition crossfades → sum.
+3. **Master bus:** peak limiter at −1 dBFS (instant attack, 50 ms release, stereo-linked) when
+   `Sequence::masterLimiter` (default on; Sequence Settings), then a hard clip to ±1 as the final safety.
+
+**Audio effects** (`AudioEffects.h/.cpp`): a registry like the video one (`AudioEffectSpec` with parameter
+ranges/defaults; parameters are ordinary animatable `EffectParam`s in clip-local time) and stateful
+processors: 3-band parametric EQ (RBJ low shelf / peak / high shelf biquads, per channel, double precision),
+12 dB/oct Butterworth high-/low-pass, feed-forward compressor (stereo-linked peak detector with instant attack
+and the release time, 6 dB soft knee, attack-smoothed gain, makeup), brick-wall limiter without look-ahead
+(instant-attack peak follower: no sample above the ceiling), spectral-gating noise reduction, gain and
+equal-power pan (−3 dB law, unity at the centre).
+
+*State and determinism.* Filters need history across `mix()` calls, so each mixer owns one `AudioFxChain`
+per clip id (rebuilt when the list of enabled effect types changes; parameter edits keep the state). A
+chain is a pure function of its input stream since its last reset; parameters are evaluated at control
+points every 32 samples counted from that reset (keyframes are not stepped per call), so the output is
+identical whatever the chunk size (tested bit-exact for 1–2.5 s regions in one call vs random chunks).
+The mixer tracks where each chain's stream continues (timeline sample + clip-local time). Any other start
+— a seek, the first use, an edit that moved the clip — resets the chain and **primes** it with the clip
+audio preceding the start (up to the chain's `preroll()`: ~1.2 s for noise reduction, 1 s for dynamics,
+50 ms for filters), never earlier than where the clip's audio stream begins (its first sample or the
+transition pre-roll), which is also where uninterrupted rendering starts. A seek therefore gives the same
+output as playing through (tested within 1e-3 for EQ + compressor); for noise reduction the estimate
+window phase can differ, so seeking gives a very close but not bit-identical result. Chains of clips not
+rendered in a call are dropped (bounded memory). Processing allocates nothing per call except on a reset
+(preroll buffer reuse) or a rebuild.
+
+*Latency.* The noise reducer (STFT 1024 / hop 256, periodic Hann analysis and synthesis windows, overlap-add)
+delays its output by exactly 1024 samples. `AudioFxChain::latency()` sums processor latencies; the mixer
+reads the clip that many samples **ahead** and feeds the chain, so the output is sample-aligned with the
+timeline (tested: noise reduction at amount 0 reproduces the dry mix within 1e-4 at the clip start, after a
+seek and with playback/export chunking). Effects after a latent one evaluate their keyframes at the
+correspondingly earlier time. At a clip's end the look-ahead reads the media handle (or silence).
+
+*Noise reduction.* Per channel; the noise power per bin is tracked adaptively by minimum statistics (minimum of
+the recursively smoothed periodogram, α = 0.85, over 8 sub-windows of ~0.15 s ≈ 1.2 s, bias factor 2).
+Bins whose power exceeds the noise by less than 3–12 dB (`sensitivity` 0..1) are attenuated by up to
+24 dB × `amount`; the gate mask is dilated by one bin (protects tonal peaks) and released over ~40 ms
+(less musical noise). The estimate needs pauses: a sound that is continuously present for longer than the
+window is treated as noise, and the first ~1 s of a clip has no noise estimate yet (it learns from the
+quietest frames). Measured: tone bursts in white noise, SNR +14.5 dB, tone level within 0.01 dB.
+
+**Level meters.** The playback audio worker measures every mixed 256-sample block (peak and sum of squares
+per channel, tagged with its timeline sample) into a bounded, mutex-guarded queue. A 30 Hz timer on the
+main thread reports only blocks the audio clock says have been heard (device position minus its buffer),
+so the meter moves with the sound: peak since the previous report and RMS over 300 ms, as
+`PlaybackEngine::levelsChanged` / `levels()`. `AudioMeter` (app) draws −60..0 dBFS bars with peak hold
+(1.5 s) and a latching clip indicator (≥ −0.1 dBFS, click to reset); it paints only on the GUI thread.
 
 ### Encoder policy (LGPL)
 | Codec | macOS | Windows |

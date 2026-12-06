@@ -255,6 +255,7 @@ private:
         if (s.volumeDb != 0.0) n.append_child("adjust-volume").append_attribute("amount") = (num(s.volumeDb) + "dB").c_str();
         if (!s.keyframes.empty()) warnOnce("Keyframe animation is not exported yet (static values only).");
         if (!c.effects.empty()) warnOnce("Vela effects have no FCP equivalent and are not exported.");
+        if (!c.audioEffects.empty()) warnOnce("Vela audio effects have no FCP equivalent and are not exported.");
         if (s.fadeIn > 0 || s.fadeOut > 0) warnOnce("Audio fades are not exported yet.");
         for (const auto& a : c.anchored) writeClip(n, a, a.offset + childShift, a.start, a.duration, a.lane);
         return n;

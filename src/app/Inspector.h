@@ -52,6 +52,7 @@ private:
         QToolButton* key = nullptr;
     };
     struct ParamRow {
+        bool audio = false;  // row of Clip::audioEffects (else Clip::effects)
         size_t effect = 0;
         std::string name;
         double min = 0, max = 1;
@@ -63,10 +64,24 @@ private:
         QCheckBox* enabled = nullptr;
         QLabel* lutLabel = nullptr;
     };
+    // One effect list editor: video effects (Clip::effects) or audio effects
+    // (Clip::audioEffects). Widget object names are prefixed "fx" / "afx".
+    struct FxSection {
+        bool audio = false;
+        QGroupBox* box = nullptr;
+        QVBoxLayout* lay = nullptr;
+        QWidget* list = nullptr;
+        QLabel* empty = nullptr;
+        std::string signature;
+        std::vector<ParamRow> paramRows;
+        std::vector<EffectRow> effectRows;
+    };
 
     void refresh();
     void refreshValues(bool fromPlayhead);
-    void rebuildEffects(const Clip& c);
+    void buildFxSection(FxSection& sec, bool audio, QVBoxLayout* parentLayout);
+    void rebuildEffects(FxSection& sec, const Clip& c);
+    FxSection& section(bool audio) { return audio ? audioFx_ : videoFx_; }
     QWidget* makePropRow(PropRow& row, double lo, double hi, double step, int decimals, const QString& suffix);
     ObjectId current() const;
     std::optional<PlacedClip> placed() const;
@@ -77,7 +92,9 @@ private:
     void apply(const QString& label, const std::function<void(ClipSettings&)>& change);
     void setProp(const PropRow& row, double uiValue);
     void toggleKey(const PropRow& row);
-    void editEffects(const QString& label, const std::function<void(std::vector<Effect>&)>& change, bool preview = false);
+    void editEffects(bool audio, const QString& label, const std::function<void(std::vector<Effect>&)>& change,
+                     bool preview = false);
+    void addEffect(bool audio, const std::string& type);
     void setParam(const ParamRow& row, double v, bool preview);
     void toggleParamKey(const ParamRow& row);
     void chooseLut(size_t effect);
@@ -97,7 +114,6 @@ private:
     QGroupBox* speedBox_;
     QGroupBox* transBox_;
     QGroupBox* titleBox_;
-    QGroupBox* effectsBox_;
     std::vector<PropRow> videoRows_;
     PropRow volumeRow_;
     QDoubleSpinBox* fadeIn_;
@@ -125,12 +141,8 @@ private:
     bool titleDirty_ = false;
     ObjectId titleClip_ = 0;
     // Effects
-    QVBoxLayout* effectsLay_;
-    QWidget* effectsList_ = nullptr;
-    QLabel* effectsEmpty_;
-    std::string effectsSignature_;
-    std::vector<ParamRow> paramRows_;
-    std::vector<EffectRow> effectRows_;
+    FxSection videoFx_;
+    FxSection audioFx_;
     bool updating_ = false;
 };
 

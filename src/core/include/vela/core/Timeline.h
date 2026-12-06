@@ -113,6 +113,7 @@ public:
     // Transition of duration d on the edit after `leftId` (0 removes it). Needs handles.
     EditResult setTransition(ObjectId leftId, Ticks d, const std::string& type = "cross-dissolve");
     EditResult setEffects(ObjectId id, std::vector<Effect> effects);
+    EditResult setAudioEffects(ObjectId id, std::vector<Effect> effects);  // media clips only
     EditResult setTitle(ObjectId id, const TitleSettings& t);
     Clip makeTitle(const std::string& text, Ticks duration);
     EditResult duplicateAfter(ObjectId id);              // copy placed right after original

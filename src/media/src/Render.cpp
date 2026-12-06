@@ -1,11 +1,13 @@
 #include "vela/media/Render.h"
 
+#include "vela/media/AudioEffects.h"
 #include "vela/media/Effects.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <iterator>
 #include <numbers>
 
 namespace vela {
@@ -341,7 +343,12 @@ AudioMixer::AudioMixer(int sampleRate, int channels, size_t maxDecoders)
     : rate_(sampleRate), ch_(channels), max_(std::max<size_t>(1, maxDecoders)) {}
 AudioMixer::~AudioMixer() = default;
 
-void AudioMixer::clear() { pool_.clear(); }
+void AudioMixer::clear() {
+    pool_.clear();
+    fx_.clear();
+    limiterEnv_ = 0;
+    limiterNext_ = INT64_MIN;
+}
 
 AudioDecoder* AudioMixer::acquire(const Asset& asset, int64_t s) {
     Entry* best = nullptr;
@@ -413,6 +420,60 @@ void AudioMixer::readClip(const Asset& asset, const Clip& c, Ticks local0, int n
     }
 }
 
+void AudioMixer::readClipWithEffects(const Asset& asset, const Clip& c, int64_t fromSample, Ticks local0,
+                                     Ticks streamBegin, int n, float* out) {
+    if (!hasActiveAudioEffects(c.audioEffects)) {
+        readClip(asset, c, local0, n, out);
+        return;
+    }
+    FxEntry& e = fx_[c.id];
+    e.lastCall = call_;
+    if (!e.chain || !e.chain->matches(c.audioEffects)) {  // effects added/removed/enabled: new state
+        e.chain = std::make_unique<AudioFxChain>(rate_, ch_);
+        e.chain->configure(c.audioEffects);
+        e.nextSample = INT64_MIN;
+    }
+    const int lat = e.chain->latency();
+    const Ticks ahead = samplesToTicks(lat, rate_);
+    if (fromSample != e.nextSample || local0 != e.nextLocal) {
+        // Discontinuity (seek, first use, edit that moved the clip): restart the chain on
+        // the clip audio preceding local0 (never before the clip's own audio begins, which
+        // is where uninterrupted rendering starts too), plus the latency look-ahead.
+        e.chain->reset();
+        const int64_t avail = std::max<int64_t>(0, ticksToSamples(local0 - streamBegin, rate_));
+        const int pre = int(std::min<int64_t>(e.chain->preroll(), avail));
+        const int primeN = pre + lat;
+        if (primeN > 0) {
+            fxScratch_.resize(size_t(primeN) * size_t(ch_));
+            const Ticks p0 = local0 - samplesToTicks(pre, rate_);
+            readClip(asset, c, p0, primeN, fxScratch_.data());
+            e.chain->process(c.audioEffects, fxScratch_.data(), primeN, p0);  // output discarded
+        }
+    }
+    readClip(asset, c, local0 + ahead, n, out);
+    e.chain->process(c.audioEffects, out, n, local0 + ahead);
+    e.nextSample = fromSample + n;
+}
+
+// Master-bus safety limiter: instant-attack peak follower (no sample above the ceiling),
+// 50 ms exponential release, stereo-linked. Stateful like the clip effects.
+void AudioMixer::masterLimit(int64_t startSample, int frames, float* out) {
+    constexpr double kCeiling = 0.8912509381337456;  // -1 dBFS
+    if (startSample != limiterNext_) limiterEnv_ = 0;
+    limiterNext_ = startSample + frames;
+    const double rel = std::exp(-1.0 / (0.050 * rate_));
+    for (int i = 0; i < frames; ++i) {
+        float* f = out + size_t(i) * size_t(ch_);
+        double peak = 0;
+        for (int c = 0; c < ch_; ++c) peak = std::max(peak, double(std::abs(f[c])));
+        limiterEnv_ = std::max(peak, limiterEnv_ * rel);
+        if (limiterEnv_ <= kCeiling) continue;
+        const double g = kCeiling / limiterEnv_;
+        for (int c = 0; c < ch_; ++c) f[c] = float(f[c] * g);
+    }
+    if (limiterEnv_ < 1e-30) limiterEnv_ = 0;
+}
+
 void AudioMixer::mix(const Project& project, const Sequence& seq, int64_t startSample, int frames, float* out) {
     ++call_;
     std::fill(out, out + size_t(frames) * size_t(ch_), 0.0f);
@@ -428,13 +489,14 @@ void AudioMixer::mix(const Project& project, const Sequence& seq, int64_t startS
         const Clip* clip;
         Ticks clipPos;     // timeline position of the clip's first frame
         int64_t from, to;  // timeline samples to render
+        int64_t begin;     // timeline sample where the clip's audio stream starts (incl. transition pre-roll)
         Fade xin, xout;    // equal-power crossfades: incoming (sin) at the head, outgoing (cos) at the tail
     };
     std::vector<Span> spans;
     for (const auto& pc : layoutSequence(seq)) {
         if (pc.clip->isStoryline() || !isAudible(*pc.clip, project)) continue;
         Span s{pc.clip, pc.range.start, std::max(toSample(pc.range.start), startSample),
-               std::min(toSample(pc.range.end()), endSample)};
+               std::min(toSample(pc.range.end()), endSample), toSample(pc.range.start)};
         spans.push_back(s);
     }
     // Primary transitions: extend both clips across the transition region with an
@@ -455,6 +517,7 @@ void AudioMixer::mix(const Project& project, const Sequence& seq, int64_t startS
                     s.xout = {xb, xe, true};
                 } else if (s.clip == b) {
                     s.from = std::max(xb, startSample);
+                    s.begin = std::min(s.begin, xb);
                     s.xin = {xb, xe, true};
                 }
             }
@@ -467,7 +530,10 @@ void AudioMixer::mix(const Project& project, const Sequence& seq, int64_t startS
         const int n = int(s.to - s.from);
         scratch_.resize(size_t(n) * size_t(ch_));
         const Ticks local0 = c.start + (samplesToTicks(s.from, rate_) - s.clipPos);
-        readClip(*asset, c, local0, n, scratch_.data());
+        const Ticks streamBegin = c.start + (samplesToTicks(s.begin, rate_) - s.clipPos);
+        readClipWithEffects(*asset, c, s.from, local0, streamBegin, n, scratch_.data());
+        if (auto it = fx_.find(c.id); it != fx_.end())  // where the next call continues this clip
+            it->second.nextLocal = c.start + (samplesToTicks(s.from + n, rate_) - s.clipPos);
         const int64_t clipStart = toSample(s.clipPos), clipEnd = toSample(s.clipPos + c.duration);
         const int64_t fadeIn = toSample(c.settings.fadeIn), fadeOut = toSample(c.settings.fadeOut);
         const bool animatedVolume = c.settings.keyframes.count(prop::kVolumeDb) > 0;
@@ -495,7 +561,12 @@ void AudioMixer::mix(const Project& project, const Sequence& seq, int64_t startS
             for (int ch = 0; ch < ch_; ++ch) dst[size_t(i) * size_t(ch_) + size_t(ch)] += scratch_[size_t(i) * size_t(ch_) + size_t(ch)] * g;
         }
     }
-    // Hard clip to the legal range; a limiter and meters come with the audio effects.
+    // Chains of clips that were not rendered in this call are stale (a continuing stream
+    // renders its clip in every call): drop them so memory stays bounded.
+    for (auto it = fx_.begin(); it != fx_.end();) it = it->second.lastCall == call_ ? std::next(it) : fx_.erase(it);
+    if (seq.masterLimiter) masterLimit(startSample, frames, out);
+    else limiterNext_ = INT64_MIN;
+    // Hard clip to the legal range: the final safety in every case.
     for (int i = 0; i < frames * ch_; ++i) out[i] = std::clamp(out[i], -1.0f, 1.0f);
 }
 

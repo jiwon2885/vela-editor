@@ -24,6 +24,7 @@ class EffectsBrowser;
 class ScopesWidget;
 class AiPanel;
 class ModelManager;
+class AudioMeter;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -90,6 +91,7 @@ private:
     Document* doc_;
     PlaybackEngine* playback_;
     ViewerWidget* viewer_;
+    AudioMeter* meter_ = nullptr;
     TimelineWidget* timeline_;
     MediaBrowser* browser_;
     Inspector* inspector_;

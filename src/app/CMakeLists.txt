@@ -14,8 +14,10 @@ add_library(vela_ui STATIC
     ExportDialog.cpp ExportDialog.h
     Theme.cpp Theme.h
     MediaCache.cpp MediaCache.h
+    Icons.cpp Icons.h
     EffectsBrowser.cpp EffectsBrowser.h
     ScopesWidget.cpp ScopesWidget.h
+    AudioMeter.cpp AudioMeter.h
     AiPanel.cpp AiPanel.h
     ModelManager.cpp ModelManager.h
 )
