@@ -11,6 +11,7 @@
 #include <QString>
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <set>
 
@@ -68,14 +69,25 @@ public:
     void cancelGesture();
     bool inGesture() const { return gesture_ != nullptr; }
 
-    bool canUndo() const { return history_.canUndo(); }
-    bool canRedo() const { return history_.canRedo(); }
-    QString undoLabel() const { return QString::fromStdString(history_.undoLabel()); }
-    QString redoLabel() const { return QString::fromStdString(history_.redoLabel()); }
+    bool canUndo() const { return history().canUndo(); }
+    bool canRedo() const { return history().canRedo(); }
+    QString undoLabel() const { return QString::fromStdString(history().undoLabel()); }
+    QString redoLabel() const { return QString::fromStdString(history().redoLabel()); }
     void undo();
     void redo();
 
     void setSequenceFormat(const VideoFormat& f);
+
+    // ---- multiple sequences ------------------------------------------------------
+    size_t sequenceIndex() const { return seqIndex_; }
+    // Makes another sequence of the project the one shown and edited. Selection, range
+    // and gestures are reset; each sequence keeps its own undo history.
+    bool setActiveSequence(size_t index);
+    // Adds a sequence (ids must be unique in the project) and makes it active.
+    // Returns its index.
+    size_t addSequence(Sequence s);
+    // Removes a sequence (not the last one). Not undoable: the UI asks first.
+    bool removeSequence(size_t index);
     MediaLimits limitsFor(const Clip& c) const;
 
     // Timeline range selection (I/O marks); duration 0 = none.
@@ -93,6 +105,7 @@ signals:
     void selectionChanged();
     void rangeChanged();
     void fileStateChanged();   // path or dirty flag changed
+    void sequencesChanged();   // a sequence was added/removed/renamed or the active one changed
     void assetsChanged();
     void mediaRelinked();  // cached thumbnails/waveforms are stale
 
@@ -102,7 +115,11 @@ private:
 
     Project project_;
     size_t seqIndex_ = 0;
-    EditHistory history_;
+    // Undo history per sequence (keyed by sequence id): snapshots of one sequence must
+    // never be restored into another.
+    EditHistory& history() { return histories_[sequence().id]; }
+    const EditHistory& history() const;
+    std::map<ObjectId, EditHistory> histories_;
     QString filePath_;
     bool dirty_ = false;
     std::set<ObjectId> selection_;

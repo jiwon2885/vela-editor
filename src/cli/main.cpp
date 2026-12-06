@@ -7,10 +7,17 @@
 #include "vela/media/Render.h"
 #include "vela/media/TestMedia.h"
 
+#include "vela/ai/Loudness.h"
+#include "vela/ai/Scenes.h"
+#include "vela/ai/Silence.h"
+#include "vela/ai/Transcribe.h"
+#include "vela/interchange/Srt.h"
+
 #include "TitleRenderer.h"
 
 #include <nlohmann/json.hpp>
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -40,7 +47,13 @@ int usage() {
                  "  verify <media>                      decode every frame and report embedded frame codes\n"
                  "  render-frame <project.vela> <frame> <out.ppm> [--size WxH]\n"
                  "  export-fcpxml <project.vela> <out.fcpxml>   (FCPXML 1.10; FCP compatibility unverified)\n"
-                 "  import-fcpxml <in.fcpxml|.fcpxmld> <out.vela>\n";
+                 "  import-fcpxml <in.fcpxml|.fcpxmld> <out.vela>\n"
+                 "  silence <project.vela|media> [--threshold -40] [--min 0.6] [--padding 0.1]\n"
+                 "                 silent ranges (timeline time, frame-aligned) as JSON\n"
+                 "  scenes <media> [--min-diff 0.12]    scene cuts as JSON\n"
+                 "  loudness <project.vela|media>       EBU R128 integrated loudness as JSON\n"
+                 "  transcribe <media> --model <ggml-*.bin> [--lang auto|ko|en|...] [--srt out.srt]\n"
+                 "                 [--threads N]       on-device speech recognition (whisper.cpp)\n";
     return 2;
 }
 
@@ -305,6 +318,180 @@ int cmdRenderFrame(std::vector<std::string> a) {
     return 0;
 }
 
+// ---- AI analysis (vela_ai) --------------------------------------------------------
+
+bool isProjectFile(const std::string& p) {
+    return p.size() > 5 && (p.compare(p.size() - 5, 5, ".vela") == 0 || p.compare(p.size() - 5, 5, ".VELA") == 0);
+}
+
+json finiteOrNull(double v) { return std::isfinite(v) ? json(v) : json(nullptr); }
+
+json rangesJson(const std::vector<TimeRange>& ranges, const FrameRate& rate) {
+    json arr = json::array();
+    for (const auto& r : ranges)
+        arr.push_back({{"start", ticksToSeconds(r.start)},
+                       {"end", ticksToSeconds(r.end())},
+                       {"duration", ticksToSeconds(r.duration)},
+                       {"startFrame", rate.ticksToNearestFrame(r.start)},
+                       {"endFrame", rate.ticksToNearestFrame(r.end())},
+                       {"startTimecode", formatTimecode(r.start, rate)}});
+    return arr;
+}
+
+int cmdSilence(std::vector<std::string> a) {
+    ai::SilenceOptions opt;
+    for (size_t i = 1; i < a.size(); ++i) {
+        auto next = [&]() -> std::string { return i + 1 < a.size() ? a[++i] : "0"; };
+        if (a[i] == "--threshold") opt.thresholdDb = std::stod(next());
+        else if (a[i] == "--min") opt.minDuration = std::stod(next());
+        else if (a[i] == "--padding") opt.padding = std::stod(next());
+        else return usage();
+    }
+    std::vector<TimeRange> ranges;
+    FrameRate rate;
+    json out;
+    if (isProjectFile(a.at(0))) {
+        Project proj;
+        auto io = loadProject(pathFromUtf8(a[0]), proj);
+        if (!io) {
+            std::cerr << "error: " << io.error << "\n";
+            return 1;
+        }
+        if (proj.sequences.empty()) {
+            std::cerr << "error: the project has no sequence\n";
+            return 1;
+        }
+        const Sequence& seq = proj.sequences.front();
+        rate = seq.format.frameRate;
+        ranges = ai::detectSilence(proj, seq, opt);
+        out["sequence"] = seq.name;
+        out["durationSeconds"] = ticksToSeconds(sequenceDuration(seq));
+    } else {
+        std::string err;
+        auto probe = probeMedia(a[0]);
+        if (!probe.ok) {
+            std::cerr << "error: " << probe.error << "\n";
+            return 1;
+        }
+        rate = probe.info.frameRate.valid() ? probe.info.frameRate : FrameRate(30, 1);
+        ranges = ai::detectSilenceInFile(a[0], opt, &err);
+        if (!err.empty()) {
+            std::cerr << "error: " << err << "\n";
+            return 1;
+        }
+        out["durationSeconds"] = ticksToSeconds(probe.info.duration);
+    }
+    const auto sum = ai::summarizeRanges(ranges);
+    out["thresholdDb"] = opt.thresholdDb;
+    out["minSeconds"] = opt.minDuration;
+    out["paddingSeconds"] = opt.padding;
+    out["frameRate"] = {rate.num, rate.den};
+    out["count"] = sum.count;
+    out["totalSeconds"] = ticksToSeconds(sum.total);
+    out["ranges"] = rangesJson(ranges, rate);
+    std::cout << out.dump(2) << "\n";
+    return 0;
+}
+
+int cmdScenes(std::vector<std::string> a) {
+    ai::SceneOptions opt;
+    for (size_t i = 1; i < a.size(); ++i) {
+        if (a[i] == "--min-diff" && i + 1 < a.size()) opt.minDifference = std::stod(a[++i]);
+        else return usage();
+    }
+    auto res = ai::detectSceneCuts(a.at(0), opt);
+    if (!res.ok) {
+        std::cerr << "error: " << res.error << "\n";
+        return 1;
+    }
+    auto probe = probeMedia(a[0]);
+    const FrameRate rate = probe.ok && probe.info.frameRate.valid() ? probe.info.frameRate : FrameRate(30, 1);
+    json cuts = json::array();
+    for (Ticks t : res.cuts)
+        cuts.push_back({{"seconds", ticksToSeconds(t)}, {"frame", rate.ticksToNearestFrame(t)},
+                        {"timecode", formatTimecode(t, rate)}});
+    std::cout << json{{"framesAnalysed", res.framesAnalysed}, {"frameRate", {rate.num, rate.den}},
+                      {"count", res.cuts.size()}, {"cuts", cuts}}
+                     .dump(2)
+              << "\n";
+    return 0;
+}
+
+int cmdLoudness(const std::string& path) {
+    ai::LoudnessResult r;
+    if (isProjectFile(path)) {
+        Project proj;
+        auto io = loadProject(pathFromUtf8(path), proj);
+        if (!io || proj.sequences.empty()) {
+            std::cerr << "error: " << (io ? std::string("the project has no sequence") : io.error) << "\n";
+            return 1;
+        }
+        r = ai::measureSequenceLoudness(proj, proj.sequences.front());
+    } else {
+        r = ai::measureFileLoudness(path);
+    }
+    if (!r.ok) {
+        std::cerr << "error: " << r.error << "\n";
+        return 1;
+    }
+    std::cout << json{{"integratedLufs", finiteOrNull(r.integratedLufs)},
+                      {"loudnessRangeLu", r.loudnessRangeLu},
+                      {"samplePeakDbfs", finiteOrNull(r.samplePeakDb)},
+                      {"seconds", r.seconds},
+                      {"standard", "EBU R128 / ITU-R BS.1770 (libebur128); peak is sample peak, not true peak"}}
+                     .dump(2)
+              << "\n";
+    return 0;
+}
+
+int cmdTranscribe(std::vector<std::string> a) {
+    ai::TranscribeOptions opt;
+    std::string srt;
+    for (size_t i = 1; i < a.size(); ++i) {
+        auto next = [&]() -> std::string { return i + 1 < a.size() ? a[++i] : ""; };
+        if (a[i] == "--model") opt.modelPath = next();
+        else if (a[i] == "--lang") opt.language = next();
+        else if (a[i] == "--srt") srt = next();
+        else if (a[i] == "--threads") opt.threads = std::stoi(next());
+        else return usage();
+    }
+    if (opt.modelPath.empty()) {
+        std::cerr << "error: --model <ggml model file> is required (models are never downloaded by the CLI)\n";
+        return 2;
+    }
+    std::cerr << "whisper: " << ai::whisperSystemInfo() << "\n";
+    int lastPct = -1;
+    auto res = ai::transcribeFile(a.at(0), opt, [&](double f) {
+        int pct = int(f * 100);
+        if (pct / 10 != lastPct / 10) std::cerr << "progress " << pct << "%\n";
+        lastPct = pct;
+        return true;
+    });
+    if (!res.ok) {
+        std::cerr << "error: " << res.error << "\n";
+        return 1;
+    }
+    for (const auto& s : res.transcript.segments) {
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "[%8.2f --> %8.2f] ", ticksToSeconds(s.start), ticksToSeconds(s.end));
+        std::cout << buf << s.text << "\n";
+    }
+    std::cerr << "language " << res.transcript.language << ", " << res.transcript.segments.size() << " segment(s), "
+              << res.seconds << " s\n";
+    if (!srt.empty()) {
+        auto probe = probeMedia(a[0]);
+        const FrameRate rate = probe.ok && probe.info.hasVideo && probe.info.frameRate.valid() ? probe.info.frameRate
+                                                                                              : FrameRate(100, 1);
+        std::string err;
+        if (!writeSrtFile(srt, ai::transcriptToCues(res.transcript, rate), &err)) {
+            std::cerr << "error: " << err << "\n";
+            return 1;
+        }
+        std::cerr << "wrote " << srt << "\n";
+    }
+    return 0;
+}
+
 }  // namespace
 
 int run(std::vector<std::string> args) {
@@ -330,6 +517,10 @@ int run(std::vector<std::string> args) {
         if (cmd == "render-frame" && rest.size() >= 3) return cmdRenderFrame(rest);
         if (cmd == "export-fcpxml" && rest.size() == 2) return cmdExportFcpxml(rest);
         if (cmd == "import-fcpxml" && rest.size() == 2) return cmdImportFcpxml(rest);
+        if (cmd == "silence" && !rest.empty()) return cmdSilence(rest);
+        if (cmd == "scenes" && !rest.empty()) return cmdScenes(rest);
+        if (cmd == "loudness" && rest.size() == 1) return cmdLoudness(rest[0]);
+        if (cmd == "transcribe" && !rest.empty()) return cmdTranscribe(rest);
     } catch (const std::exception& e) {
         std::cerr << "error: " << e.what() << "\n";
         return 1;

@@ -49,7 +49,7 @@ void Document::newProject() {
     ++projectEpoch_;
     project_ = Project{};
     ensureSequence();
-    history_.clear();
+    histories_.clear();
     selection_.clear();
     range_ = {0, 0};
     gesture_.reset();
@@ -59,6 +59,7 @@ void Document::newProject() {
     emit assetsChanged();
     emit selectionChanged();
     emit fileStateChanged();
+    emit sequencesChanged();
 }
 
 bool Document::open(const QString& path, QString* error) {
@@ -71,7 +72,7 @@ bool Document::open(const QString& path, QString* error) {
     ++projectEpoch_;
     project_ = std::move(p);
     ensureSequence();
-    history_.clear();
+    histories_.clear();
     selection_.clear();
     range_ = {0, 0};
     gesture_.reset();
@@ -81,6 +82,7 @@ bool Document::open(const QString& path, QString* error) {
     emit assetsChanged();
     emit selectionChanged();
     emit fileStateChanged();
+    emit sequencesChanged();
     return true;
 }
 
@@ -115,7 +117,7 @@ void Document::replaceProject(Project p) {
     ++projectEpoch_;
     project_ = std::move(p);
     ensureSequence();
-    history_.clear();
+    histories_.clear();
     selection_.clear();
     range_ = {0, 0};
     gesture_.reset();
@@ -125,6 +127,7 @@ void Document::replaceProject(Project p) {
     emit assetsChanged();
     emit selectionChanged();
     emit fileStateChanged();
+    emit sequencesChanged();
 }
 void Document::adoptRecovered(const QString& originalPath) {
     filePath_ = originalPath;
@@ -210,12 +213,13 @@ EditResult Document::edit(const QString& label, const std::function<EditResult(T
     Sequence before = sequence();
     Timeline tl = timeline();
     EditResult r = op(tl);
+    if (r) tl.finish();
     if (!r) {
         sequence() = std::move(before);  // operations are atomic; restore defensively
         return r;
     }
     if (before == sequence()) return r;
-    history_.push(before, label.toStdString());
+    history().push(before, label.toStdString());
     // Drop selections that no longer exist.
     std::set<ObjectId> sel;
     auto placed = layoutSequence(sequence());
@@ -237,6 +241,7 @@ EditResult Document::previewGesture(const std::function<EditResult(Timeline&)>& 
     sequence() = *gesture_;
     Timeline tl = timeline();
     EditResult r = op(tl);
+    if (r) tl.finish();
     if (!r) {
         sequence() = std::move(backup);  // keep the last valid preview
         return r;
@@ -248,7 +253,7 @@ EditResult Document::previewGesture(const std::function<EditResult(Timeline&)>& 
 void Document::commitGesture(const QString& label) {
     if (!gesture_) return;
     if (!(*gesture_ == sequence())) {
-        history_.push(*gesture_, label.toStdString());
+        history().push(*gesture_, label.toStdString());
         gesture_.reset();
         touch();
     } else {
@@ -265,19 +270,69 @@ void Document::cancelGesture() {
 
 void Document::undo() {
     if (gesture_) cancelGesture();
-    if (history_.undo(sequence())) touch();
+    if (history().undo(sequence())) touch();
 }
 
 void Document::redo() {
     if (gesture_) cancelGesture();
-    if (history_.redo(sequence())) touch();
+    if (history().redo(sequence())) touch();
 }
 
 void Document::setSequenceFormat(const VideoFormat& f) {
     if (sequence().format == f) return;
-    history_.push(sequence(), "Sequence Settings");
+    history().push(sequence(), "Sequence Settings");
     sequence().format = f;
     touch();
+}
+
+const EditHistory& Document::history() const {
+    static const EditHistory empty;
+    auto it = histories_.find(sequence().id);
+    return it == histories_.end() ? empty : it->second;
+}
+
+bool Document::setActiveSequence(size_t index) {
+    if (index >= project_.sequences.size()) return false;
+    if (index == seqIndex_) return true;
+    if (gesture_) cancelGesture();
+    seqIndex_ = index;
+    selection_.clear();
+    range_ = {0, 0};
+    touch(false);
+    emit selectionChanged();
+    emit rangeChanged();
+    emit sequencesChanged();
+    return true;
+}
+
+size_t Document::addSequence(Sequence s) {
+    if (gesture_) cancelGesture();
+    if (s.id == 0) s.id = project_.allocateId();
+    project_.sequences.push_back(std::move(s));
+    seqIndex_ = project_.sequences.size() - 1;
+    selection_.clear();
+    range_ = {0, 0};
+    touch();
+    emit selectionChanged();
+    emit rangeChanged();
+    emit sequencesChanged();
+    return seqIndex_;
+}
+
+bool Document::removeSequence(size_t index) {
+    if (index >= project_.sequences.size() || project_.sequences.size() < 2) return false;
+    if (gesture_) cancelGesture();
+    histories_.erase(project_.sequences[index].id);
+    if (seqIndex_ > index) --seqIndex_;  // the active sequence moves down one slot
+    project_.sequences.erase(project_.sequences.begin() + std::ptrdiff_t(index));
+    seqIndex_ = std::min(seqIndex_, project_.sequences.size() - 1);  // removed the active one: its neighbour
+    selection_.clear();
+    range_ = {0, 0};
+    touch();
+    emit selectionChanged();
+    emit rangeChanged();
+    emit sequencesChanged();
+    return true;
 }
 
 void Document::setTimelineRange(TimeRange r) {

@@ -10,6 +10,11 @@ target_link_libraries(vela_media_tests PRIVATE vela_media vela_qtext Catch2::Cat
 catch_discover_tests(vela_media_tests TEST_PREFIX "media:" DISCOVERY_MODE PRE_TEST
     PROPERTIES TIMEOUT 300)
 
+add_executable(vela_ai_tests test_ai.cpp)
+target_link_libraries(vela_ai_tests PRIVATE vela_ai vela_media Catch2::Catch2WithMain)
+catch_discover_tests(vela_ai_tests TEST_PREFIX "ai:" DISCOVERY_MODE PRE_TEST
+    PROPERTIES TIMEOUT 300)
+
 if(VELA_BUILD_APP)
     find_package(Qt6 REQUIRED COMPONENTS Test)
     add_executable(vela_gui_tests test_gui.cpp)

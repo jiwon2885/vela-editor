@@ -168,6 +168,42 @@ void Timeline::normalizePrimary() {
     // Trailing gaps that carry nothing are meaningless: drop them.
     while (!seq_.primary.empty() && seq_.primary.back().isGap() && seq_.primary.back().anchored.empty())
         seq_.primary.pop_back();
+    sanitizeTransitions(seq_.primary);
+}
+
+// Keeps every transition valid after edits: it must have a following clip, fit inside
+// both clips, not overlap the previous transition, and have media handles. Invalid ones
+// are shortened to the longest frame-multiple that fits (or removed).
+void Timeline::sanitizeTransitions(std::vector<Clip>& v) {
+    const FrameRate& rate = seq_.format.frameRate;
+    for (size_t i = 0; i < v.size(); ++i) {
+        sanitizeTransitions(v[i].anchored);
+        if (v[i].isStoryline()) sanitizeTransitions(v[i].spine);
+        Clip& l = v[i];
+        if (l.transitionOut <= 0) continue;
+        if (i + 1 >= v.size()) {
+            l.transitionOut = 0;
+            continue;
+        }
+        const Clip& r = v[i + 1];
+        const Ticks prevTail = i > 0 ? v[i - 1].transitionOut - v[i - 1].transitionOut / 2 : 0;  // eats l's head
+        auto fits = [&](Ticks d) {
+            if (d > std::min(l.duration - prevTail, r.duration)) return false;
+            Clip pl = l, pr = r;
+            pl.duration += d / 2;
+            pr.start -= d - d / 2;
+            pr.duration += d - d / 2;
+            return fitsMedia(pl) && fitsMedia(pr);
+        };
+        if (fits(l.transitionOut)) continue;
+        int64_t lo = 0, hi = rate.ticksToFrame(l.transitionOut);  // largest fitting frame count
+        while (lo < hi) {
+            int64_t mid = (lo + hi + 1) / 2;
+            if (fits(rate.frameToTicks(mid))) lo = mid;
+            else hi = mid - 1;
+        }
+        l.transitionOut = lo >= 2 ? rate.frameToTicks(lo) : 0;
+    }
 }
 
 std::pair<Clip, Clip> Timeline::splitClip(const Clip& c, Ticks localT) {
@@ -177,6 +213,8 @@ std::pair<Clip, Clip> Timeline::splitClip(const Clip& c, Ticks localT) {
     right.id = nextId_++;
     left.duration = localT - c.start;
     left.transitionOut = 0;  // the outgoing transition stays on the last piece
+    left.settings.fadeOut = 0;  // fades belong to the clip's outer edges only
+    right.settings.fadeIn = 0;
     right.start = localT;
     right.duration = c.end() - localT;
     for (const auto& a : c.anchored) {
@@ -482,9 +520,19 @@ EditResult Timeline::joinThroughEdit(ObjectId leftId) {
     if (loc->index + 1 >= v.size()) return EditResult::fail("No clip to the right");
     Clip& l = v[loc->index];
     Clip& r = v[loc->index + 1];
-    bool continuous = l.kind == r.kind && l.assetId == r.assetId && l.end() == r.start && l.settings == r.settings;
+    // A through edit: same media continuing, same settings (fades excepted: a split puts
+    // them on the outer edges), same retiming, effects and title.
+    ClipSettings ls = l.settings, rs = r.settings;
+    ls.fadeOut = rs.fadeOut = 0;
+    ls.fadeIn = rs.fadeIn = 0;
+    bool continuous = l.kind == r.kind && l.assetId == r.assetId && l.end() == r.start && ls == rs &&
+                      l.speed == r.speed && l.retimeAnchor == r.retimeAnchor && l.mediaAnchor == r.mediaAnchor &&
+                      l.effects == r.effects && l.title == r.title;
     if (!continuous) return EditResult::fail("Not a through edit");
     l.duration += r.duration;
+    l.settings.fadeOut = r.settings.fadeOut;
+    l.transitionOut = r.transitionOut;
+    l.transitionType = r.transitionType;
     for (auto& a : r.anchored) l.anchored.push_back(std::move(a));
     v.erase(v.begin() + std::ptrdiff_t(loc->index + 1));
     return {};
@@ -829,8 +877,18 @@ EditResult Timeline::setEffects(ObjectId id, std::vector<Effect> effects) {
 EditResult Timeline::setTitle(ObjectId id, const TitleSettings& t) {
     Clip* c = clipById(id);
     if (!c || !c->isTitle()) return EditResult::fail("Not a title");
+    // Keep user-given names; only names derived from the text follow it (a "Caption: "
+    // style prefix is preserved so caption tools still find the clip).
+    auto clip40 = [](const std::string& s) {
+        size_t n = std::min<size_t>(s.size(), 40);
+        while (n > 0 && n < s.size() && (uint8_t(s[n]) & 0xC0) == 0x80) --n;  // UTF-8 boundary
+        return s.substr(0, n);
+    };
+    const std::string oldDerived = clip40(c->title.text);
+    const size_t colon = c->name.find(": ");
+    const std::string prefix = colon != std::string::npos && c->name.substr(colon + 2) == oldDerived ? c->name.substr(0, colon + 2) : "";
+    if (c->name == oldDerived || !prefix.empty()) c->name = prefix + clip40(t.text);
     c->title = t;
-    c->name = t.text.substr(0, 40);
     return {};
 }
 

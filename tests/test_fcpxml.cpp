@@ -202,6 +202,68 @@ TEST_CASE("export then import reproduces the edit") {
     CHECK(pathOk);
 }
 
+TEST_CASE("asset timecode origins (asset start) map to media time and back") {
+    const char* xml = R"(<fcpxml version="1.10"><resources>
+      <format id="r1" frameDuration="1/25s" width="1920" height="1080"/>
+      <asset id="r2" name="Cam" start="3600s" duration="60s" hasVideo="1" hasAudio="0" format="r1">
+        <media-rep kind="original-media" src="file:///cam.mov"/></asset></resources>
+      <library><event name="e"><project name="Origin"><sequence format="r1" tcStart="0s"><spine>
+        <asset-clip ref="r2" name="Cam" offset="0s" start="3612s" duration="10s">
+          <asset-clip ref="r2" name="Child" lane="1" offset="3614s" start="3600s" duration="2s"/>
+        </asset-clip>
+      </spine></sequence></project></event></library></fcpxml>)";
+    Project p;
+    auto r = importFcpxml(xml, p);
+    REQUIRE(r.ok);
+    CHECK(p.name == "Origin");
+    const Sequence& s = p.sequences[0];
+    const Clip& c = s.primary[0];
+    CHECK(c.mediaTime(c.start) == 12 * kTicksPerSecond);  // 12 s into the file
+    auto child = byName(s, "Child");
+    REQUIRE(child);
+    CHECK(child->range.start == 2 * kTicksPerSecond);
+    CHECK(child->clip->mediaTime(child->clip->start) == 0);
+    // Export writes media time (asset start 0s) and keeps the child's position.
+    std::string out;
+    REQUIRE(exportFcpxml(p, s, out).ok);
+    CHECK(out.find("start=\"12s\"") != std::string::npos);
+    Project q;
+    REQUIRE(importFcpxml(out, q).ok);
+    auto child2 = byName(q.sequences[0], "Child");
+    REQUIRE(child2);
+    CHECK(child2->range.start == 2 * kTicksPerSecond);
+}
+
+TEST_CASE("markers after a transition export at the right time") {
+    Project p;
+    Asset a;
+    a.id = p.allocateId();
+    a.name = "A";
+    a.path = "/m/a.mov";
+    a.info.hasVideo = true;
+    a.info.duration = f(600);
+    a.info.width = 1920;
+    a.info.height = 1080;
+    a.info.frameRate = kNtsc;
+    p.assets[a.id] = a;
+    Sequence s;
+    s.format = {1920, 1080, kNtsc};
+    Timeline tl(s, p.nextId);
+    Clip c1 = tl.makeMediaClip(a, f(60), f(100));
+    ObjectId id1 = c1.id;
+    REQUIRE(tl.append(c1));
+    REQUIRE(tl.append(tl.makeMediaClip(a, f(200), f(100))));
+    REQUIRE(tl.setTransition(id1, f(20)));
+    REQUIRE(tl.addMarker(f(150), "After"));
+    p.sequences.push_back(s);
+    std::string xml;
+    REQUIRE(exportFcpxml(p, p.sequences[0], xml).ok);
+    Project q;
+    REQUIRE(importFcpxml(xml, q).ok);
+    REQUIRE(q.sequences[0].markers.size() == 1);
+    CHECK(q.sequences[0].markers[0].time == f(150));
+}
+
 TEST_CASE("malformed or foreign XML is rejected with a message") {
     Project p;
     auto r = importFcpxml("<fcpxml version=\"1.10\"><resources>", p);

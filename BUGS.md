@@ -20,6 +20,18 @@
 | B-016 | Fixed, pending verification | Project I/O | A wrong `nextId` in a file could cause id collisions | Counter restored from assets only | Scan all ids on load | 2026-12-07 (review) |
 | B-017 | Open | Core | Blade All does not cut clips inside connected storylines | Only depth-1 clips are handled | Task T1-STORY | 2026-12-07 (review) |
 | B-018 | Open | Export | MPEG-4 export fails at 119.88 fps (time base denominator > 65535) | Encoder limit | Task T1-EXPORT | 2026-12-07 (review) |
+| B-019 | Fixed | Core | Transitions were never revalidated after neighbouring edits (trim, delete, speed, slip, duplicate) and rendered past clip bounds or onto frozen frames | Only setTransition checked handles | `sanitizeTransitions` in normalizePrimary + `Timeline::finish()` after every Document edit; shortens to the longest fitting length or removes | 2026-12-07 (review 2) |
+| B-020 | Fixed | FCPXML | `<asset start>` (camera timecode origin) was ignored, so imported clips exceeded their media | — | Asset origin mapped through retime anchors; export writes media time and shifts child offsets | 2026-12-07 (review 2) |
+| B-021 | Fixed | Audio | Fade-in produced negative (phase-inverted) gain in a transition's pre-roll | Unclamped ratio | Clamped fade ratios | 2026-12-07 (review 2) |
+| B-022 | Fixed | Core | Blade copied fades to both halves (dip at the cut); join lost the transition and ignored retime/effects/title | splitClip/joinThroughEdit | Fades stay on outer edges; join compares all fields and keeps the right side's transition | 2026-12-07 (review 2) |
+| B-023 | Fixed | Core | Editing a caption's text dropped its "Caption: " name prefix (SRT export lost it); UTF-8 cut mid-character | setTitle renamed blindly | Only derived names follow the text; prefix kept; UTF-8 boundary | 2026-12-07 (review 2) |
+| B-024 | Fixed | FCPXML | Markers after a transition were exported half a transition late; imported project name blank | Shifted offsets; use after move | Written-coordinate markers; name taken from stored sequence | 2026-12-07 (review 2) |
+| B-025 | Fixed | App | A thumbnail that failed to decode was retried on every repaint (endless CPU use) | No negative cache | `failedThumbs_` | 2026-12-07 (review 2) |
+| B-026 | Fixed | Audio | A clip between two transitions lost its incoming crossfade; retimed audio had a phase jump per mix() call | One crossfade slot; integer phase | Separate in/out crossfades; fractional phase | 2026-12-07 (review 2) |
+| B-027 | Fixed | Project I/O | Invalid rationals (den 0) loaded and crashed later; unsorted keyframes; NaN written as null made files unloadable | No validation | Reject den ≤ 0, sort keyframes, never write non-finite numbers | 2026-12-07 (review 2) |
+| B-028 | Fixed | Playback / SRT | Edits during playback could stop rendering after the old end; SRT "1,5" read as 5 ms; negative fields accepted | — | Reset exhausted flag, direction-aware resume; digit-scaled fractions, range checks | 2026-12-07 (review 2) |
+| B-029 | Open | Core | Reverse retime shows media `end` (one frame after the range) on its first frame | Exclusive end used as anchor | Planned: anchor at last frame and treat reverse ranges as (start, end] | 2026-12-07 (review 2) |
+| B-030 | Fixed | Inspector | Editing an animated value while the playhead is outside the clip edited the keyframe at the clamped edge | — | Refused with a status message; values refreshed | 2026-12-07 (review 2) |
 
 ## Known limitations (not bugs; tracked as tasks)
 - Display rotation metadata (phone videos) is detected but not yet applied in rendering (T1-ROT).

@@ -121,6 +121,10 @@ public:
     EditResult addMarker(Ticks at, std::string name);
     EditResult removeMarker(ObjectId id);
 
+    // Re-validates derived state after any edit (transitions shortened/removed when their
+    // clips or handles changed). Document::edit calls this after every operation.
+    void finish() { sanitizeTransitions(seq_.primary); }
+
     // Verifies structural invariants (used by tests and debug builds).
     std::string validate() const;
 
@@ -135,6 +139,7 @@ private:
     Clip* clipById(ObjectId id);
 
     void normalizePrimary();                     // merge/remove zero gaps, trailing gaps
+    void sanitizeTransitions(std::vector<Clip>& v);
     // Split primary item at absolute time t (t strictly inside). Returns index of right half.
     int splitPrimaryAt(Ticks t);
     // Split a clip into two at local time `localT`, distributing anchored clips.

@@ -106,7 +106,8 @@ void PlaybackEngine::setSnapshot(SnapshotPtr s) {
             ++generation_;
             if (snapshot_) {
                 const FrameRate r = snapshot_->sequence().format.frameRate;
-                nextRenderIndex_ = r.ticksToFrame(clockNow()) + 1;
+                nextRenderIndex_ = r.ticksToFrame(clockNow()) + direction_;
+                renderExhausted_ = false;  // the edit may have lengthened the timeline
             }
         } else {
             scrubPending_ = true;

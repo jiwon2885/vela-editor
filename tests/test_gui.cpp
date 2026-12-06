@@ -1,8 +1,10 @@
 // GUI end-to-end tests: drive the real MainWindow with its menu actions, keyboard and
 // mouse (Qt Test), then check the document, playback and exported files.
 // Automates TEST_PLAN.md §4 (manual scenario) so it runs on every CI build.
+#include "AiPanel.h"
 #include "Document.h"
 #include "EffectsBrowser.h"
+#include "ModelManager.h"
 #include "Inspector.h"
 #include "ScopesWidget.h"
 #include "MainWindow.h"
@@ -24,7 +26,11 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCryptographicHash>
 #include <QDoubleSpinBox>
+#include <QFile>
+#include <QLineEdit>
+#include <QUrl>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSlider>
@@ -34,6 +40,7 @@
 #include <QTest>
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <set>
@@ -562,6 +569,235 @@ TEST_CASE("GUI: Video Scopes show the viewer frame") {
     CHECK_FALSE(scopes->isVisible());
 }
 
+// ---- AI panel (features that need no speech model) --------------------------------------
+
+namespace {
+AiPanel* aiPanel(Gui& g) {
+    auto* ai = g.w.findChild<AiPanel*>();
+    REQUIRE(ai);
+    // An empty models folder: speech features must be disabled, not faked.
+    auto* mm = g.w.findChild<ModelManager*>();
+    REQUIRE(mm);
+    mm->setModelsDir(QString::fromStdString(pathToUtf8(workDir() / "no-models")));
+    return ai;
+}
+}  // namespace
+
+TEST_CASE("GUI: AI panel Remove Silence and the Korean remove-silence command are one undo step each") {
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    appendClip(g, makeMedia("gui-b.mp4", 2));
+    // A 2 s gap between the clips renders silence (the test clips carry a -29 dBFS tone).
+    REQUIRE(g.doc->edit("Insert Gap", [&](Timeline& t) { return t.insertGap(g.rate().frameToTicks(90), 2 * kTicksPerSecond); }));
+    const Ticks full = sequenceDuration(g.seq());
+    REQUIRE(full == g.rate().frameToTicks(240));
+    AiPanel* ai = aiPanel(g);
+    QStringList asked;
+    ai->setConfirmHandler([&](const QString&, const QString& text) {
+        asked << text;
+        return true;
+    });
+
+    auto* btn = g.w.findChild<QPushButton*>("aiRemoveSilence");
+    REQUIRE(btn);
+    REQUIRE(btn->isEnabled());
+    btn->click();
+    REQUIRE(asked.size() == 1);
+    CHECK(asked[0].contains("1 silent range"));
+    // Gap 3.0-5.0 s minus 0.1 s padding at each side: 1.8 s (54 frames) removed.
+    const int64_t frames = g.rate().ticksToNearestFrame(sequenceDuration(g.seq()));
+    CHECK(std::abs(frames - 186) <= 1);
+    CHECK(g.doc->undoLabel() == "Remove Silence");
+    action(g.w, "Undo")->trigger();
+    CHECK(sequenceDuration(g.seq()) == full);
+
+    // The same through the natural-language command line (Korean).
+    auto* cmd = g.w.findChild<QLineEdit*>("aiCommand");
+    REQUIRE(cmd);
+    cmd->setText(QString::fromUtf8("\xEB\xAC\xB4\xEC\x9D\x8C \xEC\xA0\x9C\xEA\xB1\xB0"));
+    QTest::keyClick(cmd, Qt::Key_Return);
+    CHECK(asked.size() == 2);
+    CHECK(std::abs(g.rate().ticksToNearestFrame(sequenceDuration(g.seq())) - 186) <= 1);
+    CHECK(g.doc->undoLabel() == "Remove Silence");
+    const QStringList log = ai->logLines();
+    CHECK(log.contains(QString::fromUtf8("> \xEB\xAC\xB4\xEC\x9D\x8C \xEC\xA0\x9C\xEA\xB1\xB0")));
+    CHECK(std::any_of(log.begin(), log.end(), [](const QString& l) { return l.startsWith("Removed 1 silent range"); }));
+
+    // Declining the confirmation changes nothing.
+    action(g.w, "Undo")->trigger();
+    ai->setConfirmHandler([](const QString&, const QString&) { return false; });
+    CHECK_FALSE(ai->removeSilence());
+    CHECK(sequenceDuration(g.seq()) == full);
+
+    // Not understood: a helpful message, no edit.
+    CHECK_FALSE(ai->runCommand("make me a sandwich"));
+    CHECK(ai->logLines().last().startsWith("Not understood"));
+
+    // Speech features are disabled without a model, with the reason as tooltip.
+    auto* cap = g.w.findChild<QPushButton*>("aiCaptions");
+    auto* fill = g.w.findChild<QPushButton*>("aiFillers");
+    REQUIRE(cap);
+    REQUIRE(fill);
+    CHECK_FALSE(cap->isEnabled());
+    CHECK_FALSE(fill->isEnabled());
+    CHECK(!cap->toolTip().isEmpty());
+    CHECK_FALSE(ai->addCaptions());
+    CHECK(sequenceDuration(g.seq()) == full);
+}
+
+TEST_CASE("GUI: AI speed and fade commands edit the clip under the playhead") {
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    AiPanel* ai = aiPanel(g);
+    g.play->seek(g.rate().frameToTicks(10));
+    REQUIRE(ai->runCommand(QString::fromUtf8("2\xEB\xB0\xB0\xEC\x86\x8D")));  // 2배속
+    CHECK(g.seq().primary[0].speed == Rational(2, 1));
+    CHECK(sequenceDuration(g.seq()) == g.rate().frameToTicks(45));
+    REQUIRE(ai->runCommand("fade in 0.5s"));
+    const Clip& c = g.seq().primary[0];
+    CHECK(c.settings.fadeIn == g.rate().frameToTicks(15));
+    REQUIRE(c.settings.keyframes.count(prop::kOpacity));
+    CHECK(c.settings.animated(prop::kOpacity, 1.0, c.start) == 0.0);
+    CHECK(c.settings.animated(prop::kOpacity, 1.0, c.start + g.rate().frameToTicks(15)) == 1.0);
+    CHECK(g.doc->undoLabel() == "Fade In");
+}
+
+TEST_CASE("GUI: Create Short adds a vertical sequence; sequences switch with separate undo") {
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    appendClip(g, makeMedia("gui-b.mp4", 2));
+    AiPanel* ai = aiPanel(g);
+    REQUIRE(g.doc->canUndo());
+    REQUIRE(ai->createShort(3.0));
+    REQUIRE(g.doc->project().sequences.size() == 2);
+    CHECK(g.doc->sequenceIndex() == 1);
+    CHECK(g.seq().format.width == 1080);
+    CHECK(g.seq().format.height == 1920);
+    CHECK(g.seq().format.frameRate == FrameRate(30, 1));
+    CHECK(sequenceDuration(g.seq()) == 3 * kTicksPerSecond);
+    CHECK_FALSE(g.doc->canUndo());  // a new sequence starts with its own (empty) history
+    for (const auto& c : g.seq().primary) CHECK(c.settings.scale > 3.0);
+    // Ids are unique across the project.
+    std::set<ObjectId> ids;
+    size_t n = 0;
+    for (const auto& s : g.doc->project().sequences)
+        for (const auto& pc : layoutSequence(s)) {
+            ids.insert(pc.clip->id);
+            ++n;
+        }
+    CHECK(ids.size() == n);
+
+    auto* combo = g.w.findChild<QComboBox*>("sequenceCombo");
+    REQUIRE(combo);
+    CHECK(combo->count() == 2);
+    CHECK(combo->currentIndex() == 1);
+    emit combo->activated(0);
+    CHECK(g.doc->sequenceIndex() == 0);
+    CHECK(g.seq().format.width == 320);
+    CHECK(g.doc->canUndo());  // the original sequence kept its history
+    CHECK(g.doc->undoLabel() == "Append");
+
+    // Save and reopen keeps both sequences.
+    const QString file = QString::fromStdString(pathToUtf8(workDir() / "ai-short.vela"));
+    QString err;
+    REQUIRE(g.doc->saveAs(file, &err));
+    REQUIRE(g.w.openFile(file));
+    CHECK(g.doc->project().sequences.size() == 2);
+    CHECK(g.doc->removeSequence(1));
+    CHECK(g.doc->project().sequences.size() == 1);
+    CHECK_FALSE(g.doc->removeSequence(0));  // never the last one
+}
+
+TEST_CASE("GUI: Add Captions from speech with a real model (needs VELA_TEST_WHISPER_MODEL and VELA_TEST_SPEECH)") {
+    const char* model = std::getenv("VELA_TEST_WHISPER_MODEL");
+    const char* speech = std::getenv("VELA_TEST_SPEECH");
+    if (!model || !speech || !fs::exists(model) || !fs::exists(speech))
+        SKIP("set VELA_TEST_WHISPER_MODEL (ggml-tiny.bin) and VELA_TEST_SPEECH (speech wav) to run; nothing is downloaded");
+    const ai::WhisperModel* tiny = ai::findWhisperModel("tiny");
+    REQUIRE(tiny);
+    if (int64_t(fs::file_size(model)) != tiny->size) SKIP("VELA_TEST_WHISPER_MODEL is not the catalog's ggml-tiny.bin");
+    Gui g;
+    AiPanel* ai = aiPanel(g);
+    auto* cap = g.w.findChild<QPushButton*>("aiCaptions");
+    REQUIRE(cap);
+    // Install the model by copying it into the (test) models folder.
+    const auto dir = workDir() / "models-real";
+    fs::create_directories(dir);
+    fs::copy_file(model, dir / tiny->fileName, fs::copy_options::overwrite_existing);
+    g.w.findChild<ModelManager*>()->setModelsDir(QString::fromStdString(pathToUtf8(dir)));
+    appendClip(g, QString::fromUtf8(speech));
+    REQUIRE(sequenceDuration(g.seq()) > 0);
+    REQUIRE(cap->isEnabled());
+    REQUIRE(ai->addCaptions("en"));
+    auto cues = captionsFromSequence(g.seq());
+    REQUIRE(!cues.empty());
+    std::string all;
+    for (const auto& c : cues) all += c.text + " ";
+    INFO(all);
+    if (fs::path(speech).filename() == "jfk.wav") CHECK(all.find("country") != std::string::npos);
+    CHECK(g.doc->undoLabel() == "Add Captions");
+    action(g.w, "Undo")->trigger();
+    CHECK(captionsFromSequence(g.seq()).empty());
+    // The same speech has no filler words: nothing is removed.
+    CHECK_FALSE(ai->removeFillers("en"));
+    CHECK(ai->logLines().last().startsWith("No filler words found"));
+}
+
+TEST_CASE("GUI: real model download over HTTPS (opt-in: VELA_TEST_MODEL_DOWNLOAD=1)") {
+    if (qgetenv("VELA_TEST_MODEL_DOWNLOAD") != "1") SKIP("set VELA_TEST_MODEL_DOWNLOAD=1 to download ggml-tiny.bin (75 MB)");
+    ModelManager mm;
+    const auto dir = workDir() / "models-https";
+    mm.setModelsDir(QString::fromStdString(pathToUtf8(dir)));
+    const ai::WhisperModel* tiny = ai::findWhisperModel("tiny");
+    REQUIRE(tiny);
+    QSignalSpy done(&mm, &ModelManager::finished);
+    QSignalSpy prog(&mm, &ModelManager::progress);
+    REQUIRE(mm.download(*tiny));
+    REQUIRE(done.wait(600000));
+    INFO(done.at(0).at(2).toString().toStdString());
+    CHECK(done.at(0).at(1).toBool());
+    CHECK(mm.isInstalled(*tiny));
+    CHECK(prog.count() > 1);
+    CHECK(mm.installedPath() == mm.pathFor(*tiny));
+    CHECK_FALSE(fs::exists(dir / (tiny->fileName + ".part")));
+}
+
+TEST_CASE("GUI: model download writes atomically and verifies SHA-256 (local file URL)") {
+    ModelManager mm;
+    const auto dir = workDir() / "models-dl";
+    mm.setModelsDir(QString::fromStdString(pathToUtf8(dir)));
+    const auto src = workDir() / "fake-model.bin";
+    QByteArray payload(200'000, 'v');
+    {
+        QFile f(QString::fromStdString(pathToUtf8(src)));
+        REQUIRE(f.open(QIODevice::WriteOnly));
+        f.write(payload);
+    }
+    ai::WhisperModel m;
+    m.id = "test";
+    m.fileName = "ggml-test.bin";
+    m.url = QUrl::fromLocalFile(QString::fromStdString(pathToUtf8(src))).toString().toStdString();
+    m.size = payload.size();
+    m.sha256 = QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex().toStdString();
+
+    QSignalSpy done(&mm, &ModelManager::finished);
+    REQUIRE(mm.download(m));
+    CHECK(mm.busy());
+    REQUIRE(done.wait(20000));
+    CHECK(done.at(0).at(1).toBool());
+    CHECK(mm.isInstalled(m));
+    CHECK_FALSE(fs::exists(dir / "ggml-test.bin.part"));
+
+    // A wrong checksum is rejected and leaves nothing behind.
+    REQUIRE(mm.remove(m));
+    m.sha256 = std::string(64, '0');
+    REQUIRE(mm.download(m));
+    REQUIRE(done.wait(20000));
+    CHECK_FALSE(done.at(1).at(1).toBool());
+    CHECK(done.at(1).at(2).toString().contains("Checksum"));
+    CHECK_FALSE(fs::exists(dir / "ggml-test.bin"));
+    CHECK_FALSE(fs::exists(dir / "ggml-test.bin.part"));
+}
 
 int main(int argc, char** argv) {
     if (!qEnvironmentVariableIsSet("QT_QPA_PLATFORM")) qputenv("QT_QPA_PLATFORM", "offscreen");

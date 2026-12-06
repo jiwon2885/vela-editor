@@ -64,6 +64,7 @@ private:
     QHash<ThumbKey, QImage> thumbs_;
     std::list<ThumbKey> lru_;  // front = most recent
     QSet<ThumbKey> pendingThumbs_;
+    QSet<ThumbKey> failedThumbs_;
     QHash<quint64, WaveformPtr> waves_;
     QSet<quint64> pendingWaves_;
     size_t maxBytes_;

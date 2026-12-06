@@ -1,4 +1,4 @@
-find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Multimedia)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Multimedia Network)
 qt_standard_project_setup()
 
 # All UI code lives in a static library so GUI end-to-end tests can drive the real
@@ -16,11 +16,14 @@ add_library(vela_ui STATIC
     MediaCache.cpp MediaCache.h
     EffectsBrowser.cpp EffectsBrowser.h
     ScopesWidget.cpp ScopesWidget.h
+    AiPanel.cpp AiPanel.h
+    ModelManager.cpp ModelManager.h
 )
 set_target_properties(vela_ui PROPERTIES AUTOMOC ON)
 target_include_directories(vela_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(vela_ui PUBLIC VELA_VERSION="${PROJECT_VERSION}")
-target_link_libraries(vela_ui PUBLIC vela_media vela_qtext vela_interchange Qt6::Widgets Qt6::Multimedia)
+# Qt Network (LGPL) is used only for user-initiated speech model downloads (ModelManager).
+target_link_libraries(vela_ui PUBLIC vela_media vela_qtext vela_interchange vela_ai Qt6::Widgets Qt6::Multimedia Qt6::Network)
 
 qt_add_executable(Vela WIN32 MACOSX_BUNDLE main.cpp)
 target_link_libraries(Vela PRIVATE vela_ui)

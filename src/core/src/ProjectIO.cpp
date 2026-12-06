@@ -2,6 +2,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <functional>
@@ -54,17 +56,25 @@ ClipKind kindFromName(const std::string& s) {
 }
 
 json rationalJson(const Rational& r) { return json::array({r.num, r.den}); }
-Rational rationalFrom(const json& j) { return {j.at(0).get<int64_t>(), j.at(1).get<int64_t>()}; }
+Rational rationalFrom(const json& j) {
+    Rational r{j.at(0).get<int64_t>(), j.at(1).get<int64_t>()};
+    if (r.den <= 0) throw std::runtime_error("invalid rational number");
+    return r;
+}
+
+// JSON has no NaN/inf (nlohmann writes null, which then fails to load): never store them.
+double fin(double v) { return std::isfinite(v) ? v : 0.0; }
 
 json keyframesJson(const std::vector<Keyframe>& keys) {
     json a = json::array();
-    for (const auto& k : keys) a.push_back({k.t, k.v, int(k.interp)});
+    for (const auto& k : keys) a.push_back({k.t, fin(k.v), int(k.interp)});
     return a;
 }
 
 std::vector<Keyframe> keyframesFrom(const json& a) {
     std::vector<Keyframe> keys;
-    for (const auto& k : a) keys.push_back({k.at(0).get<Ticks>(), k.at(1).get<double>(), Interp(k.at(2).get<int>())});
+    for (const auto& k : a) keys.push_back({k.at(0).get<Ticks>(), k.at(1).get<double>(), Interp(std::clamp(k.at(2).get<int>(), 0, 2))});
+    std::stable_sort(keys.begin(), keys.end(), [](const Keyframe& x, const Keyframe& y) { return x.t < y.t; });  // evaluation assumes order
     return keys;
 }
 
@@ -82,9 +92,9 @@ json clipJson(const Clip& c) {
     j["duration"] = c.duration;
     const auto& s = c.settings;
     if (!(s == ClipSettings{})) {
-        j["settings"] = {{"enabled", s.enabled},       {"video", s.videoEnabled}, {"audio", s.audioEnabled},
-                         {"volumeDb", s.volumeDb},     {"opacity", s.opacity},    {"scale", s.scale},
-                         {"positionX", s.positionX},   {"positionY", s.positionY}, {"rotation", s.rotationDeg},
+        j["settings"] = {{"enabled", s.enabled},       {"video", s.videoEnabled},      {"audio", s.audioEnabled},
+                         {"volumeDb", fin(s.volumeDb)}, {"opacity", fin(s.opacity)},    {"scale", fin(s.scale)},
+                         {"positionX", fin(s.positionX)}, {"positionY", fin(s.positionY)}, {"rotation", fin(s.rotationDeg)},
                          {"fadeIn", s.fadeIn},         {"fadeOut", s.fadeOut}};
         if (!s.keyframes.empty()) {
             json k = json::object();
@@ -99,7 +109,7 @@ json clipJson(const Clip& c) {
             if (!e.data.empty()) je["data"] = e.data;
             json params = json::object();
             for (const auto& [name, p] : e.params) {
-                json jp{{"value", p.value}};
+                json jp{{"value", fin(p.value)}};
                 if (!p.keys.empty()) jp["keys"] = keyframesJson(p.keys);
                 params[name] = std::move(jp);
             }

@@ -398,6 +398,13 @@ void Inspector::setProp(const PropRow& row, double uiValue) {
     if (!pc) return;
     const double v = uiValue / row.toUi;
     const Ticks t = localTime(*pc), tol = keyTolerance();
+    const auto existing = pc->clip->settings.keyframes.find(row.prop);
+    if (existing != pc->clip->settings.keyframes.end() && !existing->second.empty() && !playheadInside(*pc)) {
+        // Animated value with the playhead outside the clip: there is no frame to key.
+        emit statusMessage(tr("Move the playhead over the clip to change an animated value"));
+        refreshValues(true);
+        return;
+    }
     apply(row.label, [&](ClipSettings& s) {
         auto it = s.keyframes.find(row.prop);
         if (it != s.keyframes.end() && !it->second.empty()) setKey(it->second, t, v, tol);

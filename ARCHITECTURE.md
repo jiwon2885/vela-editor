@@ -10,7 +10,7 @@
 | Build | CMake 3.25+ presets, Ninja, vcpkg manifest pinned to a baseline | Reproducible builds; same commands locally and in CI | Conan (no advantage here) |
 | Serialization | nlohmann-json (MIT) | Simple, versioned project format | XML |
 | Tests | Catch2 v3 (BSL-1.0) + CTest | Lightweight; good CMake discovery | GoogleTest |
-| AI (Phase 3) | whisper.cpp (MIT), ONNX Runtime (MIT), loaded lazily | On-device, permissive licenses | Cloud APIs (privacy; only with user opt-in) |
+| AI (Phase 3) | `vela_ai`: plain DSP/image analysis + whisper.cpp 1.8.6 (MIT) for speech, libebur128 (MIT) for loudness; models downloaded on demand and loaded only per job | On-device, permissive licenses, no idle memory | Cloud APIs (privacy); ONNX Runtime (MIT, too heavy for the current features; revisit for vision models) |
 
 Technology validation (Phase 0) is recorded in TASKS.md T0-x with evidence. The engine runs on
 FFmpeg directly. MLT was evaluated on paper but not prototyped; see RESEARCH.md for the reasons.
@@ -21,8 +21,13 @@ FFmpeg directly. MLT was evaluated on paper but not prototyped; see RESEARCH.md 
 ┌───────────────────────────── src/app (Qt Widgets) ─────────────────────────────┐
 │ MainWindow  MediaBrowser  ViewerWidget  TimelineWidget  Inspector  ExportDialog │
 │ Document (project, selection, undo/redo, gestures)   PlaybackEngine (threads)  │
+│ AiPanel (AI jobs, worker thread)   ModelManager (Qt Network: downloads only)    │
 └───────────────────────────────┬─────────────────────────────────────────────────┘
                                 │ immutable Snapshot (shared_ptr<const>)
+┌───────────────────────────────▼──── src/ai (no Qt) ─────────────────────────────┐
+│ silence  scenes  loudness (libebur128)  highlights/reframe  speech (whisper.cpp)│
+│ filler words  NL commands (rules)    → results are ordinary Timeline edits      │
+└───────────────────────────────┬─────────────────────────────────────────────────┘
 ┌───────────────────────────────▼──── src/media (FFmpeg, no Qt) ─────────────────┐
 │ probeMedia  VideoDecoder  AudioDecoder   FrameRenderer  AudioMixer             │
 │ MediaWriter  exportSequence  encoder selection   TestMedia (frame-code media)  │
@@ -31,7 +36,7 @@ FFmpeg directly. MLT was evaluated on paper but not prototyped; see RESEARCH.md 
 │ Time (ticks, FrameRate, mulDiv)  Model (Project/Asset/Sequence/Clip)            │
 │ Timeline (magnetic edit engine, layout)  EditHistory  ProjectIO (JSON, atomic)  │
 └─────────────────────────────────────────────────────────────────────────────────┘
- src/cli: vela-cli (headless probe / generate / export / verify)
+ src/cli: vela-cli (headless probe / generate / export / verify / silence / scenes / loudness / transcribe)
 ```
 
 Planned modules (later phases) attach at these seams:
@@ -40,8 +45,40 @@ Planned modules (later phases) attach at these seams:
 - **Cache:** a frame and thumbnail cache service with a memory budget, owned by media.
 - **Platform layer:** `src/platform/{win,mac}` for hardware decode setup (D3D11VA / VideoToolbox),
   audio device quirks and file dialogs. Currently Qt and FFmpeg abstract all of these.
-- **AI engine:** `src/ai`, a separate library, loaded on demand. It outputs only ordinary timeline edits,
-  so its results are undoable.
+- **AI engine:** `src/ai` (`vela_ai`), see §8. It outputs only ordinary timeline edits, so its results
+  are undoable.
+
+## 8. AI module (`src/ai`, Phase 3)
+
+`vela_ai` is a static library with no Qt dependency (links `vela_media`, `vela_core`, `vela_interchange`,
+libebur128 and whisper.cpp). The editor works fully without it being used; nothing runs in the background.
+
+| Feature | Header | How it works | Edit it produces |
+|---|---|---|---|
+| Silence detection / Remove Silence | `Silence.h` | Timeline mix (AudioMixer, 16 kHz mono, streamed in 1 s chunks) → 20 ms RMS windows → runs below −40 dBFS for ≥ 0.6 s, minus 0.1 s padding per side (none at the timeline ends), snapped inward to frames | `removeRanges`: `Timeline::removeRange` from last to first, inside one `Document::edit` |
+| Scene cuts / Detect Scenes | `Scenes.h` | Sequential decode at 64×36; difference = ½(mean abs RGB diff + soft-binned luma histogram χ²); cut if ≥ 0.12, ≥ 3× the local median (±15 frames), persistent (frame i+1 also differs from i−1, rejects flashes), ≥ 0.5 s apart. Constant memory (3 frames) | `applySceneCuts`: `bladeClip` at the timeline times (retime-aware media→timeline mapping) |
+| Loudness / Normalize | `Loudness.h` | libebur128 integrated loudness (gated, BS.1770) of the 48 kHz mix (optionally only selected clips, others muted in a copy); gain = target − measured, reduced so the **sample** peak stays ≤ −1 dBFS (not an oversampled true peak) | `applyGainDb`: adds the gain to `volumeDb` and every volume keyframe |
+| Highlights / Create Short | `Highlights.h` | Fixed windows (5 s) scored 0.5·audio activity + 0.3·motion + 0.2·scene changes (FrameRenderer at 64×36, 4 fps); best windows up to the target, chronological. The source sequence is copied and everything else ripple-deleted, so effects/titles/retime carry over. Each primary video clip gets the fill scale for 1080×1920 and `positionX` keyframes from a motion centroid (frame differencing at 96×54, saliency fallback), zero-phase smoothed and speed-limited | A **new sequence** (fresh ids) added with `Document::addSequence` |
+| Speech → captions | `Transcribe.h` | whisper.cpp; audio as 16 kHz mono (AudioDecoder for files, AudioMixer for the timeline). The model is loaded at the start of a job and freed at its end (RAII); token timestamps grouped into words; progress, cancel (encoder-begin + abort callbacks), GPU→CPU fallback | `addCaptions` (Srt.h) on a new top lane |
+| Filler words | `Transcribe.h` | Conservative rules on the transcript words (en: um/uh/…; "like", "you know" only set off by commas; ko: 음/어 always, 그/저기/뭐/아 only with a pause mark or repeated); user reviews a checkbox list | `removeRanges` of the padded word ranges |
+| Natural-language commands | `Commands.h` | Local keyword + number/unit rules (Korean, English); no network, no ML | Dispatches to the features above, speed (`setSpeed`) and fades (audio fade + opacity keyframes) |
+
+**Threads.** The UI (`AiPanel`) runs analysis on a `std::thread` with a window-modal progress dialog
+(Cancel); the worker only reads an immutable `Snapshot`. Results are applied on the main thread. No
+`thread_local` objects own FFmpeg or whisper contexts (see BUGS.md, Windows loader lock).
+
+**Models.** `ai::whisperModels()` is the catalog (tiny/base/small multilingual, exact sizes and the SHA-256
+published by Hugging Face). `ModelManager` (app, Qt Network) downloads one only after the user confirms in a
+dialog, to `<AppData>/models/<file>.part`, checks size and SHA-256, then renames it into place. No automatic
+downloads, no telemetry; media never leaves the machine. Speech controls are disabled with the reason as a
+tooltip when no model is installed.
+
+**Sequences.** A project can hold several sequences (Create Short adds one). `Document` keeps one undo
+history per sequence id; `setActiveSequence` switches (View > Sequences, or the timeline toolbar combo).
+
+**Backends.** macOS: ggml Metal (vcpkg `metal` feature), CPU fallback if Metal cannot initialise. Windows:
+ggml CPU backend. The vcpkg ggml port disables AVX/AVX2/FMA (portable baseline), so recognition on x64 is
+slower than whisper.cpp's native builds (measured: tiny model, 11 s of speech in ~5 s on the dev PC).
 
 ## 3. Core model
 

@@ -421,6 +421,53 @@ TEST_CASE("transitions need handles on both sides") {
     CHECK(f.tl.find(f.A)->clip->transitionOut == 0);
 }
 
+TEST_CASE("transitions are revalidated after neighbouring edits") {
+    Fixture f;
+    REQUIRE(f.tl.setTransition(f.A, F(40)));
+    // Trimming A to 30 frames: the 40-frame transition no longer fits and is shortened.
+    REQUIRE(f.tl.rippleTrimEnd(f.A, F(-70)));
+    Ticks d = f.tl.find(f.A)->clip->transitionOut;
+    CHECK(d > 0);
+    CHECK(d <= F(30));
+    // Deleting B makes A's transition go to C, which has handles: it stays valid.
+    REQUIRE(f.tl.remove({f.B}));
+    f.tl.finish();
+    CHECK(f.tl.find(f.A)->clip->transitionOut == d);
+    // Removing the clip after A removes the transition entirely.
+    REQUIRE(f.tl.remove({f.C}));
+    CHECK(f.tl.find(f.A)->clip->transitionOut == 0);
+}
+
+TEST_CASE("blade keeps fades on the outer edges; join restores them") {
+    Fixture f;
+    ClipSettings s = f.tl.find(f.B)->clip->settings;
+    s.fadeIn = F(10);
+    s.fadeOut = F(10);
+    REQUIRE(f.tl.setClipSettings(f.B, s));
+    REQUIRE(f.tl.blade(F(125)));
+    const Clip& left = f.seq.primary[1];
+    const Clip& right = f.seq.primary[2];
+    CHECK(left.settings.fadeIn == F(10));
+    CHECK(left.settings.fadeOut == 0);
+    CHECK(right.settings.fadeIn == 0);
+    CHECK(right.settings.fadeOut == F(10));
+    REQUIRE(f.tl.joinThroughEdit(f.B));
+    CHECK(f.seq.primary[1].settings.fadeIn == F(10));
+    CHECK(f.seq.primary[1].settings.fadeOut == F(10));
+}
+
+TEST_CASE("editing a title keeps a caption-style name prefix") {
+    Fixture f;
+    Clip t = f.tl.makeTitle("Hello there", F(30));
+    t.name = "Caption: Hello there";
+    ObjectId id = t.id;
+    REQUIRE(f.tl.connect(t, F(10), 1));
+    TitleSettings s = f.tl.find(id)->clip->title;
+    s.text = "Changed";
+    REQUIRE(f.tl.setTitle(id, s));
+    CHECK(f.tl.find(id)->clip->name == "Caption: Changed");
+}
+
 TEST_CASE("keyframes interpolate linearly, hold and ease") {
     std::vector<Keyframe> k{{F(0), 0.0, Interp::Linear}, {F(10), 1.0, Interp::Hold}, {F(20), 0.0, Interp::Ease}, {F(30), 1.0}};
     CHECK(evalKeyframes(k, -F(5), 9) == 0.0);

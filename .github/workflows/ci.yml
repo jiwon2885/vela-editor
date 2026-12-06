@@ -84,6 +84,36 @@ jobs:
           $p = Start-Process "$bin/Vela.exe" -ArgumentList '--smoke-test','3000' -PassThru -Wait
           if ($p.ExitCode -ne 0) { Write-Error "GUI smoke test failed: $($p.ExitCode)"; exit 1 }
 
+      # Real speech recognition: whisper.cpp tiny model (75 MB, MIT weights) and the
+      # samples/jfk.wav clip from the whisper.cpp repository, cached between runs. The unit
+      # tests themselves never download anything; this step only sets the env vars.
+      - name: Cache speech test data
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/whisper-test
+          key: whisper-tiny-be07e048-jfk-v1.8.6
+
+      - name: Speech recognition test (whisper tiny + jfk.wav)
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $d = "$env:RUNNER_TEMP/whisper-test"
+          New-Item -ItemType Directory -Force $d | Out-Null
+          if (-not (Test-Path "$d/ggml-tiny.bin")) { curl.exe -sSfL --retry 3 -o "$d/ggml-tiny.bin" https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin }
+          if (-not (Test-Path "$d/jfk.wav")) { curl.exe -sSfL --retry 3 -o "$d/jfk.wav" https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.8.6/samples/jfk.wav }
+          $h = (Get-FileHash "$d/ggml-tiny.bin" -Algorithm SHA256).Hash.ToLower()
+          if ($h -ne 'be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21') { Write-Error "model checksum mismatch: $h"; exit 1 }
+          $env:VELA_TEST_WHISPER_MODEL = "$d/ggml-tiny.bin"
+          $env:VELA_TEST_SPEECH = "$d/jfk.wav"
+          $bin = "build/windows-release/bin"
+          & "$bin/vela_ai_tests.exe" "[whisper]"
+          if ($LASTEXITCODE) { exit 1 }
+          & "$bin/vela_gui_tests.exe" "GUI: Add Captions*"
+          if ($LASTEXITCODE) { exit 1 }
+          & "$bin/vela-cli.exe" transcribe "$d/jfk.wav" --model "$d/ggml-tiny.bin" --lang en
+          if ($LASTEXITCODE) { exit 1 }
+
       - uses: actions/upload-artifact@v4
         with:
           name: vela-windows-x64
@@ -154,6 +184,29 @@ jobs:
           "$B/vela-cli" new-project "$RUNNER_TEMP/t.vela" "$RUNNER_TEMP/t.mp4"
           "$B/vela-cli" export "$RUNNER_TEMP/t.vela" "$RUNNER_TEMP/out.mp4" --codec h264
           "$B/vela-cli" verify "$RUNNER_TEMP/out.mp4"
+
+      - name: Cache speech test data
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/whisper-test
+          key: whisper-tiny-be07e048-jfk-v1.8.6
+
+      # Informational until the Metal path is checked on a real Mac: hosted runners have
+      # no usable GPU (whisper falls back to the CPU when Metal cannot initialise).
+      - name: Speech recognition test (whisper tiny + jfk.wav, informational)
+        continue-on-error: true
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          D="$RUNNER_TEMP/whisper-test"
+          mkdir -p "$D"
+          [ -f "$D/ggml-tiny.bin" ] || curl -sSfL --retry 3 -o "$D/ggml-tiny.bin" https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin
+          [ -f "$D/jfk.wav" ] || curl -sSfL --retry 3 -o "$D/jfk.wav" https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.8.6/samples/jfk.wav
+          echo "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21  $D/ggml-tiny.bin" | shasum -a 256 -c
+          export VELA_TEST_WHISPER_MODEL="$D/ggml-tiny.bin" VELA_TEST_SPEECH="$D/jfk.wav"
+          B=build/macos-arm64/bin
+          "$B/vela_ai_tests" "[whisper]"
+          "$B/vela-cli" transcribe "$D/jfk.wav" --model "$D/ggml-tiny.bin" --lang en
 
       - name: Package .app and .dmg
         run: ./scripts/package-macos.sh build/macos-arm64

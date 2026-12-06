@@ -185,7 +185,7 @@ private:
         }
         for (size_t i = 0; i < items.size(); ++i) {
             auto node = writeClip(spine, items[i], offs[i], starts[i], durs[i], /*lane=*/0);
-            if (primary) primaryNodes_.push_back({&items[i], node, offs[i] - origin});
+            if (primary) primaryNodes_.push_back({&items[i], node, offs[i] - origin, starts[i]});
             if (i + 1 < items.size() && items[i].transitionOut > 0) {
                 Ticks d = items[i].transitionOut;
                 auto t = spine.append_child("transition");
@@ -223,10 +223,15 @@ private:
         }
         if (lane != 0) n.append_attribute("lane") = lane;
         n.append_attribute("offset") = fcpTime(offset).c_str();
+        // FCPXML local time == asset time. A clip whose local time is offset from media time
+        // (imported asset origins, retiming) is written in media time; its connected
+        // children's offsets move by the same amount so their positions are unchanged.
+        Ticks childShift = 0;
         if (c.isRetimed()) {
-            // Retiming needs <timeMap>; not exported yet: write the media range at 100 %.
-            warnOnce("Speed changes are not exported (clips are written at 100 %).");
-            start = c.mediaSpan().start;
+            if (c.speed.num != c.speed.den) warnOnce("Speed changes are not exported (clips are written at 100 %).");
+            Ticks mediaStart = c.speed.num < 0 ? c.mediaSpan().start : c.mediaTime(c.start);
+            childShift = mediaStart - start;
+            start = mediaStart;
         }
         n.append_attribute("start") = fcpTime(start).c_str();
         n.append_attribute("duration") = fcpTime(dur).c_str();
@@ -251,7 +256,7 @@ private:
         if (!s.keyframes.empty()) warnOnce("Keyframe animation is not exported yet (static values only).");
         if (!c.effects.empty()) warnOnce("Vela effects have no FCP equivalent and are not exported.");
         if (s.fadeIn > 0 || s.fadeOut > 0) warnOnce("Audio fades are not exported yet.");
-        for (const auto& a : c.anchored) writeClip(n, a, a.offset, a.start, a.duration, a.lane);
+        for (const auto& a : c.anchored) writeClip(n, a, a.offset + childShift, a.start, a.duration, a.lane);
         return n;
     }
 
@@ -276,13 +281,19 @@ private:
     void writeMarkers() {
         for (const auto& m : seq_.markers) {
             // Markers live in the primary clip covering them, in that clip's local time.
+            // Choose the clip covering the marker in *Vela* positions (no transition overlap).
             const PrimaryNode* host = nullptr;
-            for (const auto& pn : primaryNodes_)
-                if (pn.pos <= m.time) host = &pn;
+            Ticks vpos = 0;
+            for (const auto& pn : primaryNodes_) {
+                if (vpos <= m.time) host = &pn;
+                vpos += pn.clip->duration;
+            }
             if (!host) continue;
             pugi::xml_node hostNode = host->node;  // handle copy (xml_node is a cheap reference type)
             auto mk = hostNode.append_child("marker");
-            mk.append_attribute("start") = fcpTime(host->clip->start + (m.time - host->pos)).c_str();
+            // Written element coordinates: local start at the written offset (a transition may
+            // have moved both the offset and the start earlier by the same amount).
+            mk.append_attribute("start") = fcpTime(host->writtenStart + (m.time - host->pos)).c_str();
             mk.append_attribute("duration") = fcpTime(seq_.format.frameRate.frameDuration()).c_str();
             mk.append_attribute("value") = m.name.c_str();
         }
@@ -291,7 +302,8 @@ private:
     struct PrimaryNode {
         const Clip* clip;
         pugi::xml_node node;
-        Ticks pos;
+        Ticks pos;           // written offset (sequence time)
+        Ticks writtenStart;  // written local start
     };
     const Project& proj_;
     const Sequence& seq_;
@@ -350,7 +362,8 @@ public:
                     seq.markers.push_back({proj_.allocateId(), pc.range.start + (local - pc.clip->start), name});
         std::sort(seq.markers.begin(), seq.markers.end(), [](const Marker& a, const Marker& b) { return a.time < b.time; });
         proj_.sequences.push_back(std::move(seq));
-        proj_.name = seq_->name;
+        proj_.name = proj_.sequences.back().name;
+        seq_ = &proj_.sequences.back();
         return true;
     }
 
@@ -403,6 +416,7 @@ private:
         a.info.hasVideo = n.attribute("hasVideo").as_int() != 0;
         a.info.hasAudio = n.attribute("hasAudio").as_int() != 0;
         a.info.duration = time(n, "duration");
+        assetStart_[n.attribute("id").as_string()] = time(n, "start");  // e.g. camera timecode origin
         a.info.isStill = a.info.hasVideo && a.info.duration == 0;
         if (auto it = formats_.find(n.attribute("format").as_string()); it != formats_.end()) {
             a.info.width = it->second.width;
@@ -477,6 +491,11 @@ private:
         if (name == "asset-clip" || name == "video" || name == "audio") {
             c.kind = ClipKind::Media;
             if (!bindAsset(c, n.attribute("ref").as_string())) return false;
+            const Ticks origin = assetStart_[n.attribute("ref").as_string()];
+            if (origin != 0) {  // asset time -> media-relative time; anchors stay in the same local frame
+                c.retimeAnchor = c.start;
+                c.mediaAnchor = c.start - origin;
+            }
             std::string en = n.attribute("srcEnable").as_string("all");
             if (en == "audio" || name == "audio") c.settings.videoEnabled = false;
             if (en == "video" || name == "video") c.settings.audioEnabled = false;
@@ -497,7 +516,7 @@ private:
             } else {
                 c.kind = ClipKind::Media;
                 c.retimeAnchor = time(inner, "offset");
-                c.mediaAnchor = time(inner, "start");
+                c.mediaAnchor = time(inner, "start") - assetStart_[inner.attribute("ref").as_string()];
                 if (std::string(inner.name()) == "video") c.settings.audioEnabled = hasAudioChild(n);
             }
             if (name == "sync-clip") warn("Synchronized clips are imported from their first media element only");
@@ -611,7 +630,8 @@ private:
         if (auto b = n.child("adjust-blend")) s.opacity = b.attribute("amount").as_double(1.0);
         if (auto v = n.child("adjust-volume")) {
             std::string amount = v.attribute("amount").as_string("0dB");
-            s.volumeDb = std::atof(amount.c_str());
+            double db = std::atof(amount.c_str());
+            s.volumeDb = std::isfinite(db) ? std::clamp(db, -96.0, 24.0) : -96.0;  // "-inf dB" etc.
         }
     }
 
@@ -620,6 +640,7 @@ private:
     Sequence* seq_ = nullptr;
     std::map<std::string, VideoFormat> formats_;
     std::map<std::string, ObjectId> assets_;
+    std::map<std::string, Ticks> assetStart_;
     std::map<std::string, std::string> effects_;
     std::vector<std::tuple<ObjectId, Ticks, std::string>> markers_;
     std::set<std::string> warned_;

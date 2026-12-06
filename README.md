@@ -24,6 +24,29 @@ workflow and contains no Apple code or design assets. "Final Cut Pro" is a trade
 - **Export:** H.264/HEVC through platform encoders (VideoToolbox, NVENC, Media Foundation),
   ProRes 422/HQ and MPEG-4, with progress, time remaining and cancel.
 
+## AI features (on-device)
+The **AI** menu and the **AI** tab next to the Effects browser. Everything runs on this computer, media never
+leaves it, and every result is an ordinary edit you can inspect and undo (one undo step per command).
+The editor works fully without any of it.
+- **Remove Silence:** finds stretches below −40 dBFS for at least 0.6 s (adjustable), keeps 0.1 s at each
+  side, shows "N ranges, X s" and ripple-deletes them.
+- **Split Clip at Scene Changes:** blades the selected clip at detected cuts.
+- **Measure / Normalize Loudness:** EBU R128 integrated loudness (libebur128); normalizes to −14, −16 or
+  −23 LUFS with the sample peak kept at or below −1 dBFS.
+- **Create Short:** picks the liveliest parts (speech, motion, scene changes) into a new 1080×1920 sequence
+  with automatic horizontal reframing (position keyframes). Switch sequences in View > Sequences.
+- **Captions from speech** and **Remove Filler Words** (whisper.cpp): need a speech model. Models (tiny 75 MB,
+  base 142 MB, small 466 MB; MIT) are downloaded only when you click Download, verified by SHA-256, loaded only
+  while a job runs and freed afterwards. Filler words are listed with checkboxes before anything is cut.
+- **Command line:** type Korean or English, e.g. "무음 제거", "자막 만들어줘", "음량 맞춰줘 -16", "쇼츠 30초",
+  "1.5배속", "fade in 1s". Parsed locally by rules (no network, no language model).
+- CLI: `vela-cli silence|scenes|loudness|transcribe …` (see `vela-cli` without arguments).
+
+Verified by automated tests (TEST_PLAN.md §1) on Windows; real transcription verified with the tiny model and
+jfk.wav (CPU). Not yet verified: the Metal backend on a real Mac, accuracy on long or Korean speech, and
+speed with the base/small models. On x64 the vcpkg build of ggml has no AVX, so recognition is slower than
+native whisper.cpp builds.
+
 ## Keyboard
 | Key | Action | Key | Action |
 |---|---|---|---|

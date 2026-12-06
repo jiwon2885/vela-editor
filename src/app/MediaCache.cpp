@@ -61,6 +61,7 @@ void MediaCache::clear() {
     thumbs_.clear();
     lru_.clear();
     pendingThumbs_.clear();
+    failedThumbs_.clear();
     waves_.clear();
     pendingWaves_.clear();
     bytes_ = 0;
@@ -98,7 +99,7 @@ QImage MediaCache::thumbnail(const Asset& asset, Ticks t, int h) {
         if (pos != lru_.end()) lru_.splice(lru_.begin(), lru_, pos);
         return *it;
     }
-    if (pendingThumbs_.contains(key)) return {};
+    if (pendingThumbs_.contains(key) || failedThumbs_.contains(key)) return {};
     pendingThumbs_.insert(key);
     QPointer<MediaCache> self(this);
     std::string path = asset.path;
@@ -122,7 +123,11 @@ QImage MediaCache::thumbnail(const Asset& asset, Ticks t, int h) {
                     std::lock_guard l(self->mutex_);
                     if (epoch != self->epoch_) return;
                     self->pendingThumbs_.remove(key);
-                    if (!result.isNull()) self->insertThumb(key, result);
+                    if (result.isNull()) {
+                        self->failedThumbs_.insert(key);  // do not retry on every repaint
+                        return;
+                    }
+                    self->insertThumb(key, result);
                 }
                 emit self->updated();
             },

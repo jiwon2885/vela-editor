@@ -22,6 +22,16 @@
       "features": [ "nvcodec" ],
       "platform": "windows & x64"
     },
+    "libebur128",
+    {
+      "name": "whisper-cpp",
+      "platform": "!osx"
+    },
+    {
+      "name": "whisper-cpp",
+      "features": [ "metal" ],
+      "platform": "osx"
+    },
     "nlohmann-json",
     "pugixml",
     "catch2"

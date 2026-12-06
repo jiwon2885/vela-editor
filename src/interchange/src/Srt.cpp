@@ -13,10 +13,16 @@ namespace {
 
 // "00:01:02,345" -> ticks. Hours may exceed 2 digits.
 bool parseStamp(const std::string& s, Ticks& out) {
-    long long h = 0, m = 0, sec = 0, ms = 0;
+    long long h = 0, m = 0, sec = 0;
     char sep = 0;
-    if (std::sscanf(s.c_str(), "%lld:%lld:%lld%c%lld", &h, &m, &sec, &sep, &ms) != 5) return false;
-    if ((sep != ',' && sep != '.') || m > 59 || sec > 59 || ms > 999 || h < 0) return false;
+    int used = 0;
+    if (std::sscanf(s.c_str(), "%lld:%lld:%lld%c%n", &h, &m, &sec, &sep, &used) != 4) return false;
+    if ((sep != ',' && sep != '.') || h < 0 || h > 999999 || m < 0 || m > 59 || sec < 0 || sec > 59) return false;
+    // Fraction: scale by digit count ("5" = 500 ms, "05" = 50 ms, "005" = 5 ms).
+    std::string frac = s.substr(size_t(used));
+    if (frac.empty() || frac.size() > 3 || frac.find_first_not_of("0123456789") != std::string::npos) return false;
+    long long ms = std::stoll(frac);
+    for (size_t i = frac.size(); i < 3; ++i) ms *= 10;
     out = (((h * 60 + m) * 60 + sec) * 1000 + ms) * (kTicksPerSecond / 1000);
     return true;
 }

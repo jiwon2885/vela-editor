@@ -9,6 +9,8 @@ class QAction;
 class QSplitter;
 class QComboBox;
 class QToolButton;
+class QTabWidget;
+class QMenu;
 
 namespace vela {
 
@@ -20,6 +22,8 @@ class Inspector;
 class MediaCache;
 class EffectsBrowser;
 class ScopesWidget;
+class AiPanel;
+class ModelManager;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -77,6 +81,11 @@ private:
     void addTitle();
     void fadeAudio();
     std::vector<ObjectId> commandTargets() const;  // selection, else the clip under the playhead
+    // Multiple sequences (Create Short adds one): switcher in the timeline toolbar and View menu.
+    void rebuildSequenceUi();
+    void switchSequence(int index);
+    void deleteSequence();
+    void showAiPanel();
 
     Document* doc_;
     PlaybackEngine* playback_;
@@ -86,6 +95,11 @@ private:
     Inspector* inspector_;
     EffectsBrowser* effects_ = nullptr;
     ScopesWidget* scopes_ = nullptr;
+    AiPanel* ai_ = nullptr;
+    ModelManager* models_ = nullptr;
+    QTabWidget* leftTabs_ = nullptr;
+    QComboBox* sequenceCombo_ = nullptr;
+    QMenu* sequencesMenu_ = nullptr;
     QAction* scopesAct_ = nullptr;
     MediaCache* cache_;
     QSplitter* vsplit_ = nullptr;

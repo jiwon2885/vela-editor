@@ -1,10 +1,12 @@
 #include "MainWindow.h"
 
+#include "AiPanel.h"
 #include "EffectsBrowser.h"
 #include "ExportDialog.h"
 #include "Inspector.h"
 #include "MediaBrowser.h"
 #include "MediaCache.h"
+#include "ModelManager.h"
 #include "Playback.h"
 #include "ScopesWidget.h"
 #include "Theme.h"
@@ -124,6 +126,8 @@ void MainWindow::buildUi() {
     browser_ = new MediaBrowser(doc_);
     inspector_ = new Inspector(doc_);
     effects_ = new EffectsBrowser(doc_, [this] { return sourceAsset_ ? timelinePos_ : editTime(); });
+    models_ = new ModelManager(this);
+    ai_ = new AiPanel(doc_, models_, [this] { return sourceAsset_ ? timelinePos_ : editTime(); });
     scopes_ = new ScopesWidget;
     scopes_->hide();  // View > Video Scopes
     viewer_ = new ViewerWidget;
@@ -176,10 +180,12 @@ void MainWindow::buildUi() {
 
     // Left: media browser and effects browser as tabs. Centre: optional scopes + viewer.
     auto* leftTabs = new QTabWidget;
+    leftTabs_ = leftTabs;
     leftTabs->setObjectName("browserTabs");
     leftTabs->setDocumentMode(true);
     leftTabs->addTab(browser_, tr("Media"));
     leftTabs->addTab(effects_, tr("Effects"));
+    leftTabs->addTab(ai_, tr("AI"));
     auto* centre = new QSplitter(Qt::Horizontal);
     centre->addWidget(scopes_);
     centre->addWidget(viewerPanel);
@@ -222,6 +228,7 @@ void MainWindow::buildUi() {
     auto showStatus = [this](const QString& m) { statusBar()->showMessage(m, 4000); };
     connect(inspector_, &Inspector::statusMessage, this, showStatus);
     connect(effects_, &EffectsBrowser::statusMessage, this, showStatus);
+    connect(ai_, &AiPanel::statusMessage, this, showStatus);
     statusBar()->showMessage(tr("Ready"));
 }
 
@@ -400,6 +407,31 @@ void MainWindow::buildActions() {
         (t == EditTool::Select ? selectToolAct_ : t == EditTool::Trim ? trimToolAct_ : t == EditTool::Blade ? bladeToolAct_ : rangeToolAct_)->setChecked(true);
     });
 
+    view->addSeparator();
+    sequencesMenu_ = view->addMenu(tr("Sequences"));
+
+    // AI: on-device assistants. Each item runs the same code as the AI panel's buttons.
+    QMenu* aiMenu = menuBar()->addMenu(tr("A&I"));
+    aiMenu->setToolTipsVisible(true);
+    add(aiMenu, tr("Remove Silence…"), QKeySequence(), [this] { ai_->removeSilence(); });
+    add(aiMenu, tr("Split Clip at Scene Changes"), QKeySequence(), [this] { ai_->detectScenes(); });
+    add(aiMenu, tr("Measure Loudness"), QKeySequence(), [this] { ai_->measureLoudness(); });
+    add(aiMenu, tr("Normalize Loudness"), QKeySequence(), [this] { ai_->normalizeLoudness(); });
+    add(aiMenu, tr("Create Short…"), QKeySequence(), [this] { ai_->createShort(); });
+    aiMenu->addSeparator();
+    QAction* capAct = add(aiMenu, tr("Add Captions from Speech"), QKeySequence(), [this] { ai_->addCaptions(); });
+    QAction* fillAct = add(aiMenu, tr("Remove Filler Words…"), QKeySequence(), [this] { ai_->removeFillers(); });
+    aiMenu->addSeparator();
+    add(aiMenu, tr("Show AI Panel"), QKeySequence(), [this] { showAiPanel(); });
+    connect(aiMenu, &QMenu::aboutToShow, this, [this, capAct, fillAct] {
+        QString why;
+        const bool ok = ai_->speechReady(&why);
+        for (QAction* a : {capAct, fillAct}) {
+            a->setEnabled(ok);
+            a->setToolTip(why);
+        }
+    });
+
     QMenu* help = menuBar()->addMenu(tr("&Help"));
     add(help, tr("About Vela"), QKeySequence(), [this] {
         QMessageBox::about(this, tr("About Vela"),
@@ -422,6 +454,64 @@ void MainWindow::buildActions() {
     connect(zo, &QAction::triggered, timeline_, &TimelineWidget::zoomOut);
     QAction* zf = tbar->addAction(tr("Fit"));
     connect(zf, &QAction::triggered, timeline_, &TimelineWidget::zoomToFit);
+    tbar->addSeparator();
+    sequenceCombo_ = new QComboBox;
+    sequenceCombo_->setObjectName("sequenceCombo");
+    sequenceCombo_->setToolTip(tr("Sequence shown in the timeline"));
+    sequenceCombo_->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    tbar->addWidget(sequenceCombo_);
+    connect(sequenceCombo_, &QComboBox::activated, this, [this](int i) { switchSequence(i); });
+    connect(doc_, &Document::sequencesChanged, this, [this] {
+        rebuildSequenceUi();
+        playback_->seek(0);
+        timeline_->zoomToFit();
+    });
+    connect(ai_, &AiPanel::sequenceAdded, this, [this] { statusBar()->showMessage(tr("New sequence added"), 4000); });
+    rebuildSequenceUi();
+}
+
+void MainWindow::rebuildSequenceUi() {
+    const auto& seqs = doc_->project().sequences;
+    const int cur = int(doc_->sequenceIndex());
+    sequenceCombo_->blockSignals(true);
+    sequenceCombo_->clear();
+    for (const auto& s : seqs)
+        sequenceCombo_->addItem(QString("%1  (%2×%3)").arg(QString::fromStdString(s.name)).arg(s.format.width).arg(s.format.height));
+    sequenceCombo_->setCurrentIndex(cur);
+    sequenceCombo_->blockSignals(false);
+    sequenceCombo_->setVisible(seqs.size() > 1);
+    sequencesMenu_->clear();
+    for (int i = 0; i < int(seqs.size()); ++i) {
+        QAction* a = sequencesMenu_->addAction(QString::fromStdString(seqs[size_t(i)].name));
+        a->setCheckable(true);
+        a->setChecked(i == cur);
+        connect(a, &QAction::triggered, this, [this, i] { switchSequence(i); });
+    }
+    sequencesMenu_->addSeparator();
+    QAction* del = sequencesMenu_->addAction(tr("Delete Current Sequence…"));
+    del->setEnabled(seqs.size() > 1);
+    connect(del, &QAction::triggered, this, &MainWindow::deleteSequence);
+}
+
+void MainWindow::switchSequence(int index) {
+    if (index < 0 || size_t(index) == doc_->sequenceIndex()) return;
+    if (sourceAsset_) showTimeline();
+    playback_->pause();
+    doc_->setActiveSequence(size_t(index));
+}
+
+void MainWindow::deleteSequence() {
+    if (doc_->project().sequences.size() < 2) return;
+    const QString name = QString::fromStdString(doc_->sequence().name);
+    if (QMessageBox::question(this, tr("Delete Sequence"),
+                              tr("Delete the sequence \"%1\"? This cannot be undone.").arg(name)) != QMessageBox::Yes)
+        return;
+    playback_->pause();
+    doc_->removeSequence(doc_->sequenceIndex());
+}
+
+void MainWindow::showAiPanel() {
+    leftTabs_->setCurrentWidget(ai_);
 }
 
 // ---------------------------------------------------------------------------------

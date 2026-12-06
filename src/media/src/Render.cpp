@@ -400,7 +400,9 @@ void AudioMixer::readClip(const Asset& asset, const Clip& c, Ticks local0, int n
         for (auto& e : pool_)
             if (e.decoder.get() == dec) e.nextSample = a + span;
     }
-    const double startPos = double(mulDivRound(m0, rate_, kTicksPerSecond) - a);
+    // Fractional start phase: rounding m0 to whole samples here would add a phase jump at
+    // every mix() call (export calls once per frame: an audible zipper on retimed audio).
+    const double startPos = double(m0) * rate_ / double(kTicksPerSecond) - double(a);
     for (int i = 0; i < n; ++i) {
         double pos = std::clamp(startPos + i * speed, 0.0, double(span - 1));
         int i0 = int(pos), i1 = std::min(i0 + 1, span - 1);
@@ -418,13 +420,15 @@ void AudioMixer::mix(const Project& project, const Sequence& seq, int64_t startS
     const int64_t endSample = startSample + frames;
     auto toSample = [&](Ticks t) { return mulDivRound(t, rate_, kTicksPerSecond); };
 
+    struct Fade {
+        int64_t begin = 0, end = 0;  // timeline samples
+        bool active = false;
+    };
     struct Span {
         const Clip* clip;
-        Ticks clipPos;        // timeline position of the clip's first frame
-        int64_t from, to;     // timeline samples to render
-        double xfadeIn = -1;  // transition: incoming (sin) / outgoing (cos) crossfade regions
-        int64_t xBegin = 0, xEnd = 0;
-        bool outgoing = false;
+        Ticks clipPos;     // timeline position of the clip's first frame
+        int64_t from, to;  // timeline samples to render
+        Fade xin, xout;    // equal-power crossfades: incoming (sin) at the head, outgoing (cos) at the tail
     };
     std::vector<Span> spans;
     for (const auto& pc : layoutSequence(seq)) {
@@ -448,16 +452,10 @@ void AudioMixer::mix(const Project& project, const Sequence& seq, int64_t startS
             for (auto& s : spans) {
                 if (s.clip == a) {
                     s.to = std::min(xe, endSample);
-                    s.outgoing = true;
-                    s.xBegin = xb;
-                    s.xEnd = xe;
-                    s.xfadeIn = 0;
+                    s.xout = {xb, xe, true};
                 } else if (s.clip == b) {
                     s.from = std::max(xb, startSample);
-                    s.outgoing = false;
-                    s.xBegin = xb;
-                    s.xEnd = xe;
-                    s.xfadeIn = 1;
+                    s.xin = {xb, xe, true};
                 }
             }
         }
@@ -483,12 +481,16 @@ void AudioMixer::mix(const Project& project, const Sequence& seq, int64_t startS
                 g = float(std::pow(10.0, c.settings.animated(prop::kVolumeDb, c.settings.volumeDb, local) / 20.0));
             }
             constexpr double kHalfPi = std::numbers::pi / 2;
-            if (fadeIn > 0 && ts - clipStart < fadeIn) g *= float(std::sin(kHalfPi * double(ts - clipStart) / double(fadeIn)));
+            // Fades apply inside the clip only (transition pre-roll/post-roll is governed by
+            // the crossfade); clamping avoids negative, phase-inverted gains there.
+            if (fadeIn > 0 && ts - clipStart < fadeIn)
+                g *= float(std::sin(kHalfPi * std::clamp(double(ts - clipStart) / double(fadeIn), 0.0, 1.0)));
             if (fadeOut > 0 && clipEnd - ts < fadeOut)
-                g *= float(std::sin(kHalfPi * std::max(0.0, double(clipEnd - ts)) / double(fadeOut)));
-            if (s.xfadeIn >= 0 && ts >= s.xBegin && ts < s.xEnd) {
-                double p = double(ts - s.xBegin) / double(std::max<int64_t>(1, s.xEnd - s.xBegin));
-                g *= float(s.outgoing ? std::cos(kHalfPi * p) : std::sin(kHalfPi * p));
+                g *= float(std::sin(kHalfPi * std::clamp(double(clipEnd - ts) / double(fadeOut), 0.0, 1.0)));
+            for (const Fade* fd : {&s.xin, &s.xout}) {
+                if (!fd->active || ts < fd->begin || ts >= fd->end) continue;
+                double p = double(ts - fd->begin) / double(std::max<int64_t>(1, fd->end - fd->begin));
+                g *= float(fd == &s.xout ? std::cos(kHalfPi * p) : std::sin(kHalfPi * p));
             }
             for (int ch = 0; ch < ch_; ++ch) dst[size_t(i) * size_t(ch_) + size_t(ch)] += scratch_[size_t(i) * size_t(ch_) + size_t(ch)] * g;
         }
