@@ -58,12 +58,18 @@ FrameRate snapFrameRate(AVRational r) {
                                         {48000, 1001}, {48, 1},   {50, 1},          {60000, 1001}, {60, 1},
                                         {120000, 1001}, {120, 1}, {15, 1},          {12, 1},       {100, 1},
                                         {90, 1},       {240, 1},  {10, 1}};
+    // Nearest standard rate within 0.03% (30 vs 29.97 differ by 0.1%, so they never collide).
     double v = double(r.num) / double(r.den);
+    const Rational* best = nullptr;
+    double bestErr = 0.0003;
     for (const auto& s : standard) {
-        double sv = s.toDouble();
-        if (std::abs(v - sv) / sv < 0.002) return FrameRate(s);
+        double err = std::abs(v - s.toDouble()) / s.toDouble();
+        if (err < bestErr) {
+            bestErr = err;
+            best = &s;
+        }
     }
-    return FrameRate(Rational(r.num, r.den).reduced());
+    return best ? FrameRate(*best) : FrameRate(Rational(r.num, r.den).reduced());
 }
 
 struct FormatHolder {
