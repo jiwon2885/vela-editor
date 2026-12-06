@@ -27,5 +27,14 @@ Nothing here is estimated.
 - Memory: Windows `Get-Process Vela | Select WorkingSet64,PrivateMemorySize64` sampled every 60 s
   during the TEST_PLAN §5 loop.
 
+## First CI observations (not benchmarks)
+Run 47683234307. Hosted VM runners, 640×360 30 fps generated clip, 60 frames, ela-cli export. These show only that
+export works, not production speed:
+| Runner | Encoder | Frames/s |
+|---|---|---|
+| GHA-MAC (M1 VM) | h264_videotoolbox | 177 |
+| GitHub windows-2025 | mpeg4 | 323 |
+Whole test suite (53 tests): 2.9 s (Windows), 2.7 s (macOS).
+
 ## Optimization log
 (no optimizations yet; baseline measurements come first, see TASKS.md T1-PERF)

@@ -143,6 +143,7 @@ AVCodecContext* openVideoEncoder(const std::string& name, const WriterParams& p,
     } else if (isProRes(p.codec)) {
         ctx->profile = p.codec == VideoCodec::ProRes422HQ ? AV_PROFILE_PRORES_HQ : AV_PROFILE_PRORES_STANDARD;
         if (name == "prores_ks") av_dict_set(&opts, "vendor", "apl0", 0);
+        if (name == "prores_videotoolbox") av_dict_set(&opts, "allow_sw", "1", 0);  // VMs lack the HW encoder
     } else if (p.codec == VideoCodec::FFV1) {
         ctx->level = 3;
         ctx->gop_size = 1;
