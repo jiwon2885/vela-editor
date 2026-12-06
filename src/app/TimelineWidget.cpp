@@ -112,7 +112,16 @@ std::optional<TimelineWidget::Hit> TimelineWidget::hitTest(QPointF p) const {
     // Connected clips are drawn on top: test them first.
     std::stable_sort(placed.begin(), placed.end(), [](const auto& a, const auto& b) { return a.depth > b.depth; });
     for (const auto& pc : placed) {
-        if (pc.clip->isStoryline()) continue;
+        if (pc.clip->isStoryline()) {
+            QRectF r = clipRect(pc);
+            if (QRectF(r.left(), r.top() - 4, r.width(), 6).contains(p)) {
+                Hit h;
+                h.id = pc.clip->id;
+                h.placed = pc;
+                return h;
+            }
+            continue;
+        }
         QRectF r = clipRect(pc);
         if (!r.adjusted(-kEdgePx / 2.0, 0, kEdgePx / 2.0, 0).contains(p)) continue;
         Hit h;
@@ -266,6 +275,16 @@ void TimelineWidget::paintEvent(QPaintEvent*) {
     // Clips
     auto placed = layoutSequence(seq);
     const auto& sel = doc_->selection();
+    // Connected storylines: a frame around their clips (selectable by its top edge).
+    for (const auto& pc : placed) {
+        if (!pc.clip->isStoryline()) continue;
+        QRectF r = clipRect(pc).adjusted(-2, -3, 2, 2);
+        bool selected = sel.count(pc.clip->id) > 0;
+        p.setPen(QPen(selected ? theme::selection() : QColor(120, 120, 130), selected ? 2.0 : 1.0));
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(r);
+        p.fillRect(QRectF(r.left(), r.top(), r.width(), 3), selected ? theme::selection() : QColor(120, 120, 130));
+    }
     for (const auto& pc : placed) {
         if (pc.clip->isStoryline()) continue;
         QRectF r = clipRect(pc);
@@ -274,7 +293,7 @@ void TimelineWidget::paintEvent(QPaintEvent*) {
         const Asset* a = doc_->project().findAsset(c.assetId);
         QColor fill = theme::clipVideo();
         if (c.isGap()) fill = theme::clipGap();
-        else if (a && !a->info.hasVideo) fill = theme::clipAudio();
+        else if (a && (!a->info.hasVideo || !c.settings.videoEnabled)) fill = theme::clipAudio();
         if (a && !a->online) fill = theme::clipOffline();
         if (!c.settings.enabled) fill = fill.darker(170);
         // Connection stem for connected clips.

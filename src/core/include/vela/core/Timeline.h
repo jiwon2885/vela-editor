@@ -93,6 +93,18 @@ public:
     // Move a connected clip to absolute time / lane; re-anchors to the primary item under it.
     EditResult moveConnected(ObjectId id, Ticks newStart, int lane);
     EditResult setClipSettings(ObjectId id, const ClipSettings& s);
+
+    // ---- storylines and audio (§1.4, §3.1) ---------------------------------------
+    // Groups connected clips into one connected storyline (gaps fill the holes).
+    EditResult createStoryline(const std::vector<ObjectId>& connectedIds);
+    // Replaces a connected storyline by its clips, each connected at its current time.
+    EditResult breakApartStoryline(ObjectId storylineId);
+    // Option-Cmd-Up: primary clips become connected clips over gaps (no ripple).
+    EditResult liftFromStoryline(const std::vector<ObjectId>& primaryIds);
+    // Option-Cmd-Down: a connected clip overwrites the primary storyline at its position.
+    EditResult overwriteToPrimary(ObjectId connectedId);
+    // Splits a clip's audio into its own connected clip below (enables J/L split edits).
+    EditResult detachAudio(ObjectId id);
     EditResult duplicateAfter(ObjectId id);              // copy placed right after original
 
     // ---- markers ---------------------------------------------------------------

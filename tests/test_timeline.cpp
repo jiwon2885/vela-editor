@@ -310,6 +310,71 @@ TEST_CASE("Blade All also cuts clips inside connected storylines (B-017)") {
     CHECK(f.tl.validate().empty());
 }
 
+TEST_CASE("T21 lift from storyline leaves a gap and keeps X with B") {
+    Fixture f;
+    REQUIRE(f.tl.liftFromStoryline({f.B}));
+    CHECK(f.seq.primary[1].isGap());
+    CHECK(f.totalFrames() == 230);  // no ripple
+    auto b = f.tl.find(f.B);
+    REQUIRE(b);
+    CHECK(b->depth == 1);
+    CHECK(b->range == TimeRange{F(100), F(50)});
+    CHECK(f.pos(f.X) == 120);
+    CHECK(f.parentOf(f.X) == f.B);
+    CHECK(f.tl.validate().empty());
+}
+
+TEST_CASE("T27 create storyline from X and Y fills the hole with a gap; break apart restores") {
+    Fixture f;
+    Clip y = f.tl.makeMediaClip(f.project.assets[f.assetId], F(0), F(20));
+    ObjectId Y = y.id;
+    REQUIRE(f.tl.connect(y, F(170), 1));  // X 120..150, Y 170..190
+    REQUIRE(f.tl.createStoryline({f.X, Y}));
+    std::optional<PlacedClip> story;
+    for (const auto& pc : f.tl.layout())
+        if (pc.clip->isStoryline()) story = pc;
+    REQUIRE(story);
+    CHECK(story->range == TimeRange{F(120), F(70)});
+    REQUIRE(story->clip->spine.size() == 3);
+    CHECK(story->clip->spine[1].isGap());
+    CHECK(f.pos(f.X) == 120);
+    CHECK(f.pos(Y) == 170);
+    // Trim inside the storyline ripples only the storyline (T28).
+    REQUIRE(f.tl.rippleTrimEnd(f.X, F(-10)));
+    CHECK(f.pos(Y) == 160);
+    CHECK(f.totalFrames() == 230);
+    REQUIRE(f.tl.breakApartStoryline(story->clip->id));
+    CHECK(f.pos(f.X) == 120);
+    CHECK(f.pos(Y) == 160);
+    CHECK(f.tl.find(f.X)->depth == 1);
+    CHECK(f.tl.validate().empty());
+}
+
+TEST_CASE("overwrite to primary replaces the storyline content under a connected clip") {
+    Fixture f;
+    REQUIRE(f.tl.overwriteToPrimary(f.X));  // X 120..150 over B
+    CHECK(f.at(f.X) == std::pair<int64_t, int64_t>{120, 30});
+    CHECK(f.tl.find(f.X)->depth == 0);
+    CHECK(f.totalFrames() == 230);
+    CHECK(f.tl.validate().empty());
+}
+
+TEST_CASE("detach audio creates an audio-only connected clip for split edits") {
+    Fixture f;
+    REQUIRE(f.tl.detachAudio(f.B));
+    auto b = f.tl.find(f.B);
+    CHECK_FALSE(b->clip->settings.audioEnabled);
+    int audioClips = 0;
+    for (const auto& pc : f.tl.layout())
+        if (pc.lane < 0 && !pc.clip->settings.videoEnabled && pc.clip->settings.audioEnabled) {
+            ++audioClips;
+            CHECK(pc.range == TimeRange{F(100), F(50)});
+            CHECK(pc.parentId == f.B);
+        }
+    CHECK(audioClips == 1);
+    CHECK_FALSE(f.tl.detachAudio(f.B));  // nothing left to detach
+}
+
 TEST_CASE("Blade tool on a connected clip splits it in place") {
     Fixture f;
     REQUIRE(f.tl.bladeClip(f.X, F(130)));

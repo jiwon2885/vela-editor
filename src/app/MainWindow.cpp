@@ -265,6 +265,27 @@ void MainWindow::buildActions() {
         report(doc_->edit(tr("Join Clips"), [id](Timeline& t) { return t.joinThroughEdit(id); }));
     });
     clip->addSeparator();
+    add(clip, tr("Create Storyline"), QKeySequence("Ctrl+G"), [this] {
+        std::vector<ObjectId> ids(doc_->selection().begin(), doc_->selection().end());
+        report(doc_->edit(tr("Create Storyline"), [&](Timeline& t) { return t.createStoryline(ids); }));
+    });
+    add(clip, tr("Break Apart Storyline"), QKeySequence("Ctrl+Shift+G"), [this] {
+        for (ObjectId id : doc_->selection())
+            report(doc_->edit(tr("Break Apart"), [id](Timeline& t) { return t.breakApartStoryline(id); }));
+    });
+    add(clip, tr("Lift from Storyline"), QKeySequence("Ctrl+Alt+Up"), [this] {
+        std::vector<ObjectId> ids(doc_->selection().begin(), doc_->selection().end());
+        report(doc_->edit(tr("Lift from Storyline"), [&](Timeline& t) { return t.liftFromStoryline(ids); }));
+    });
+    add(clip, tr("Overwrite to Primary Storyline"), QKeySequence("Ctrl+Alt+Down"), [this] {
+        for (ObjectId id : doc_->selection())
+            report(doc_->edit(tr("Overwrite to Primary"), [id](Timeline& t) { return t.overwriteToPrimary(id); }));
+    });
+    add(clip, tr("Detach Audio"), QKeySequence("Ctrl+Alt+S"), [this] {
+        for (ObjectId id : doc_->selection())
+            report(doc_->edit(tr("Detach Audio"), [id](Timeline& t) { return t.detachAudio(id); }));
+    });
+    clip->addSeparator();
     add(clip, tr("Trim Start to Playhead"), QKeySequence("Alt+["), [this] { trimToPlayhead(true); });
     add(clip, tr("Trim End to Playhead"), QKeySequence("Alt+]"), [this] { trimToPlayhead(false); });
     add(clip, tr("Nudge Left"), QKeySequence(Qt::Key_Comma), [this] { nudge(-1); });

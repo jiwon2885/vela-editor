@@ -355,7 +355,7 @@ EditResult Timeline::bladeAll(Ticks at) {
     at = seq_.format.frameRate.roundToFrame(at);
     bool any = false;
     // Cut every non-primary clip (connected clips and clips inside connected storylines)
-    // that straddles t. Ids are collected first: edits invalidate layout pointers.
+    // that straddles at. Ids are collected first: edits invalidate layout pointers.
     std::vector<ObjectId> targets;
     for (const auto& pc : layout())
         if (pc.depth > 0 && !pc.clip->isStoryline() && pc.range.start < at && at < pc.range.end())
@@ -618,6 +618,129 @@ EditResult Timeline::setClipSettings(ObjectId id, const ClipSettings& s) {
     Clip* c = clipById(id);
     if (!c) return EditResult::fail("Clip not found");
     c->settings = s;
+    return {};
+}
+
+EditResult Timeline::createStoryline(const std::vector<ObjectId>& ids) {
+    // Collect the connected clips with their absolute positions, then detach them.
+    std::vector<std::pair<Clip, Ticks>> items;
+    int lane = 0;
+    for (ObjectId id : ids) {
+        auto pc = find(id);
+        if (!pc || pc->depth != 1 || pc->clip->isStoryline()) continue;
+        if (lane == 0 || std::abs(pc->lane) < std::abs(lane)) lane = pc->lane;
+        items.emplace_back(*pc->clip, pc->range.start);
+    }
+    if (items.size() < 2) return EditResult::fail("Select at least two connected clips");
+    for (auto& [c, t] : items) {
+        auto loc = locate(c.id);
+        loc->container->erase(loc->container->begin() + std::ptrdiff_t(loc->index));
+    }
+    std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+    Clip story;
+    story.id = nextId_++;
+    story.kind = ClipKind::Storyline;
+    story.name = "Storyline";
+    story.lane = lane;
+    Ticks cursor = items.front().second;
+    for (auto& [c, t] : items) {
+        if (t > cursor) story.spine.push_back(makeGap(t - cursor));  // fill holes
+        Ticks overlap = std::max<Ticks>(0, cursor - t);              // overlapping clips: trim the head
+        if (overlap >= c.duration) continue;
+        c.lane = 0;
+        c.offset = 0;
+        c.start += overlap;
+        c.duration -= overlap;
+        cursor = std::max(cursor, t) + c.duration;
+        story.spine.push_back(std::move(c));
+    }
+    Ticks at = items.front().second;
+    story.duration = cursor - at;
+    attachAt(std::move(story), at, true);
+    normalizePrimary();
+    return {};
+}
+
+EditResult Timeline::breakApartStoryline(ObjectId id) {
+    auto pc = find(id);
+    if (!pc || !pc->clip->isStoryline()) return EditResult::fail("Not a storyline");
+    std::vector<std::pair<Clip, Ticks>> pieces;
+    Ticks p = pc->range.start;
+    for (const auto& c : pc->clip->spine) {
+        if (!c.isGap()) {
+            Clip x = c;
+            x.lane = pc->lane;
+            pieces.emplace_back(std::move(x), p);
+        }
+        p += c.duration;
+    }
+    auto loc = locate(id);
+    loc->container->erase(loc->container->begin() + std::ptrdiff_t(loc->index));
+    for (auto& [c, t] : pieces) attachAt(std::move(c), t, false);
+    normalizePrimary();
+    return {};
+}
+
+EditResult Timeline::liftFromStoryline(const std::vector<ObjectId>& ids) {
+    bool any = false;
+    for (ObjectId id : ids) {
+        auto loc = locate(id);
+        if (!loc || loc->container != &seq_.primary) continue;
+        Clip& c = seq_.primary[loc->index];
+        if (c.isGap()) continue;
+        Ticks pos = positionOfPrimary(loc->index);
+        Clip lifted = c;  // keeps its own connected clips (T21)
+        Clip gap;
+        gap.id = nextId_++;
+        gap.kind = ClipKind::Gap;
+        gap.name = "Gap";
+        gap.start = 0;
+        gap.duration = c.duration;
+        c = std::move(gap);
+        lifted.lane = 1;
+        attachAt(std::move(lifted), pos, true);
+        any = true;
+    }
+    if (!any) return EditResult::fail("Select primary storyline clips to lift");
+    return {};
+}
+
+EditResult Timeline::overwriteToPrimary(ObjectId id) {
+    auto pc = find(id);
+    if (!pc || pc->depth != 1 || pc->clip->isStoryline()) return EditResult::fail("Select a connected clip");
+    Clip c = *pc->clip;
+    Ticks at = pc->range.start;
+    auto loc = locate(id);
+    loc->container->erase(loc->container->begin() + std::ptrdiff_t(loc->index));
+    std::vector<Clip> kids = std::move(c.anchored);
+    c.anchored.clear();
+    c.lane = 0;
+    c.offset = 0;
+    EditResult r = overwrite(c, at);
+    // Its own connected clips (if any) stay at their absolute positions.
+    for (auto& k : kids) {
+        Ticks abs = at + (k.offset - c.start);
+        attachAt(std::move(k), abs, true);
+    }
+    return r;
+}
+
+EditResult Timeline::detachAudio(ObjectId id) {
+    auto pc = find(id);
+    if (!pc || pc->clip->kind != ClipKind::Media) return EditResult::fail("Select a clip");
+    if (!pc->clip->settings.audioEnabled || !pc->clip->settings.videoEnabled)
+        return EditResult::fail("The clip has no attached audio to detach");
+    Clip audio = *pc->clip;
+    audio.id = nextId_++;
+    audio.anchored.clear();
+    audio.spine.clear();
+    audio.settings.videoEnabled = false;
+    audio.name = pc->clip->name + " (audio)";
+    audio.lane = -1;
+    Ticks at = pc->range.start;
+    Clip* video = clipById(id);
+    video->settings.audioEnabled = false;
+    attachAt(std::move(audio), at, true);
     return {};
 }
 
