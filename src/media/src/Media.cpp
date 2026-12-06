@@ -193,7 +193,14 @@ ProbeResult probeMedia(const std::string& path) {
         m.pixelFormat = par->format >= 0 ? av_get_pix_fmt_name(AVPixelFormat(par->format)) : "";
         m.videoBitrate = par->bit_rate;
         if (par->sample_aspect_ratio.num > 0) m.sampleAspect = {par->sample_aspect_ratio.num, par->sample_aspect_ratio.den};
+        // Prefer a standard rate from any of FFmpeg's estimates (the average can be skewed
+        // by a short final frame); fall back to the raw guess.
         m.frameRate = snapFrameRate(av_guess_frame_rate(fmt, st, nullptr));
+        for (AVRational cand : {st->r_frame_rate, st->avg_frame_rate}) {
+            if (m.frameRate.isExact() && m.frameRate.den <= 1001) break;
+            FrameRate s = snapFrameRate(cand);
+            if (cand.num > 0 && s.isExact()) m.frameRate = s;
+        }
         AVRational avg = st->avg_frame_rate, rr = st->r_frame_rate;
         if (avg.num > 0 && rr.num > 0) {
             double d = std::abs(av_q2d(avg) - av_q2d(rr)) / av_q2d(rr);

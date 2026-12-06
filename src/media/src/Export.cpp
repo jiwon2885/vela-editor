@@ -353,6 +353,7 @@ bool MediaWriter::writeVideo(const Image& img) {
     int srcStride[4] = {img.width * 4, 0, 0, 0};
     sws_scale(sws_, src, srcStride, 0, img.height, vframe_->data, vframe_->linesize);
     vframe_->pts = videoFrames_++;
+    vframe_->duration = 1;  // one frame in the encoder time base (muxers need the last frame's length)
     if (!encodeVideo(vframe_)) return !(failed_ = true);
     return true;
 }
@@ -382,6 +383,7 @@ bool MediaWriter::flushAudioFifo(bool final) {
                 dst[i] = int16_t(std::lround(std::clamp(audioFifo_[size_t(i)], -1.0f, 1.0f) * 32767.0f));
         }
         aframe_->pts = audioSamples_;
+        aframe_->duration = n;
         audioSamples_ += n;
         audioFifo_.erase(audioFifo_.begin(), audioFifo_.begin() + size_t(n) * size_t(ch));
         if (!encodeAudio(aframe_)) return false;
