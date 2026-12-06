@@ -28,7 +28,7 @@ Nothing here is estimated.
   during the TEST_PLAN §5 loop.
 
 ## First CI observations (not benchmarks)
-Run 47683234307. Hosted VM runners, 640×360 30 fps generated clip, 60 frames, `vela-cli export. These show only that
+Run 47683234307. Hosted VM runners, 640×360 30 fps generated clip, 60 frames, `vela-cli export`. These show only that
 export works, not production speed:
 | Runner | Encoder | Frames/s |
 |---|---|---|

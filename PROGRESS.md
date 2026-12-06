@@ -11,7 +11,7 @@
 - **Open failures:** none in CI. BUGS.md open items: B-017 (Blade All inside connected storylines), B-018 (MPEG-4 at 119.88 fps).
 - **Next steps:**
   1. With enough free RAM, run ./scripts/dev.ps1 test, then ./scripts/dev.ps1 run, and execute TEST_PLAN §4 manually (T0-9).
-     Verify NVENC on the GTX 1660 (`vela-cli encoders).
+     Verify NVENC on the GTX 1660 (`vela-cli encoders`).
   2. Phase 1: T1-PERF baseline, T1-HWDEC, T1-THUMBS, T1-JKL, T1-RANGE (see TASKS.md).
 ## Environment facts (verified 2026-12-07)
 - Windows 11 Pro 26300, i5-9400F, GTX 1660, 16 GB RAM. Disks: C 56 GB free, E 92 GB free.
