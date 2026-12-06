@@ -1,0 +1,301 @@
+// vela-cli: headless access to the engine for scripting, CI smoke tests and debugging.
+#include "vela/core/ProjectIO.h"
+#include "vela/core/Timeline.h"
+#include "vela/media/Export.h"
+#include "vela/media/Media.h"
+#include "vela/media/Render.h"
+#include "vela/media/TestMedia.h"
+
+#include <nlohmann/json.hpp>
+
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+using namespace vela;
+using nlohmann::json;
+
+namespace {
+
+int usage() {
+    std::cerr << "vela-cli <command> [args]\n"
+                 "  version\n"
+                 "  probe <media>                       print media info as JSON\n"
+                 "  encoders                            list usable video encoders\n"
+                 "  gen-test <out> [--frames N] [--fps N|N/D] [--size WxH] [--seed K]\n"
+                 "                 [--codec mpeg4|ffv1] [--no-audio] [--sync N]\n"
+                 "  new-project <out.vela> [--fps N|N/D] [--size WxH] <media>...   append media to a new project\n"
+                 "  export <project.vela> <out> [--codec h264|hevc|prores|proreshq|mpeg4|ffv1]\n"
+                 "                 [--encoder NAME] [--size WxH] [--bitrate BPS]\n"
+                 "  verify <media>                      decode every frame and report embedded frame codes\n"
+                 "  render-frame <project.vela> <frame> <out.ppm> [--size WxH]\n";
+    return 2;
+}
+
+bool parseRate(const std::string& s, FrameRate& r) {
+    auto slash = s.find('/');
+    try {
+        if (slash == std::string::npos) {
+            double v = std::stod(s);
+            if (std::abs(v - 29.97) < 0.01) r = FrameRate(30000, 1001);
+            else if (std::abs(v - 23.976) < 0.01) r = FrameRate(24000, 1001);
+            else if (std::abs(v - 59.94) < 0.01) r = FrameRate(60000, 1001);
+            else r = FrameRate(int64_t(std::lround(v)), 1);
+        } else {
+            r = FrameRate(std::stoll(s.substr(0, slash)), std::stoll(s.substr(slash + 1)));
+        }
+        return r.valid();
+    } catch (...) {
+        return false;
+    }
+}
+
+bool parseSize(const std::string& s, int& w, int& h) {
+    return std::sscanf(s.c_str(), "%dx%d", &w, &h) == 2 && w > 0 && h > 0;
+}
+
+VideoCodec parseCodec(const std::string& s) {
+    if (s == "hevc" || s == "h265") return VideoCodec::HEVC;
+    if (s == "prores") return VideoCodec::ProRes422;
+    if (s == "proreshq") return VideoCodec::ProRes422HQ;
+    if (s == "mpeg4") return VideoCodec::MPEG4;
+    if (s == "ffv1") return VideoCodec::FFV1;
+    return VideoCodec::H264;
+}
+
+json infoJson(const MediaInfo& m) {
+    return {{"hasVideo", m.hasVideo},       {"hasAudio", m.hasAudio},       {"isStill", m.isStill},
+            {"durationSeconds", ticksToSeconds(m.duration)},
+            {"width", m.width},             {"height", m.height},
+            {"frameRate", {m.frameRate.num, m.frameRate.den}},
+            {"vfr", m.variableFrameRate},   {"rotation", m.rotation},       {"videoCodec", m.videoCodec},
+            {"pixelFormat", m.pixelFormat}, {"sampleRate", m.sampleRate},   {"channels", m.channels},
+            {"audioCodec", m.audioCodec},   {"container", m.container},     {"fileSize", m.fileSize}};
+}
+
+int cmdProbe(const std::string& path) {
+    auto r = probeMedia(path);
+    if (!r.ok) {
+        std::cerr << "error: " << r.error << "\n";
+        return 1;
+    }
+    std::cout << infoJson(r.info).dump(2) << "\n";
+    return 0;
+}
+
+int cmdEncoders() {
+    json j;
+    for (auto c : {VideoCodec::H264, VideoCodec::HEVC, VideoCodec::ProRes422, VideoCodec::MPEG4, VideoCodec::FFV1})
+        j[videoCodecName(c)] = availableEncoders(c);
+    std::cout << j.dump(2) << "\n";
+    return 0;
+}
+
+int cmdGenTest(std::vector<std::string> a) {
+    TestPattern p;
+    std::string out = a.at(0);
+    for (size_t i = 1; i < a.size(); ++i) {
+        auto next = [&]() -> std::string { return i + 1 < a.size() ? a[++i] : ""; };
+        if (a[i] == "--frames") p.frames = std::stoll(next());
+        else if (a[i] == "--fps") { if (!parseRate(next(), p.frameRate)) return usage(); }
+        else if (a[i] == "--size") { if (!parseSize(next(), p.width, p.height)) return usage(); }
+        else if (a[i] == "--seed") p.colorSeed = std::stoi(next());
+        else if (a[i] == "--codec") p.codec = parseCodec(next());
+        else if (a[i] == "--no-audio") p.audio = false;
+        else if (a[i] == "--sync") p.syncEvery = std::stoi(next());
+        else return usage();
+    }
+    if (p.codec == VideoCodec::FFV1 && p.audio) p.audioCodec = AudioCodec::PCM16;
+    std::string err;
+    if (!generateTestMedia(out, p, &err)) {
+        std::cerr << "error: " << err << "\n";
+        return 1;
+    }
+    std::cout << "wrote " << out << " (" << p.frames << " frames)\n";
+    return 0;
+}
+
+int cmdNewProject(std::vector<std::string> a) {
+    Project proj;
+    Sequence seq;
+    seq.id = proj.allocateId();
+    seq.name = "Sequence 1";
+    std::string out = a.at(0);
+    std::vector<std::string> media;
+    bool sizeSet = false, rateSet = false;
+    for (size_t i = 1; i < a.size(); ++i) {
+        if (a[i] == "--fps" && i + 1 < a.size()) { if (!parseRate(a[++i], seq.format.frameRate)) return usage(); rateSet = true; }
+        else if (a[i] == "--size" && i + 1 < a.size()) { if (!parseSize(a[++i], seq.format.width, seq.format.height)) return usage(); sizeSet = true; }
+        else media.push_back(a[i]);
+    }
+    Timeline tl(seq, proj.nextId);
+    for (const auto& m : media) {
+        auto r = probeMedia(m);
+        if (!r.ok) {
+            std::cerr << "error: " << m << ": " << r.error << "\n";
+            return 1;
+        }
+        Asset asset;
+        asset.id = proj.allocateId();
+        asset.path = m;
+        asset.name = pathToUtf8(pathFromUtf8(m).filename());
+        asset.info = r.info;
+        if (proj.assets.empty() && r.info.hasVideo) {  // first clip defines the format unless overridden
+            if (!sizeSet) { seq.format.width = r.info.width; seq.format.height = r.info.height; }
+            if (!rateSet) seq.format.frameRate = r.info.frameRate;
+        }
+        proj.assets[asset.id] = asset;
+        Ticks dur = r.info.isStill ? 5 * kTicksPerSecond : r.info.duration;
+        tl.append(tl.makeMediaClip(asset, 0, dur));
+    }
+    proj.sequences.push_back(seq);
+    auto io = saveProject(proj, pathFromUtf8(out));
+    if (!io) {
+        std::cerr << "error: " << io.error << "\n";
+        return 1;
+    }
+    std::cout << "wrote " << out << " (" << media.size() << " clips, " << ticksToSeconds(sequenceDuration(seq))
+              << " s)\n";
+    return 0;
+}
+
+int cmdExport(std::vector<std::string> a) {
+    Project proj;
+    auto io = loadProject(pathFromUtf8(a.at(0)), proj);
+    if (!io || proj.sequences.empty()) {
+        std::cerr << "error: " << (io ? "project has no sequence" : io.error) << "\n";
+        return 1;
+    }
+    ExportSettings s;
+    s.path = a.at(1);
+    for (size_t i = 2; i < a.size(); ++i) {
+        auto next = [&]() -> std::string { return i + 1 < a.size() ? a[++i] : ""; };
+        if (a[i] == "--codec") s.codec = parseCodec(next());
+        else if (a[i] == "--encoder") s.forceEncoder = next();
+        else if (a[i] == "--size") { if (!parseSize(next(), s.width, s.height)) return usage(); }
+        else if (a[i] == "--bitrate") s.videoBitrate = std::stoll(next());
+        else return usage();
+    }
+    int lastPct = -1;
+    auto r = exportSequence(proj, proj.sequences.front(), s, [&](double f) {
+        int pct = int(f * 100);
+        if (pct != lastPct && pct % 10 == 0) {
+            std::cerr << pct << "% ";
+            lastPct = pct;
+        }
+        return true;
+    });
+    std::cerr << "\n";
+    if (!r.ok) {
+        std::cerr << "error: " << r.error << "\n";
+        return 1;
+    }
+    std::cout << json{{"output", s.path}, {"encoder", r.encoder}, {"frames", r.frames}, {"seconds", r.seconds},
+                      {"fps", r.seconds > 0 ? r.frames / r.seconds : 0}}
+                     .dump(2)
+              << "\n";
+    return 0;
+}
+
+int cmdVerify(const std::string& path) {
+    VideoDecoder dec;
+    std::string err;
+    if (!dec.open(path, &err)) {
+        std::cerr << "error: " << err << "\n";
+        return 1;
+    }
+    const auto& info = dec.info();
+    int64_t n = info.frameRate.ticksToNearestFrame(info.duration);
+    std::vector<int> codes;
+    int unreadable = 0, flashes = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        auto img = dec.frameAt(info.frameRate.frameToTicks(i));
+        int c = img ? readFrameCode(*img) : -1;
+        if (c < 0) ++unreadable;
+        if (img && readSyncFlash(*img)) ++flashes;
+        codes.push_back(c);
+    }
+    // Compress the code list into runs of consecutive frames, e.g. [[0,29],[60,89]].
+    json runs = json::array();
+    for (size_t i = 0; i < codes.size();) {
+        size_t j = i;
+        while (j + 1 < codes.size() && codes[j] >= 0 && codes[j + 1] == codes[j] + 1) ++j;
+        runs.push_back({codes[i], codes[j]});
+        i = j + 1;
+    }
+    std::cout << json{{"frames", n}, {"unreadable", unreadable}, {"syncFlashes", flashes}, {"runs", runs},
+                      {"info", infoJson(info)}}
+                     .dump(2)
+              << "\n";
+    return 0;
+}
+
+int cmdRenderFrame(std::vector<std::string> a) {
+    Project proj;
+    auto io = loadProject(pathFromUtf8(a.at(0)), proj);
+    if (!io || proj.sequences.empty()) {
+        std::cerr << "error: " << io.error << "\n";
+        return 1;
+    }
+    const auto& seq = proj.sequences.front();
+    int w = seq.format.width, h = seq.format.height;
+    for (size_t i = 3; i + 1 < a.size(); ++i)
+        if (a[i] == "--size") parseSize(a[++i], w, h);
+    FrameRenderer r;
+    auto img = r.render(proj, seq, seq.format.frameRate.frameToTicks(std::stoll(a.at(1))), w, h);
+    std::ofstream f(pathFromUtf8(a.at(2)), std::ios::binary);
+    f << "P6\n" << img->width << " " << img->height << "\n255\n";
+    for (int y = 0; y < img->height; ++y)
+        for (int x = 0; x < img->width; ++x) f.write(reinterpret_cast<const char*>(img->row(y) + x * 4), 3);
+    std::cout << "wrote " << a.at(2) << " (frame code " << readFrameCode(*img) << ")\n";
+    return 0;
+}
+
+}  // namespace
+
+int run(std::vector<std::string> args) {
+    if (args.empty()) return usage();
+    initMediaLibrary();
+    std::string cmd = args[0];
+    std::vector<std::string> rest(args.begin() + 1, args.end());
+    try {
+        if (cmd == "version") {
+            std::cout << "Vela 0.1.0 - " << ffmpegVersionString() << "\n";
+            return 0;
+        }
+        if (cmd == "probe" && rest.size() == 1) return cmdProbe(rest[0]);
+        if (cmd == "encoders") return cmdEncoders();
+        if (cmd == "gen-test" && !rest.empty()) return cmdGenTest(rest);
+        if (cmd == "new-project" && !rest.empty()) return cmdNewProject(rest);
+        if (cmd == "export" && rest.size() >= 2) return cmdExport(rest);
+        if (cmd == "verify" && rest.size() == 1) return cmdVerify(rest[0]);
+        if (cmd == "render-frame" && rest.size() >= 3) return cmdRenderFrame(rest);
+    } catch (const std::exception& e) {
+        std::cerr << "error: " << e.what() << "\n";
+        return 1;
+    }
+    return usage();
+}
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) {
+    SetConsoleOutputCP(CP_UTF8);
+    std::vector<std::string> args;
+    for (int i = 1; i < argc; ++i) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, nullptr, 0, nullptr, nullptr);
+        std::string s(size_t(n > 0 ? n - 1 : 0), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, s.data(), n, nullptr, nullptr);
+        args.push_back(std::move(s));
+    }
+    return run(std::move(args));
+}
+#else
+int main(int argc, char** argv) { return run(std::vector<std::string>(argv + 1, argv + argc)); }
+#endif

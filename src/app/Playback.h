@@ -1,0 +1,101 @@
+// Real-time playback and scrubbing.
+//
+// Threads:
+//  * video worker  - renders frames (scrub requests coalesce: latest wins; during
+//                    playback it renders ahead into a bounded queue)
+//  * audio worker  - mixes timeline audio into a bounded ring buffer
+//  * main thread   - QAudioSink pulls from the ring buffer; a timer reads the audio
+//                    clock and presents the matching video frame (late frames drop)
+// Without an audio device the clock falls back to a monotonic timer.
+#pragma once
+
+#include "Document.h"
+
+#include "vela/media/Render.h"
+
+#include <QElapsedTimer>
+#include <QImage>
+#include <QObject>
+#include <QTimer>
+
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+
+class QAudioSink;
+class QIODevice;
+
+namespace vela {
+
+class AudioRing;
+
+class PlaybackEngine : public QObject {
+    Q_OBJECT
+public:
+    explicit PlaybackEngine(QObject* parent = nullptr);
+    ~PlaybackEngine() override;
+
+    void setSnapshot(SnapshotPtr s);
+    void setPreviewSize(int w, int h);  // render resolution for the viewer
+
+    void seek(Ticks t);  // stops playback if needed is NOT implied; keeps state
+    void play();
+    void pause();
+    void togglePlay() { isPlaying() ? pause() : play(); }
+    bool isPlaying() const { return playing_; }
+    Ticks position() const { return position_; }
+    int droppedFrames() const { return dropped_; }
+    bool hasAudioOutput() const { return audioOk_; }
+
+signals:
+    void frameReady(const QImage& image, qint64 time);
+    void positionChanged(qint64 time);
+    void playingChanged(bool playing);
+
+private:
+    struct Frame {
+        Ticks time;
+        int64_t index;
+        QImage image;
+    };
+    void videoLoop();
+    void audioLoop();
+    void onTick();
+    Ticks clockNow() const;
+    void startAudio(Ticks from);
+    void stopAudio();
+    void stopWorkersPlayback();
+    void deliverScrubFrame(QImage img, Ticks t);
+
+    // shared state (guarded by mutex_)
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    SnapshotPtr snapshot_;
+    int previewW_ = 960, previewH_ = 540;
+    bool quit_ = false;
+    bool scrubPending_ = false;
+    Ticks scrubTime_ = 0;
+    uint64_t generation_ = 0;     // bumps on every seek/play/pause/edit (video)
+    uint64_t audioEpoch_ = 0;     // bumps when a play session starts (audio)
+    int64_t nextRenderIndex_ = 0; // playback: next frame index to render
+    int64_t playStartIndex_ = 0;
+    std::deque<Frame> queue_;
+    static constexpr size_t kMaxQueue = 8;
+
+    std::thread videoThread_, audioThread_;
+    std::unique_ptr<AudioRing> ring_;
+    QAudioSink* sink_ = nullptr;
+    QIODevice* sinkDevice_ = nullptr;
+    bool audioOk_ = false;
+
+    QTimer tick_;
+    QElapsedTimer wallClock_;
+    std::atomic<bool> playing_{false};
+    Ticks playStart_ = 0;
+    Ticks position_ = 0;
+    int dropped_ = 0;
+};
+
+}  // namespace vela

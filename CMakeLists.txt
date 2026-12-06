@@ -1,0 +1,44 @@
+cmake_minimum_required(VERSION 3.25)
+
+project(Vela VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(VELA_BUILD_APP   "Build the Qt desktop application" ON)
+option(VELA_BUILD_TESTS "Build automated tests" ON)
+option(VELA_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
+
+if(MSVC)
+    add_compile_options(/utf-8 /W4 /permissive- /Zc:__cplusplus /MP)
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+    if(VELA_WARNINGS_AS_ERRORS)
+        add_compile_options(/WX)
+    endif()
+else()
+    add_compile_options(-Wall -Wextra -Wpedantic)
+    if(VELA_WARNINGS_AS_ERRORS)
+        add_compile_options(-Werror)
+    endif()
+endif()
+
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
+
+find_package(nlohmann_json CONFIG REQUIRED)
+find_package(FFMPEG REQUIRED)  # vcpkg-provided FindFFMPEG wrapper (LGPL build, see LICENSES.md)
+
+add_subdirectory(src/core)
+add_subdirectory(src/media)
+add_subdirectory(src/cli)
+
+if(VELA_BUILD_APP)
+    add_subdirectory(src/app)
+endif()
+
+if(VELA_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()

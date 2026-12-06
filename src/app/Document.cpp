@@ -1,0 +1,237 @@
+#include "Document.h"
+
+#include "vela/media/Media.h"
+
+#include <QFileInfo>
+
+#include <algorithm>
+
+namespace vela {
+
+Document::Document(QObject* parent) : QObject(parent) { newProject(); }
+
+Timeline Document::timeline() {
+    return Timeline(sequence(), project_.nextId, [this](const Clip& c) { return limitsFor(c); });
+}
+
+MediaLimits Document::limitsFor(const Clip& c) const {
+    const Asset* a = project_.findAsset(c.assetId);
+    if (!a || a->info.isStill) return {};
+    return {0, a->info.duration};
+}
+
+bool Document::isEmpty() const { return project_.assets.empty() && sequence().primary.empty(); }
+
+void Document::ensureSequence() {
+    if (project_.sequences.empty()) {
+        Sequence s;
+        s.id = project_.allocateId();
+        s.name = "Sequence 1";
+        project_.sequences.push_back(s);
+    }
+    seqIndex_ = 0;
+}
+
+void Document::touch(bool markDirty) {
+    auto snap = std::make_shared<Snapshot>();
+    snap->project = project_;
+    snap->sequenceIndex = seqIndex_;
+    snapshot_ = std::move(snap);
+    if (markDirty && !dirty_) {
+        dirty_ = true;
+        emit fileStateChanged();
+    }
+    emit changed();
+}
+
+void Document::newProject() {
+    project_ = Project{};
+    ensureSequence();
+    history_.clear();
+    selection_.clear();
+    gesture_.reset();
+    filePath_.clear();
+    dirty_ = false;
+    touch(false);
+    emit assetsChanged();
+    emit selectionChanged();
+    emit fileStateChanged();
+}
+
+bool Document::open(const QString& path, QString* error) {
+    Project p;
+    auto r = loadProject(pathFromUtf8(path.toStdString()), p);
+    if (!r) {
+        if (error) *error = QString::fromStdString(r.error);
+        return false;
+    }
+    project_ = std::move(p);
+    ensureSequence();
+    history_.clear();
+    selection_.clear();
+    gesture_.reset();
+    filePath_ = path;
+    dirty_ = false;
+    touch(false);
+    emit assetsChanged();
+    emit selectionChanged();
+    emit fileStateChanged();
+    return true;
+}
+
+bool Document::save(QString* error) {
+    if (filePath_.isEmpty()) {
+        if (error) *error = "No file name";
+        return false;
+    }
+    return saveAs(filePath_, error);
+}
+
+bool Document::saveAs(const QString& path, QString* error) {
+    if (project_.name == "Untitled Project") project_.name = QFileInfo(path).completeBaseName().toStdString();
+    auto r = saveProject(project_, pathFromUtf8(path.toStdString()));
+    if (!r) {
+        if (error) *error = QString::fromStdString(r.error);
+        return false;
+    }
+    filePath_ = path;
+    dirty_ = false;
+    emit fileStateChanged();
+    return true;
+}
+
+bool Document::saveAutosave(const QString& path, QString* error) const {
+    auto r = writeFileAtomic(pathFromUtf8(path.toStdString()), projectToJson(project_));
+    if (!r && error) *error = QString::fromStdString(r.error);
+    return r.ok;
+}
+
+void Document::adoptRecovered(const QString& originalPath) {
+    filePath_ = originalPath;
+    dirty_ = true;
+    emit fileStateChanged();
+}
+
+std::vector<ObjectId> Document::importFiles(const QStringList& paths, QStringList* errors) {
+    std::vector<ObjectId> ids;
+    for (const auto& path : paths) {
+        std::string p = QFileInfo(path).absoluteFilePath().toStdString();
+        bool duplicate = false;
+        for (const auto& [id, a] : project_.assets)
+            if (a.path == p) {
+                ids.push_back(id);
+                duplicate = true;
+            }
+        if (duplicate) continue;
+        auto r = probeMedia(p);
+        if (!r.ok) {
+            if (errors) *errors << QString("%1: %2").arg(QFileInfo(path).fileName(), QString::fromStdString(r.error));
+            continue;
+        }
+        Asset a;
+        a.id = project_.allocateId();
+        a.path = p;
+        a.name = QFileInfo(path).fileName().toStdString();
+        a.info = r.info;
+        bool firstVideo = r.info.hasVideo && !r.info.isStill && sequence().primary.empty() &&
+                          std::none_of(project_.assets.begin(), project_.assets.end(),
+                                       [](const auto& kv) { return kv.second.info.hasVideo; });
+        project_.assets[a.id] = a;
+        ids.push_back(a.id);
+        // Like FCP's automatic project settings: the first video defines the format
+        // while the timeline is still empty.
+        if (firstVideo && r.info.width > 0 && r.info.frameRate.isExact()) {
+            sequence().format.width = r.info.width & ~1;
+            sequence().format.height = r.info.height & ~1;
+            sequence().format.frameRate = r.info.frameRate;
+        }
+    }
+    if (!ids.empty()) {
+        touch();
+        emit assetsChanged();
+    }
+    return ids;
+}
+
+EditResult Document::edit(const QString& label, const std::function<EditResult(Timeline&)>& op) {
+    if (gesture_) cancelGesture();
+    Sequence before = sequence();
+    Timeline tl = timeline();
+    EditResult r = op(tl);
+    if (!r) {
+        sequence() = std::move(before);  // operations are atomic; restore defensively
+        return r;
+    }
+    if (before == sequence()) return r;
+    history_.push(before, label.toStdString());
+    // Drop selections that no longer exist.
+    std::set<ObjectId> sel;
+    auto placed = layoutSequence(sequence());
+    for (ObjectId id : selection_)
+        for (const auto& pc : placed)
+            if (pc.clip->id == id) sel.insert(id);
+    bool selChanged = sel != selection_;
+    selection_ = std::move(sel);
+    touch();
+    if (selChanged) emit selectionChanged();
+    return r;
+}
+
+void Document::beginGesture() { gesture_ = std::make_unique<Sequence>(sequence()); }
+
+EditResult Document::previewGesture(const std::function<EditResult(Timeline&)>& op) {
+    if (!gesture_) return EditResult::fail("No gesture");
+    Sequence backup = sequence();
+    sequence() = *gesture_;
+    Timeline tl = timeline();
+    EditResult r = op(tl);
+    if (!r) {
+        sequence() = std::move(backup);  // keep the last valid preview
+        return r;
+    }
+    touch(false);
+    return r;
+}
+
+void Document::commitGesture(const QString& label) {
+    if (!gesture_) return;
+    if (!(*gesture_ == sequence())) {
+        history_.push(*gesture_, label.toStdString());
+        gesture_.reset();
+        touch();
+    } else {
+        gesture_.reset();
+    }
+}
+
+void Document::cancelGesture() {
+    if (!gesture_) return;
+    sequence() = *gesture_;
+    gesture_.reset();
+    touch(false);
+}
+
+void Document::undo() {
+    if (gesture_) cancelGesture();
+    if (history_.undo(sequence())) touch();
+}
+
+void Document::redo() {
+    if (gesture_) cancelGesture();
+    if (history_.redo(sequence())) touch();
+}
+
+void Document::setSequenceFormat(const VideoFormat& f) {
+    if (sequence().format == f) return;
+    history_.push(sequence(), "Sequence Settings");
+    sequence().format = f;
+    touch();
+}
+
+void Document::setSelection(std::set<ObjectId> ids) {
+    if (ids == selection_) return;
+    selection_ = std::move(ids);
+    emit selectionChanged();
+}
+
+}  // namespace vela

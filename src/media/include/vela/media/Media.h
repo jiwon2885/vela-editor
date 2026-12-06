@@ -1,0 +1,129 @@
+// Media I/O built on FFmpeg (LGPL build): probing and frame/sample-accurate decoding.
+//
+// Source-local time: 0 is the first frame of the file's reference stream (video if
+// present, otherwise audio). Clip::start values are expressed in this local time.
+#pragma once
+
+#include "vela/core/Model.h"
+
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+struct AVFormatContext;
+struct AVCodecContext;
+struct AVFrame;
+struct AVPacket;
+struct SwsContext;
+struct SwrContext;
+
+namespace vela {
+
+// 8-bit RGBA image, tightly packed (stride = width * 4).
+struct Image {
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> pixels;
+    Ticks pts = 0;  // source-local time of the frame (decoders) or timeline time (renderer)
+    bool hasAlpha = false;  // false => every alpha value is 255
+
+    Image() = default;
+    Image(int w, int h) : width(w), height(h), pixels(size_t(w) * size_t(h) * 4, 0) {}
+    uint8_t* row(int y) { return pixels.data() + size_t(y) * size_t(width) * 4; }
+    const uint8_t* row(int y) const { return pixels.data() + size_t(y) * size_t(width) * 4; }
+    bool empty() const { return width == 0 || height == 0; }
+};
+using ImagePtr = std::shared_ptr<const Image>;
+
+struct ProbeResult {
+    bool ok = false;
+    std::string error;
+    MediaInfo info;
+};
+ProbeResult probeMedia(const std::string& utf8Path);
+
+// Initialise FFmpeg logging once (quiet by default). Safe to call repeatedly.
+void initMediaLibrary();
+std::string ffmpegVersionString();
+
+class VideoDecoder {
+public:
+    VideoDecoder();
+    ~VideoDecoder();
+    VideoDecoder(const VideoDecoder&) = delete;
+    VideoDecoder& operator=(const VideoDecoder&) = delete;
+
+    bool open(const std::string& utf8Path, std::string* error = nullptr);
+    bool isOpen() const;
+    const MediaInfo& info() const { return info_; }
+
+    // Returns the frame displayed at source-local time t (the last frame whose
+    // presentation time is <= t), scaled to fit within maxW x maxH preserving the
+    // display aspect ratio (pass 0 for native size). Null on failure.
+    ImagePtr frameAt(Ticks t, int maxW = 0, int maxH = 0);
+    // Statistics for performance checks.
+    int seekCount() const { return seeks_; }
+    int decodedCount() const { return decoded_; }
+
+private:
+    bool seekTo(Ticks t);
+    AVFrame* decodeNext();  // returns owned frame or null at EOF/error
+    ImagePtr convert(AVFrame* f, int maxW, int maxH);
+    Ticks framePts(const AVFrame* f) const;
+
+    AVFormatContext* fmt_ = nullptr;
+    AVCodecContext* dec_ = nullptr;
+    AVPacket* pkt_ = nullptr;
+    SwsContext* sws_ = nullptr;
+    int stream_ = -1;
+    Ticks origin_ = 0;  // stream pts (ticks) of local time 0
+    MediaInfo info_;
+
+    AVFrame* current_ = nullptr;  // last frame with pts <= requested time
+    AVFrame* pending_ = nullptr;  // decoded look-ahead frame (pts > requested time)
+    bool eof_ = false;
+    ImagePtr cachedImage_;
+    int cachedW_ = -1, cachedH_ = -1;
+    Ticks cachedPts_ = INT64_MIN;
+    int seeks_ = 0, decoded_ = 0;
+};
+
+// Decodes and resamples audio to interleaved float32 at a fixed output rate/layout.
+class AudioDecoder {
+public:
+    AudioDecoder();
+    ~AudioDecoder();
+    AudioDecoder(const AudioDecoder&) = delete;
+    AudioDecoder& operator=(const AudioDecoder&) = delete;
+
+    bool open(const std::string& utf8Path, int outRate, int outChannels, std::string* error = nullptr);
+    bool isOpen() const;
+    // Fills `frames` sample frames starting at source-local output sample index
+    // `startSample` (at outRate). Missing audio is filled with silence.
+    void read(int64_t startSample, int frames, float* out);
+    int seekCount() const { return seeks_; }
+
+private:
+    bool seekTo(int64_t sample);
+    bool decodeMore();  // appends to fifo_; false at EOF
+
+    AVFormatContext* fmt_ = nullptr;
+    AVCodecContext* dec_ = nullptr;
+    AVPacket* pkt_ = nullptr;
+    AVFrame* frame_ = nullptr;
+    SwrContext* swr_ = nullptr;
+    int stream_ = -1;
+    Ticks origin_ = 0;
+    int outRate_ = 48000, outCh_ = 2;
+    std::vector<float> fifo_;   // interleaved
+    int64_t fifoStart_ = 0;     // sample index of fifo_[0]
+    bool positioned_ = false;
+    bool eof_ = false;
+    int seeks_ = 0;
+};
+
+// Time origin shared by video and audio decoders of the same file (ticks).
+Ticks mediaTimeOrigin(AVFormatContext* fmt);
+
+}  // namespace vela

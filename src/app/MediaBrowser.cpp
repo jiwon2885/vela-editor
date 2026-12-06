@@ -1,0 +1,176 @@
+#include "MediaBrowser.h"
+
+#include "TimelineWidget.h"
+
+#include "vela/media/Media.h"
+
+#include <QApplication>
+#include <QComboBox>
+#include <QDrag>
+#include <QHBoxLayout>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMimeData>
+#include <QPainter>
+#include <QPointer>
+#include <QPushButton>
+#include <QThreadPool>
+#include <QVBoxLayout>
+
+namespace vela {
+
+namespace {
+
+constexpr int kRoleAssetId = Qt::UserRole + 1;
+const QSize kThumb(160, 90);
+
+class AssetList : public QListWidget {
+public:
+    using QListWidget::QListWidget;
+
+protected:
+    QMimeData* mimeData(const QList<QListWidgetItem*>& items) const override {
+        QStringList ids;
+        for (auto* it : items) ids << QString::number(it->data(kRoleAssetId).toULongLong());
+        auto* m = new QMimeData;
+        m->setData(TimelineWidget::kAssetMime, ids.join(',').toUtf8());
+        return m;
+    }
+    QStringList mimeTypes() const override { return {TimelineWidget::kAssetMime}; }
+};
+
+QString describe(const Asset& a) {
+    const auto& m = a.info;
+    QStringList parts;
+    if (m.hasVideo)
+        parts << QString("%1×%2").arg(m.width).arg(m.height)
+              << (m.isStill ? QStringLiteral("still") : QString("%1 fps").arg(QString::fromStdString(m.frameRate.toString())))
+              << QString::fromStdString(m.videoCodec);
+    if (m.hasAudio) parts << QString("%1 Hz %2ch %3").arg(m.sampleRate).arg(m.channels).arg(QString::fromStdString(m.audioCodec));
+    if (!m.isStill) parts << QString::fromStdString(formatTimecode(m.duration, m.hasVideo ? m.frameRate : FrameRate(30, 1)));
+    if (m.variableFrameRate) parts << QStringLiteral("VFR");
+    return parts.join(" · ");
+}
+
+QIcon placeholderIcon(const Asset& a) {
+    QPixmap pm(kThumb);
+    pm.fill(a.info.hasVideo ? QColor(44, 52, 66) : QColor(40, 62, 52));
+    QPainter p(&pm);
+    p.setPen(QColor(170, 170, 180));
+    p.drawText(pm.rect(), Qt::AlignCenter, a.info.hasVideo ? QStringLiteral("…") : QStringLiteral("♪ Audio"));
+    return QIcon(pm);
+}
+
+}  // namespace
+
+MediaBrowser::MediaBrowser(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc) {
+    pool_ = new QThreadPool(this);
+    pool_->setMaxThreadCount(2);  // bounded background work
+    auto* lay = new QVBoxLayout(this);
+    lay->setContentsMargins(6, 6, 6, 6);
+    auto* top = new QHBoxLayout;
+    search_ = new QLineEdit;
+    search_->setPlaceholderText(tr("Search media"));
+    search_->setClearButtonEnabled(true);
+    sort_ = new QComboBox;
+    sort_->addItems({tr("Name"), tr("Duration"), tr("Imported")});
+    auto* importBtn = new QPushButton(tr("Import…"));
+    top->addWidget(search_, 1);
+    top->addWidget(sort_);
+    top->addWidget(importBtn);
+    lay->addLayout(top);
+
+    list_ = new AssetList;
+    list_->setViewMode(QListView::IconMode);
+    list_->setIconSize(kThumb);
+    list_->setGridSize(QSize(kThumb.width() + 16, kThumb.height() + 40));
+    list_->setResizeMode(QListView::Adjust);
+    list_->setMovement(QListView::Static);
+    list_->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    list_->setDragEnabled(true);
+    list_->setDragDropMode(QAbstractItemView::DragOnly);
+    list_->setWordWrap(true);
+    lay->addWidget(list_, 1);
+
+    connect(importBtn, &QPushButton::clicked, this, &MediaBrowser::importRequested);
+    connect(search_, &QLineEdit::textChanged, this, &MediaBrowser::rebuild);
+    connect(sort_, &QComboBox::currentIndexChanged, this, &MediaBrowser::rebuild);
+    connect(doc_, &Document::assetsChanged, this, &MediaBrowser::rebuild);
+    connect(list_, &QListWidget::itemDoubleClicked, this,
+            [this](QListWidgetItem* it) { emit assetActivated(it->data(kRoleAssetId).toULongLong()); });
+    rebuild();
+}
+
+MediaBrowser::~MediaBrowser() {
+    pool_->clear();
+    pool_->waitForDone();
+}
+
+std::vector<ObjectId> MediaBrowser::selectedAssets() const {
+    std::vector<ObjectId> ids;
+    for (auto* it : list_->selectedItems()) ids.push_back(it->data(kRoleAssetId).toULongLong());
+    return ids;
+}
+
+void MediaBrowser::rebuild() {
+    auto selected = selectedAssets();
+    list_->clear();
+    std::vector<const Asset*> assets;
+    QString q = search_->text().trimmed();
+    for (const auto& [id, a] : doc_->project().assets)
+        if (q.isEmpty() || QString::fromStdString(a.name).contains(q, Qt::CaseInsensitive)) assets.push_back(&a);
+    int mode = sort_->currentIndex();
+    std::stable_sort(assets.begin(), assets.end(), [mode](const Asset* x, const Asset* y) {
+        if (mode == 1) return x->info.duration > y->info.duration;
+        if (mode == 2) return x->id < y->id;
+        return QString::fromStdString(x->name).compare(QString::fromStdString(y->name), Qt::CaseInsensitive) < 0;
+    });
+    for (const Asset* a : assets) {
+        auto* it = new QListWidgetItem(QString::fromStdString(a->name));
+        it->setData(kRoleAssetId, quint64(a->id));
+        it->setToolTip(QString::fromStdString(a->path) + "\n" + describe(*a) + (a->online ? "" : tr("\nOFFLINE: file not found")));
+        if (thumbs_.contains(a->id)) {
+            it->setIcon(thumbs_.value(a->id));
+        } else {
+            it->setIcon(placeholderIcon(*a));
+            if (a->info.hasVideo && a->online) requestThumbnail(*a);
+        }
+        if (!a->online) it->setForeground(QColor(220, 90, 90));
+        list_->addItem(it);
+        if (std::find(selected.begin(), selected.end(), a->id) != selected.end()) it->setSelected(true);
+    }
+}
+
+void MediaBrowser::requestThumbnail(const Asset& a) {
+    thumbs_.insert(a.id, placeholderIcon(a));  // mark as pending
+    QPointer<MediaBrowser> self(this);
+    std::string path = a.path;
+    Ticks at = a.info.isStill ? 0 : a.info.duration / 10;
+    ObjectId id = a.id;
+    pool_->start([self, path, at, id] {
+        VideoDecoder dec;
+        if (!dec.open(path)) return;
+        ImagePtr img = dec.frameAt(at, kThumb.width(), kThumb.height());
+        if (!img) return;
+        // QPixmap is GUI-thread only: compose on a QImage here, convert on the main thread.
+        QImage frame(img->pixels.data(), img->width, img->height, img->width * 4, QImage::Format_RGBA8888);
+        QImage result(kThumb, QImage::Format_RGB32);
+        result.fill(Qt::black);
+        {
+            QPainter p(&result);
+            p.drawImage(QPoint((kThumb.width() - frame.width()) / 2, (kThumb.height() - frame.height()) / 2), frame);
+        }
+        QMetaObject::invokeMethod(
+            qApp,
+            [self, id, result] {
+                if (!self) return;
+                self->thumbs_.insert(id, QIcon(QPixmap::fromImage(result)));
+                for (int i = 0; i < self->list_->count(); ++i)
+                    if (self->list_->item(i)->data(kRoleAssetId).toULongLong() == id)
+                        self->list_->item(i)->setIcon(self->thumbs_.value(id));
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+}  // namespace vela

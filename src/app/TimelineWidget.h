@@ -1,0 +1,97 @@
+#pragma once
+
+#include "Document.h"
+
+#include <QScrollBar>
+#include <QWidget>
+
+#include <optional>
+
+namespace vela {
+
+enum class EditTool { Select, Trim, Blade };
+
+class TimelineWidget : public QWidget {
+    Q_OBJECT
+public:
+    explicit TimelineWidget(Document* doc, QWidget* parent = nullptr);
+
+    void setPlayhead(Ticks t);
+    Ticks playhead() const { return playhead_; }
+    void setTool(EditTool t);
+    EditTool tool() const { return tool_; }
+    void setSnapping(bool on) { snapping_ = on; update(); }
+    bool snapping() const { return snapping_; }
+    void zoomIn();
+    void zoomOut();
+    void zoomToFit();
+    void setFollowPlayhead(bool on) { follow_ = on; }
+
+    static constexpr const char* kAssetMime = "application/x-vela-asset-ids";
+
+signals:
+    void seekRequested(qint64 t);
+    void statusMessage(const QString& msg);
+    void toolChanged(EditTool t);
+
+protected:
+    void paintEvent(QPaintEvent*) override;
+    void resizeEvent(QResizeEvent*) override;
+    void mousePressEvent(QMouseEvent*) override;
+    void mouseMoveEvent(QMouseEvent*) override;
+    void mouseReleaseEvent(QMouseEvent*) override;
+    void mouseDoubleClickEvent(QMouseEvent*) override;
+    void wheelEvent(QWheelEvent*) override;
+    void leaveEvent(QEvent*) override;
+    void dragEnterEvent(QDragEnterEvent*) override;
+    void dragMoveEvent(QDragMoveEvent*) override;
+    void dragLeaveEvent(QDragLeaveEvent*) override;
+    void dropEvent(QDropEvent*) override;
+
+private:
+    enum class Drag { None, Scrub, TrimStart, TrimEnd, Roll, MovePrimary, MoveConnected, Slip, Slide, Pending };
+    struct Hit {
+        ObjectId id = 0;
+        PlacedClip placed;
+        enum Part { Body, StartEdge, EndEdge } part = Body;
+    };
+
+    double xOf(Ticks t) const;
+    Ticks timeAt(double x) const;
+    Ticks frameSnap(Ticks t) const;
+    Ticks snapTime(Ticks t, ObjectId ignore, bool* snapped = nullptr) const;
+    int laneY(int lane) const;   // top of lane row
+    int laneHeight(int lane) const;
+    int laneAt(int y) const;
+    QRectF clipRect(const PlacedClip& pc) const;
+    std::optional<Hit> hitTest(QPointF p) const;
+    void updateScrollRange();
+    void ensurePlayheadVisible();
+    void computeLaneExtents();
+    void startGesture(Drag d, const Hit& h, QPointF pos);
+
+    Document* doc_;
+    QScrollBar* hbar_;
+    double pxPerSecond_ = 60.0;
+    double scrollX_ = 0;
+    Ticks playhead_ = 0;
+    EditTool tool_ = EditTool::Select;
+    bool snapping_ = true;
+    bool follow_ = true;
+    int maxLaneAbove_ = 1, maxLaneBelow_ = 1;
+
+    Drag drag_ = Drag::None;
+    Drag pendingDrag_ = Drag::None;
+    Hit dragHit_;
+    QPointF pressPos_;
+    Ticks pressTime_ = 0;
+    Ticks snapLine_ = -1;
+    double hoverX_ = -1;
+
+    // Drop preview from the media browser.
+    bool dropActive_ = false;
+    Ticks dropTime_ = 0;
+    int dropLane_ = 0;
+};
+
+}  // namespace vela

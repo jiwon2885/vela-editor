@@ -1,0 +1,513 @@
+#include "vela/media/Media.h"
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/display.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
+#include <libswresample/swresample.h>
+#include <libswscale/swscale.h>
+}
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <thread>
+
+namespace vela {
+
+namespace {
+
+constexpr Ticks kSeekAheadThreshold = 3 * kTicksPerSecond;
+
+std::string avErr(int code) {
+    char buf[AV_ERROR_MAX_STRING_SIZE] = {};
+    av_strerror(code, buf, sizeof buf);
+    return buf;
+}
+
+bool isAttachedPic(const AVStream* st) { return (st->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0; }
+
+int findStream(AVFormatContext* fmt, AVMediaType type) {
+    int idx = av_find_best_stream(fmt, type, -1, -1, nullptr, 0);
+    if (idx >= 0 && type == AVMEDIA_TYPE_VIDEO && isAttachedPic(fmt->streams[idx])) {
+        idx = -1;
+        for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+            auto* st = fmt->streams[i];
+            if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !isAttachedPic(st)) {
+                idx = int(i);
+                break;
+            }
+        }
+    }
+    return idx;
+}
+
+bool isStillFormat(const AVFormatContext* fmt) {
+    std::string n = fmt->iformat ? fmt->iformat->name : "";
+    return n.find("image2") != std::string::npos || (n.size() > 5 && n.ends_with("_pipe"));
+}
+
+// Snap measured rates (e.g. 2997/100) to the exact standard rate (30000/1001).
+FrameRate snapFrameRate(AVRational r) {
+    if (r.num <= 0 || r.den <= 0) return FrameRate(30, 1);
+    static const Rational standard[] = {{24000, 1001}, {24, 1},   {25, 1},          {30000, 1001}, {30, 1},
+                                        {48000, 1001}, {48, 1},   {50, 1},          {60000, 1001}, {60, 1},
+                                        {120000, 1001}, {120, 1}, {15, 1},          {12, 1},       {100, 1},
+                                        {90, 1},       {240, 1},  {10, 1}};
+    double v = double(r.num) / double(r.den);
+    for (const auto& s : standard) {
+        double sv = s.toDouble();
+        if (std::abs(v - sv) / sv < 0.002) return FrameRate(s);
+    }
+    return FrameRate(Rational(r.num, r.den).reduced());
+}
+
+struct FormatHolder {
+    AVFormatContext* fmt = nullptr;
+    ~FormatHolder() {
+        if (fmt) avformat_close_input(&fmt);
+    }
+};
+
+int threadCount() {
+    unsigned n = std::thread::hardware_concurrency();
+    return int(std::clamp(n, 1u, 8u));  // bounded: several decoders may run at once
+}
+
+AVCodecContext* openDecoder(AVFormatContext* fmt, int stream, std::string* error) {
+    AVStream* st = fmt->streams[stream];
+    const AVCodec* codec = avcodec_find_decoder(st->codecpar->codec_id);
+    if (!codec) {
+        if (error) *error = std::string("No decoder for codec ") + avcodec_get_name(st->codecpar->codec_id);
+        return nullptr;
+    }
+    AVCodecContext* ctx = avcodec_alloc_context3(codec);
+    if (!ctx) return nullptr;
+    if (avcodec_parameters_to_context(ctx, st->codecpar) < 0) {
+        avcodec_free_context(&ctx);
+        return nullptr;
+    }
+    ctx->pkt_timebase = st->time_base;
+    ctx->thread_count = threadCount();
+    ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+    int rc = avcodec_open2(ctx, codec, nullptr);
+    if (rc < 0) {
+        if (error) *error = "Cannot open decoder: " + avErr(rc);
+        avcodec_free_context(&ctx);
+        return nullptr;
+    }
+    return ctx;
+}
+
+// Shared receive/send loop. Returns 0 with a frame, AVERROR_EOF at end, other <0 on error.
+int receiveFrame(AVFormatContext* fmt, AVCodecContext* dec, AVPacket* pkt, int stream, AVFrame* out, bool& eof) {
+    while (true) {
+        int rc = avcodec_receive_frame(dec, out);
+        if (rc == 0) return 0;
+        if (rc == AVERROR_EOF) {
+            eof = true;
+            return AVERROR_EOF;
+        }
+        if (rc != AVERROR(EAGAIN)) return rc;
+        rc = av_read_frame(fmt, pkt);
+        if (rc < 0) {
+            avcodec_send_packet(dec, nullptr);  // drain
+            continue;
+        }
+        if (pkt->stream_index == stream) {
+            int s = avcodec_send_packet(dec, pkt);
+            av_packet_unref(pkt);
+            if (s < 0 && s != AVERROR(EAGAIN) && s != AVERROR_INVALIDDATA) return s;
+        } else {
+            av_packet_unref(pkt);
+        }
+    }
+}
+
+int openInput(const std::string& path, AVFormatContext** fmt, std::string* error) {
+    int rc = avformat_open_input(fmt, path.c_str(), nullptr, nullptr);
+    if (rc < 0) {
+        if (error) *error = "Cannot open file: " + avErr(rc);
+        return rc;
+    }
+    rc = avformat_find_stream_info(*fmt, nullptr);
+    if (rc < 0) {
+        if (error) *error = "Cannot read stream info: " + avErr(rc);
+        avformat_close_input(fmt);
+        return rc;
+    }
+    return 0;
+}
+
+}  // namespace
+
+void initMediaLibrary() {
+    static std::once_flag once;
+    std::call_once(once, [] { av_log_set_level(AV_LOG_ERROR); });
+}
+
+std::string ffmpegVersionString() {
+    return std::string("libavcodec ") + AV_STRINGIFY(LIBAVCODEC_VERSION) + ", libavformat " +
+           AV_STRINGIFY(LIBAVFORMAT_VERSION) + " (" + avutil_license() + ")";
+}
+
+Ticks mediaTimeOrigin(AVFormatContext* fmt) {
+    int v = findStream(fmt, AVMEDIA_TYPE_VIDEO);
+    int a = findStream(fmt, AVMEDIA_TYPE_AUDIO);
+    int ref = v >= 0 ? v : a;
+    if (ref < 0) return 0;
+    AVStream* st = fmt->streams[ref];
+    if (st->start_time == AV_NOPTS_VALUE) return 0;
+    return timebaseToTicks(st->start_time, st->time_base.num, st->time_base.den);
+}
+
+ProbeResult probeMedia(const std::string& path) {
+    initMediaLibrary();
+    ProbeResult r;
+    FormatHolder h;
+    if (openInput(path, &h.fmt, &r.error) < 0) return r;
+    AVFormatContext* fmt = h.fmt;
+    MediaInfo& m = r.info;
+    m.container = fmt->iformat ? fmt->iformat->name : "";
+    if (fmt->pb) m.fileSize = avio_size(fmt->pb);
+    Ticks origin = mediaTimeOrigin(fmt);
+
+    int v = findStream(fmt, AVMEDIA_TYPE_VIDEO);
+    int a = findStream(fmt, AVMEDIA_TYPE_AUDIO);
+    if (v < 0 && a < 0) {
+        r.error = "No video or audio streams";
+        return r;
+    }
+    Ticks dur = 0;
+    if (v >= 0) {
+        AVStream* st = fmt->streams[v];
+        auto* par = st->codecpar;
+        m.hasVideo = true;
+        m.width = par->width;
+        m.height = par->height;
+        m.videoCodec = avcodec_get_name(par->codec_id);
+        m.pixelFormat = par->format >= 0 ? av_get_pix_fmt_name(AVPixelFormat(par->format)) : "";
+        m.videoBitrate = par->bit_rate;
+        if (par->sample_aspect_ratio.num > 0) m.sampleAspect = {par->sample_aspect_ratio.num, par->sample_aspect_ratio.den};
+        m.frameRate = snapFrameRate(av_guess_frame_rate(fmt, st, nullptr));
+        AVRational avg = st->avg_frame_rate, rr = st->r_frame_rate;
+        if (avg.num > 0 && rr.num > 0) {
+            double d = std::abs(av_q2d(avg) - av_q2d(rr)) / av_q2d(rr);
+            m.variableFrameRate = d > 0.01;
+        }
+        if (const AVPacketSideData* sd = av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data,
+                                                                 AV_PKT_DATA_DISPLAYMATRIX)) {
+            double rot = av_display_rotation_get(reinterpret_cast<const int32_t*>(sd->data));
+            if (!std::isnan(rot)) m.rotation = int(std::lround(-rot)) % 360;
+            if (m.rotation < 0) m.rotation += 360;
+        }
+        m.isStill = isStillFormat(fmt) || (st->nb_frames == 1 && fmt->duration <= 0);
+        if (st->duration != AV_NOPTS_VALUE && st->duration > 0)
+            dur = timebaseToTicks(st->duration, st->time_base.num, st->time_base.den);
+    }
+    if (a >= 0) {
+        AVStream* st = fmt->streams[a];
+        auto* par = st->codecpar;
+        m.hasAudio = true;
+        m.sampleRate = par->sample_rate;
+        m.channels = par->ch_layout.nb_channels;
+        m.audioCodec = avcodec_get_name(par->codec_id);
+        if (!m.hasVideo && st->duration != AV_NOPTS_VALUE && st->duration > 0)
+            dur = timebaseToTicks(st->duration, st->time_base.num, st->time_base.den);
+    }
+    if (dur <= 0 && fmt->duration > 0) {
+        Ticks containerStart =
+            fmt->start_time != AV_NOPTS_VALUE ? timebaseToTicks(fmt->start_time, 1, AV_TIME_BASE) : origin;
+        dur = timebaseToTicks(fmt->duration, 1, AV_TIME_BASE) - (origin - containerStart);
+    }
+    m.duration = m.isStill ? 0 : std::max<Ticks>(0, dur);
+    if (!m.isStill && m.duration <= 0) {
+        r.error = "Could not determine media duration";
+        return r;
+    }
+    r.ok = true;
+    return r;
+}
+
+// =====================================================================================
+// VideoDecoder
+// =====================================================================================
+
+VideoDecoder::VideoDecoder() = default;
+
+VideoDecoder::~VideoDecoder() {
+    av_frame_free(&current_);
+    av_frame_free(&pending_);
+    av_packet_free(&pkt_);
+    avcodec_free_context(&dec_);
+    if (fmt_) avformat_close_input(&fmt_);
+    sws_freeContext(sws_);
+}
+
+bool VideoDecoder::isOpen() const { return dec_ != nullptr; }
+
+bool VideoDecoder::open(const std::string& path, std::string* error) {
+    initMediaLibrary();
+    auto pr = probeMedia(path);
+    if (!pr.ok) {
+        if (error) *error = pr.error;
+        return false;
+    }
+    info_ = pr.info;
+    if (!info_.hasVideo) {
+        if (error) *error = "File has no video stream";
+        return false;
+    }
+    if (openInput(path, &fmt_, error) < 0) return false;
+    stream_ = findStream(fmt_, AVMEDIA_TYPE_VIDEO);
+    origin_ = mediaTimeOrigin(fmt_);
+    dec_ = openDecoder(fmt_, stream_, error);
+    if (!dec_) return false;
+    pkt_ = av_packet_alloc();
+    return true;
+}
+
+Ticks VideoDecoder::framePts(const AVFrame* f) const {
+    int64_t ts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
+    if (ts == AV_NOPTS_VALUE) return 0;
+    const AVRational tb = fmt_->streams[stream_]->time_base;
+    return timebaseToTicks(ts, tb.num, tb.den) - origin_;
+}
+
+bool VideoDecoder::seekTo(Ticks t) {
+    ++seeks_;
+    av_frame_free(&current_);
+    av_frame_free(&pending_);
+    eof_ = false;
+    const AVRational tb = fmt_->streams[stream_]->time_base;
+    int64_t ts = ticksToTimebase(std::max<Ticks>(0, t) + origin_, tb.num, tb.den);
+    int rc = av_seek_frame(fmt_, stream_, ts, AVSEEK_FLAG_BACKWARD);
+    if (rc < 0) rc = av_seek_frame(fmt_, stream_, ts, AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_ANY);
+    avcodec_flush_buffers(dec_);
+    return rc >= 0;
+}
+
+AVFrame* VideoDecoder::decodeNext() {
+    if (eof_) return nullptr;
+    AVFrame* f = av_frame_alloc();
+    int rc = receiveFrame(fmt_, dec_, pkt_, stream_, f, eof_);
+    if (rc < 0) {
+        av_frame_free(&f);
+        if (rc != AVERROR_EOF) eof_ = true;
+        return nullptr;
+    }
+    ++decoded_;
+    return f;
+}
+
+ImagePtr VideoDecoder::frameAt(Ticks t, int maxW, int maxH) {
+    if (!isOpen()) return nullptr;
+    if (info_.isStill) {
+        if (!current_) {
+            seekTo(0);
+            current_ = decodeNext();
+        }
+        return current_ ? convert(current_, maxW, maxH) : nullptr;
+    }
+    // Fast path: the current frame is still the one displayed at t.
+    if (current_ && framePts(current_) <= t && (pending_ ? framePts(pending_) > t : eof_))
+        return convert(current_, maxW, maxH);
+
+    Ticks known = pending_ ? framePts(pending_) : (current_ ? framePts(current_) : INT64_MIN);
+    bool backward = current_ && t < framePts(current_);
+    bool farAhead = !current_ || t > known + kSeekAheadThreshold;
+    if (backward || farAhead) seekTo(t);
+
+    while (true) {
+        AVFrame* f = pending_ ? pending_ : decodeNext();
+        pending_ = nullptr;
+        if (!f) break;  // EOF: hold the last frame
+        if (framePts(f) <= t) {
+            av_frame_free(&current_);
+            current_ = f;
+            continue;
+        }
+        if (!current_) {  // requested time precedes the first decodable frame
+            current_ = f;
+            break;
+        }
+        pending_ = f;
+        break;
+    }
+    return current_ ? convert(current_, maxW, maxH) : nullptr;
+}
+
+ImagePtr VideoDecoder::convert(AVFrame* f, int maxW, int maxH) {
+    Ticks pts = framePts(f);
+    // Display size honours the sample aspect ratio.
+    double sar = (f->sample_aspect_ratio.num > 0 && f->sample_aspect_ratio.den > 0) ? av_q2d(f->sample_aspect_ratio)
+                                                                                     : 1.0;
+    double dispW = f->width * sar, dispH = f->height;
+    double s = 1.0;
+    if (maxW > 0 && maxH > 0) s = std::min(double(maxW) / dispW, double(maxH) / dispH);
+    int w = std::max(2, int(std::lround(dispW * s)) & ~1);
+    int h = std::max(2, int(std::lround(dispH * s)) & ~1);
+    if (cachedImage_ && cachedPts_ == pts && cachedW_ == w && cachedH_ == h) return cachedImage_;
+
+    sws_ = sws_getCachedContext(sws_, f->width, f->height, AVPixelFormat(f->format), w, h, AV_PIX_FMT_RGBA,
+                                SWS_BICUBIC, nullptr, nullptr, nullptr);
+    if (!sws_) return nullptr;
+    int cs = f->colorspace == AVCOL_SPC_BT709 || (f->colorspace == AVCOL_SPC_UNSPECIFIED && f->height >= 720)
+                 ? SWS_CS_ITU709
+                 : SWS_CS_DEFAULT;
+    if (f->colorspace == AVCOL_SPC_BT2020_NCL || f->colorspace == AVCOL_SPC_BT2020_CL) cs = SWS_CS_BT2020;
+    const int* coeffs = sws_getCoefficients(cs);
+    int srcRange = f->color_range == AVCOL_RANGE_JPEG ? 1 : 0;
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(AVPixelFormat(f->format));
+    if (desc && (desc->flags & AV_PIX_FMT_FLAG_RGB)) srcRange = 1;
+    sws_setColorspaceDetails(sws_, coeffs, srcRange, sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
+
+    auto img = std::make_shared<Image>(w, h);
+    img->pts = pts;
+    img->hasAlpha = desc && (desc->flags & AV_PIX_FMT_FLAG_ALPHA);
+    uint8_t* dst[4] = {img->pixels.data(), nullptr, nullptr, nullptr};
+    int dstStride[4] = {w * 4, 0, 0, 0};
+    sws_scale(sws_, f->data, f->linesize, 0, f->height, dst, dstStride);
+    cachedImage_ = img;
+    cachedPts_ = pts;
+    cachedW_ = w;
+    cachedH_ = h;
+    return img;
+}
+
+// =====================================================================================
+// AudioDecoder
+// =====================================================================================
+
+AudioDecoder::AudioDecoder() = default;
+
+AudioDecoder::~AudioDecoder() {
+    av_frame_free(&frame_);
+    av_packet_free(&pkt_);
+    avcodec_free_context(&dec_);
+    if (fmt_) avformat_close_input(&fmt_);
+    swr_free(&swr_);
+}
+
+bool AudioDecoder::isOpen() const { return dec_ != nullptr && swr_ != nullptr; }
+
+bool AudioDecoder::open(const std::string& path, int outRate, int outChannels, std::string* error) {
+    initMediaLibrary();
+    outRate_ = outRate;
+    outCh_ = outChannels;
+    if (openInput(path, &fmt_, error) < 0) return false;
+    stream_ = findStream(fmt_, AVMEDIA_TYPE_AUDIO);
+    if (stream_ < 0) {
+        if (error) *error = "File has no audio stream";
+        return false;
+    }
+    origin_ = mediaTimeOrigin(fmt_);
+    dec_ = openDecoder(fmt_, stream_, error);
+    if (!dec_) return false;
+    if (dec_->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
+        int n = dec_->ch_layout.nb_channels;
+        av_channel_layout_uninit(&dec_->ch_layout);
+        av_channel_layout_default(&dec_->ch_layout, n > 0 ? n : 2);
+    }
+    AVChannelLayout outLayout;
+    av_channel_layout_default(&outLayout, outCh_);
+    int rc = swr_alloc_set_opts2(&swr_, &outLayout, AV_SAMPLE_FMT_FLT, outRate_, &dec_->ch_layout, dec_->sample_fmt,
+                                 dec_->sample_rate, 0, nullptr);
+    av_channel_layout_uninit(&outLayout);
+    if (rc < 0 || swr_init(swr_) < 0) {
+        if (error) *error = "Cannot initialise audio resampler";
+        swr_free(&swr_);
+        return false;
+    }
+    pkt_ = av_packet_alloc();
+    frame_ = av_frame_alloc();
+    return true;
+}
+
+bool AudioDecoder::seekTo(int64_t sample) {
+    ++seeks_;
+    fifo_.clear();
+    positioned_ = false;
+    eof_ = false;
+    const AVRational tb = fmt_->streams[stream_]->time_base;
+    Ticks t = samplesToTicks(std::max<int64_t>(0, sample), outRate_);
+    int64_t ts = ticksToTimebase(t + origin_, tb.num, tb.den);
+    int rc = av_seek_frame(fmt_, stream_, ts, AVSEEK_FLAG_BACKWARD);
+    avcodec_flush_buffers(dec_);
+    swr_close(swr_);
+    swr_init(swr_);
+    if (rc < 0) {  // unseekable: rewind to start
+        av_seek_frame(fmt_, stream_, 0, AVSEEK_FLAG_BACKWARD);
+    }
+    return rc >= 0;
+}
+
+bool AudioDecoder::decodeMore() {
+    if (eof_) return false;
+    int rc = receiveFrame(fmt_, dec_, pkt_, stream_, frame_, eof_);
+    if (rc < 0) {
+        eof_ = true;
+        // flush resampler tail
+        int pending = swr_get_out_samples(swr_, 0);
+        if (pending > 0) {
+            std::vector<float> tail(size_t(pending) * size_t(outCh_));
+            uint8_t* outPtr = reinterpret_cast<uint8_t*>(tail.data());
+            int n = swr_convert(swr_, &outPtr, pending, nullptr, 0);
+            if (n > 0) fifo_.insert(fifo_.end(), tail.begin(), tail.begin() + n * outCh_);
+        }
+        return false;
+    }
+    if (!positioned_) {
+        int64_t ts = frame_->best_effort_timestamp != AV_NOPTS_VALUE ? frame_->best_effort_timestamp : frame_->pts;
+        const AVRational tb = fmt_->streams[stream_]->time_base;
+        Ticks local = ts == AV_NOPTS_VALUE ? 0 : timebaseToTicks(ts, tb.num, tb.den) - origin_;
+        fifoStart_ = mulDivRound(local, outRate_, kTicksPerSecond);
+        positioned_ = true;
+    }
+    int maxOut = swr_get_out_samples(swr_, frame_->nb_samples);
+    std::vector<float> buf(size_t(std::max(maxOut, 0)) * size_t(outCh_));
+    uint8_t* outPtr = reinterpret_cast<uint8_t*>(buf.data());
+    int n = swr_convert(swr_, &outPtr, maxOut, const_cast<const uint8_t**>(frame_->extended_data), frame_->nb_samples);
+    av_frame_unref(frame_);
+    if (n > 0) fifo_.insert(fifo_.end(), buf.begin(), buf.begin() + n * outCh_);
+    return true;
+}
+
+void AudioDecoder::read(int64_t startSample, int frames, float* out) {
+    std::fill(out, out + size_t(frames) * size_t(outCh_), 0.0f);
+    if (!isOpen() || frames <= 0) return;
+    auto fifoEnd = [&] { return fifoStart_ + int64_t(fifo_.size() / size_t(outCh_)); };
+    bool needSeek = !positioned_ || startSample < fifoStart_ || startSample > fifoEnd() + outRate_ / 2;
+    if (needSeek && !(eof_ && positioned_ && startSample >= fifoStart_)) {
+        seekTo(startSample);
+        while (!positioned_ && decodeMore()) {
+        }
+        if (!positioned_) {  // nothing decodable at/after this point
+            fifoStart_ = startSample;
+            positioned_ = true;
+        }
+    }
+    int64_t want = startSample + frames;
+    while (fifoEnd() < want && decodeMore()) {
+    }
+    int64_t from = std::max(startSample, fifoStart_);
+    int64_t to = std::min(want, fifoEnd());
+    if (to > from) {
+        const float* src = fifo_.data() + size_t(from - fifoStart_) * size_t(outCh_);
+        std::memcpy(out + size_t(from - startSample) * size_t(outCh_), src,
+                    size_t(to - from) * size_t(outCh_) * sizeof(float));
+    }
+    // Drop consumed samples to bound memory (keep a little history for small rewinds).
+    int64_t keepFrom = startSample - outRate_ / 10;
+    if (keepFrom > fifoStart_) {
+        int64_t drop = std::min<int64_t>(keepFrom - fifoStart_, int64_t(fifo_.size() / size_t(outCh_)));
+        fifo_.erase(fifo_.begin(), fifo_.begin() + drop * outCh_);
+        fifoStart_ += drop;
+    }
+}
+
+}  // namespace vela

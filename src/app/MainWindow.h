@@ -1,0 +1,85 @@
+#pragma once
+
+#include "Document.h"
+
+#include <QMainWindow>
+
+class QLabel;
+class QAction;
+class QSplitter;
+class QComboBox;
+class QToolButton;
+
+namespace vela {
+
+class PlaybackEngine;
+class ViewerWidget;
+class TimelineWidget;
+class MediaBrowser;
+class Inspector;
+
+class MainWindow : public QMainWindow {
+    Q_OBJECT
+public:
+    MainWindow();
+    ~MainWindow() override;
+    bool openFile(const QString& path);
+    void importPaths(const QStringList& paths);
+
+protected:
+    void closeEvent(QCloseEvent*) override;
+    void dragEnterEvent(QDragEnterEvent*) override;
+    void dropEvent(QDropEvent*) override;
+
+private:
+    void buildUi();
+    void buildActions();
+    void updateTitle();
+    void updateActions();
+    void updateTimecode(Ticks t);
+    bool maybeSave();
+    void newProject();
+    void openProject();
+    bool save();
+    bool saveAs();
+    void importMedia();
+    void exportMovie();
+    void sequenceSettings();
+    void autosave();
+    void checkRecovery();
+    QString autosavePath() const;
+
+    // Edits driven by keyboard/menu.
+    void sourceEdit(int kind);  // 0 append, 1 insert, 2 connect, 3 overwrite
+    void deleteSelection(int mode);  // 0 ripple, 1 replace with gap, 2 keep connected
+    void trimToPlayhead(bool start);
+    void nudge(int frames);
+    void stepFrames(int frames);
+    void jumpEdit(int dir);
+    ObjectId clipUnderPlayhead() const;
+    void report(const EditResult& r);
+    void applyPreviewQuality();
+
+    Document* doc_;
+    PlaybackEngine* playback_;
+    ViewerWidget* viewer_;
+    TimelineWidget* timeline_;
+    MediaBrowser* browser_;
+    Inspector* inspector_;
+    QSplitter* vsplit_ = nullptr;
+    QSplitter* hsplit_ = nullptr;
+    QLabel* timecode_ = nullptr;
+    QLabel* durationLabel_ = nullptr;
+    QToolButton* playBtn_ = nullptr;
+    QComboBox* quality_ = nullptr;
+    QAction* undoAct_ = nullptr;
+    QAction* redoAct_ = nullptr;
+    QAction* snapAct_ = nullptr;
+    QAction* selectToolAct_ = nullptr;
+    QAction* trimToolAct_ = nullptr;
+    QAction* bladeToolAct_ = nullptr;
+    QSize viewerPixels_{960, 540};
+    QString autosaveId_;
+};
+
+}  // namespace vela

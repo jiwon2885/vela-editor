@@ -1,0 +1,28 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "vela",
+  "version-string": "0.1.0",
+  "description": "Vela - cross-platform professional video editor",
+  "builtin-baseline": "0e54c56a29db185d784a3afeb864b8ca822c1866",
+  "dependencies": [
+    {
+      "name": "ffmpeg",
+      "default-features": false,
+      "features": [
+        "avcodec",
+        "avformat",
+        "avfilter",
+        "swresample",
+        "swscale"
+      ]
+    },
+    {
+      "name": "ffmpeg",
+      "default-features": false,
+      "features": [ "nvcodec" ],
+      "platform": "windows & x64"
+    },
+    "nlohmann-json",
+    "catch2"
+  ]
+}

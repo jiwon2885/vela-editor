@@ -1,0 +1,23 @@
+# Build output
+/build/
+/out/
+/vcpkg_installed/
+CMakeUserPresets.json
+*.user
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.swp
+
+# Test and scratch media
+/testdata/generated/
+*.ppm
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Tool logs
+*.log

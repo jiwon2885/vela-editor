@@ -1,0 +1,150 @@
+// Magnetic timeline engine: layout resolution and edit operations on a Sequence.
+//
+// Behavioral spec: docs/research/fcp-behavior.md (sections 1, 2, 4 and test table §12).
+// All operations are pure model mutations; undo is provided by EditHistory snapshots.
+// Every mutating operation returns an EditResult; on failure the sequence is unchanged.
+#pragma once
+
+#include "vela/core/Model.h"
+
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace vela {
+
+// A clip resolved to absolute timeline time.
+struct PlacedClip {
+    const Clip* clip = nullptr;
+    TimeRange range;          // absolute timeline range
+    int lane = 0;             // absolute lane (primary = 0)
+    ObjectId parentId = 0;    // clip it is anchored to (0 for primary storyline items)
+    int depth = 0;            // 0 = primary storyline item, 1 = connected, ...
+};
+
+struct EditResult {
+    bool ok = true;
+    std::string error;
+    static EditResult fail(std::string msg) { return {false, std::move(msg)}; }
+    explicit operator bool() const { return ok; }
+};
+
+// Read-only layout helpers usable on const sequences (renderer, export, UI painting).
+std::vector<PlacedClip> layoutSequence(const Sequence& seq);
+Ticks sequenceDuration(const Sequence& seq);
+
+// Returns the usable source range for a clip: [minStart, maxEnd) in local time.
+// Gaps and stills are unbounded.
+struct MediaLimits {
+    Ticks minStart = INT64_MIN / 4;
+    Ticks maxEnd = INT64_MAX / 4;
+};
+using LimitsFn = std::function<MediaLimits(const Clip&)>;
+
+class Timeline {
+public:
+    Timeline(Sequence& seq, ObjectId& idCounter, LimitsFn limits = {});
+
+    // ---- queries ---------------------------------------------------------------
+    Ticks duration() const;
+    Ticks frameDuration() const { return seq_.format.frameRate.frameDuration(); }
+    Ticks positionOfPrimary(size_t index) const;
+    // Index of the primary item covering t (t in [pos, pos+dur)); -1 if none.
+    int primaryIndexAt(Ticks t) const;
+    // All clips flattened with absolute ranges (primary first, then connected depth-first).
+    std::vector<PlacedClip> layout() const;
+    // Absolute range of any clip by id; nullopt if not found.
+    std::optional<PlacedClip> find(ObjectId id) const;
+    // Edit points (clip boundaries) on the primary storyline, including 0 and end.
+    std::vector<Ticks> editPoints() const;
+
+    // ---- clip construction -----------------------------------------------------
+    Clip makeMediaClip(const Asset& asset, Ticks sourceIn, Ticks duration);
+    Clip makeGap(Ticks duration);
+
+    // ---- source-to-timeline edits (§4.1) --------------------------------------
+    EditResult append(Clip clip);                        // E
+    EditResult insert(Clip clip, Ticks at);              // W: splits mid-clip, ripples
+    EditResult overwrite(Clip clip, Ticks at);           // D: no ripple
+    EditResult connect(Clip clip, Ticks at, int lane);   // Q: lane>0 video, <0 audio
+    EditResult insertGap(Ticks at, Ticks duration);      // Option-W
+
+    // ---- cutting / deleting (§1.5, §4.2) ------------------------------------
+    EditResult blade(Ticks at);                          // Cmd-B on primary
+    EditResult bladeAll(Ticks at);                       // Shift-Cmd-B (primary + connected)
+    EditResult bladeClip(ObjectId id, Ticks at);         // Blade tool click on a specific clip
+    EditResult remove(const std::vector<ObjectId>& ids); // Delete (ripple, connected deleted)
+    EditResult removeKeepConnected(ObjectId id);         // ` + Delete
+    EditResult replaceWithGap(const std::vector<ObjectId>& ids); // Shift-Delete
+    EditResult removeRange(TimeRange range);             // range delete on primary
+    EditResult joinThroughEdit(ObjectId leftId);         // join left clip with its right neighbour
+
+    // ---- trimming (§4.3) ------------------------------------------------------
+    // Ripple trims: delta > 0 moves the edge right.
+    EditResult rippleTrimStart(ObjectId id, Ticks delta);
+    EditResult rippleTrimEnd(ObjectId id, Ticks delta);
+    EditResult roll(ObjectId leftId, Ticks delta);       // edit between left and its right neighbour
+    EditResult slip(ObjectId id, Ticks delta);
+    EditResult slide(ObjectId id, Ticks delta);
+
+    // ---- moving ---------------------------------------------------------------
+    // Select-tool reorder: remove primary item and re-insert at edit point nearest `at`.
+    EditResult movePrimary(ObjectId id, Ticks at);
+    // Move a connected clip to absolute time / lane; re-anchors to the primary item under it.
+    EditResult moveConnected(ObjectId id, Ticks newStart, int lane);
+    EditResult setClipSettings(ObjectId id, const ClipSettings& s);
+    EditResult duplicateAfter(ObjectId id);              // copy placed right after original
+
+    // ---- markers ---------------------------------------------------------------
+    EditResult addMarker(Ticks at, std::string name);
+    EditResult removeMarker(ObjectId id);
+
+    // Verifies structural invariants (used by tests and debug builds).
+    std::string validate() const;
+
+private:
+    struct Located {
+        std::vector<Clip>* container = nullptr;  // vector holding the clip
+        size_t index = 0;
+        Clip* parent = nullptr;                  // owner clip if anchored / spine item
+        bool inSpine = false;                    // part of a magnetic storyline container
+    };
+    std::optional<Located> locate(ObjectId id);
+    Clip* clipById(ObjectId id);
+
+    void normalizePrimary();                     // merge/remove zero gaps, trailing gaps
+    // Split primary item at absolute time t (t strictly inside). Returns index of right half.
+    int splitPrimaryAt(Ticks t);
+    // Split a clip into two at local time `localT`, distributing anchored clips.
+    std::pair<Clip, Clip> splitClip(const Clip& c, Ticks localT);
+    // Attach a connected clip so its first frame lands at absolute time t.
+    void attachAt(Clip child, Ticks t, bool avoidCollisions);
+    int freeLane(Ticks absStart, Ticks dur, int desiredLane, ObjectId ignoreId) const;
+    MediaLimits limitsOf(const Clip& c) const;
+    void collectAbsolute(const Clip& c, Ticks absStart, std::vector<std::pair<Clip, Ticks>>& out) const;
+
+    Sequence& seq_;
+    ObjectId& nextId_;
+    LimitsFn limits_;
+};
+
+// Snapshot-based undo/redo for a Sequence.
+class EditHistory {
+public:
+    explicit EditHistory(size_t maxDepth = 200) : max_(maxDepth) {}
+    // Record the state BEFORE a mutation.
+    void push(const Sequence& before, std::string label);
+    bool canUndo() const { return !undo_.empty(); }
+    bool canRedo() const { return !redo_.empty(); }
+    std::string undoLabel() const { return undo_.empty() ? "" : undo_.back().second; }
+    std::string redoLabel() const { return redo_.empty() ? "" : redo_.back().second; }
+    bool undo(Sequence& current);
+    bool redo(Sequence& current);
+    void clear() { undo_.clear(); redo_.clear(); }
+
+private:
+    size_t max_;
+    std::vector<std::pair<Sequence, std::string>> undo_, redo_;
+};
+
+}  // namespace vela

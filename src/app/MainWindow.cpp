@@ -1,0 +1,678 @@
+#include "MainWindow.h"
+
+#include "ExportDialog.h"
+#include "Inspector.h"
+#include "MediaBrowser.h"
+#include "Playback.h"
+#include "Theme.h"
+#include "TimelineWidget.h"
+#include "ViewerWidget.h"
+
+#include <QActionGroup>
+#include <QApplication>
+#include <QCloseEvent>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFormLayout>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QMenuBar>
+#include <QMessageBox>
+#include <QMimeData>
+#include <QSettings>
+#include <QSpinBox>
+#include <QSplitter>
+#include <QStandardPaths>
+#include <QStatusBar>
+#include <QTimer>
+#include <QToolBar>
+#include <QToolButton>
+#include <QUuid>
+#include <QVBoxLayout>
+
+namespace vela {
+
+namespace {
+const char* kMediaFilter =
+    "Media (*.mp4 *.mov *.m4v *.mkv *.avi *.mxf *.mts *.m2ts *.webm *.wav *.mp3 *.m4a *.aac *.flac *.aif *.aiff "
+    "*.png *.jpg *.jpeg *.tif *.tiff *.bmp);;All files (*)";
+}
+
+MainWindow::MainWindow() {
+    doc_ = new Document(this);
+    playback_ = new PlaybackEngine(this);
+    autosaveId_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    buildUi();
+    buildActions();
+    setAcceptDrops(true);
+
+    connect(doc_, &Document::changed, this, [this] {
+        playback_->setSnapshot(doc_->snapshot());
+        const auto& f = doc_->sequence().format;
+        viewer_->setAspect(f.width, f.height);
+        viewer_->setOverlayText(doc_->sequence().primary.empty() ? tr("Import media and add it to the timeline") : QString());
+        updateTimecode(playback_->position());
+        updateActions();
+    });
+    connect(doc_, &Document::fileStateChanged, this, &MainWindow::updateTitle);
+    connect(doc_, &Document::selectionChanged, this, &MainWindow::updateActions);
+    connect(playback_, &PlaybackEngine::frameReady, this, [this](const QImage& img, qint64) { viewer_->setFrame(img); });
+    connect(playback_, &PlaybackEngine::positionChanged, this, [this](qint64 t) {
+        timeline_->setPlayhead(t);
+        updateTimecode(t);
+    });
+    connect(playback_, &PlaybackEngine::playingChanged, this, [this](bool playing) {
+        playBtn_->setText(playing ? QStringLiteral("❚❚") : QStringLiteral("▶"));
+        if (!playing && playback_->droppedFrames() > 0)
+            statusBar()->showMessage(tr("Playback dropped %1 frames").arg(playback_->droppedFrames()), 4000);
+    });
+    connect(timeline_, &TimelineWidget::seekRequested, playback_, [this](qint64 t) { playback_->seek(t); });
+    connect(timeline_, &TimelineWidget::statusMessage, this, [this](const QString& m) { statusBar()->showMessage(m, 3000); });
+    connect(viewer_, &ViewerWidget::resized, this, [this](QSize px) {
+        viewerPixels_ = px;
+        applyPreviewQuality();
+    });
+
+    auto* autosaveTimer = new QTimer(this);
+    connect(autosaveTimer, &QTimer::timeout, this, &MainWindow::autosave);
+    autosaveTimer->start(60'000);
+
+    playback_->setSnapshot(doc_->snapshot());
+    updateTitle();
+    updateActions();
+    updateTimecode(0);
+    QTimer::singleShot(0, this, &MainWindow::checkRecovery);
+}
+
+MainWindow::~MainWindow() {
+    QSettings s;
+    s.setValue("window/geometry", saveGeometry());
+    s.setValue("window/vsplit", vsplit_->saveState());
+    s.setValue("window/hsplit", hsplit_->saveState());
+}
+
+void MainWindow::buildUi() {
+    browser_ = new MediaBrowser(doc_);
+    inspector_ = new Inspector(doc_);
+    viewer_ = new ViewerWidget;
+    timeline_ = new TimelineWidget(doc_);
+
+    // Viewer + transport
+    auto* viewerPanel = new QWidget;
+    auto* vl = new QVBoxLayout(viewerPanel);
+    vl->setContentsMargins(0, 0, 0, 0);
+    vl->setSpacing(0);
+    vl->addWidget(viewer_, 1);
+    auto* transport = new QWidget;
+    transport->setStyleSheet("background: #25252a;");
+    auto* tl = new QHBoxLayout(transport);
+    tl->setContentsMargins(8, 4, 8, 4);
+    quality_ = new QComboBox;
+    quality_->addItem(tr("Full quality"), 1.0);
+    quality_->addItem(tr("Half"), 0.5);
+    quality_->addItem(tr("Quarter"), 0.25);
+    quality_->setToolTip(tr("Preview resolution (export always renders at full quality)"));
+    connect(quality_, &QComboBox::currentIndexChanged, this, &MainWindow::applyPreviewQuality);
+    timecode_ = new QLabel;
+    timecode_->setObjectName("timecode");
+    durationLabel_ = new QLabel;
+    durationLabel_->setStyleSheet("color: #8a8a92;");
+    auto mkBtn = [&](const QString& text, const QString& tip, auto fn) {
+        auto* b = new QToolButton;
+        b->setText(text);
+        b->setToolTip(tip);
+        connect(b, &QToolButton::clicked, this, fn);
+        return b;
+    };
+    tl->addWidget(quality_);
+    tl->addStretch(1);
+    tl->addWidget(mkBtn("⏮", tr("Go to start (Home)"), [this] { playback_->seek(0); }));
+    tl->addWidget(mkBtn("◀", tr("Previous frame (Left)"), [this] { stepFrames(-1); }));
+    playBtn_ = mkBtn("▶", tr("Play/Pause (Space)"), [this] { playback_->togglePlay(); });
+    tl->addWidget(playBtn_);
+    tl->addWidget(mkBtn("▶|", tr("Next frame (Right)"), [this] { stepFrames(1); }));
+    tl->addWidget(mkBtn("⏭", tr("Go to end (End)"), [this] {
+        playback_->seek(doc_->sequence().format.frameRate.floorToFrame(std::max<Ticks>(0, sequenceDuration(doc_->sequence()) - 1)));
+    }));
+    tl->addStretch(1);
+    tl->addWidget(timecode_);
+    tl->addWidget(durationLabel_);
+    vl->addWidget(transport);
+
+    hsplit_ = new QSplitter(Qt::Horizontal);
+    hsplit_->addWidget(browser_);
+    hsplit_->addWidget(viewerPanel);
+    hsplit_->addWidget(inspector_);
+    hsplit_->setStretchFactor(0, 2);
+    hsplit_->setStretchFactor(1, 5);
+    hsplit_->setStretchFactor(2, 2);
+    hsplit_->setSizes({360, 900, 300});
+
+    // Timeline with its own toolbar.
+    auto* timelinePanel = new QWidget;
+    auto* tv = new QVBoxLayout(timelinePanel);
+    tv->setContentsMargins(0, 0, 0, 0);
+    tv->setSpacing(0);
+    auto* tbar = new QToolBar;
+    tbar->setObjectName("timelineToolbar");
+    tv->addWidget(tbar);
+    tv->addWidget(timeline_, 1);
+
+    vsplit_ = new QSplitter(Qt::Vertical);
+    vsplit_->addWidget(hsplit_);
+    vsplit_->addWidget(timelinePanel);
+    vsplit_->setStretchFactor(0, 3);
+    vsplit_->setStretchFactor(1, 2);
+    setCentralWidget(vsplit_);
+    resize(1500, 920);
+
+    QSettings s;
+    restoreGeometry(s.value("window/geometry").toByteArray());
+    vsplit_->restoreState(s.value("window/vsplit").toByteArray());
+    hsplit_->restoreState(s.value("window/hsplit").toByteArray());
+
+    connect(browser_, &MediaBrowser::importRequested, this, &MainWindow::importMedia);
+    statusBar()->showMessage(tr("Ready"));
+}
+
+void MainWindow::buildActions() {
+    auto add = [this](QMenu* m, const QString& text, const QKeySequence& key, auto fn) {
+        QAction* a = m->addAction(text);
+        if (!key.isEmpty()) a->setShortcut(key);
+        a->setShortcutContext(Qt::WindowShortcut);
+        connect(a, &QAction::triggered, this, fn);
+        addAction(a);
+        return a;
+    };
+
+    QMenu* file = menuBar()->addMenu(tr("&File"));
+    add(file, tr("&New Project"), QKeySequence::New, [this] { newProject(); });
+    add(file, tr("&Open Project…"), QKeySequence::Open, [this] { openProject(); });
+    file->addSeparator();
+    add(file, tr("&Save"), QKeySequence::Save, [this] { save(); });
+    add(file, tr("Save &As…"), QKeySequence("Ctrl+Shift+S"), [this] { saveAs(); });
+    file->addSeparator();
+    add(file, tr("&Import Media…"), QKeySequence("Ctrl+I"), [this] { importMedia(); });
+    add(file, tr("&Export…"), QKeySequence("Ctrl+E"), [this] { exportMovie(); });
+    file->addSeparator();
+    add(file, tr("Sequence Settings…"), QKeySequence(), [this] { sequenceSettings(); });
+    file->addSeparator();
+    add(file, tr("&Quit"), QKeySequence::Quit, [this] { close(); });
+
+    QMenu* edit = menuBar()->addMenu(tr("&Edit"));
+    undoAct_ = add(edit, tr("&Undo"), QKeySequence::Undo, [this] { doc_->undo(); });
+    redoAct_ = add(edit, tr("&Redo"), QKeySequence("Ctrl+Shift+Z"), [this] { doc_->redo(); });
+    edit->addSeparator();
+    QAction* del = add(edit, tr("&Delete"), QKeySequence(Qt::Key_Delete), [this] { deleteSelection(0); });
+    del->setShortcuts({QKeySequence(Qt::Key_Delete), QKeySequence(Qt::Key_Backspace)});
+    add(edit, tr("Replace with &Gap"), QKeySequence("Shift+Del"), [this] { deleteSelection(1); });
+    add(edit, tr("Delete, Keep Connected Clips"), QKeySequence("Alt+Del"), [this] { deleteSelection(2); });
+    add(edit, tr("Duplicate"), QKeySequence(), [this] {
+        for (ObjectId id : doc_->selection()) report(doc_->edit(tr("Duplicate"), [id](Timeline& t) { return t.duplicateAfter(id); }));
+    });
+    edit->addSeparator();
+    add(edit, tr("Select &All"), QKeySequence::SelectAll, [this] {
+        std::set<ObjectId> ids;
+        for (const auto& pc : layoutSequence(doc_->sequence()))
+            if (!pc.clip->isStoryline()) ids.insert(pc.clip->id);
+        doc_->setSelection(ids);
+    });
+
+    QMenu* clip = menuBar()->addMenu(tr("&Clip"));
+    add(clip, tr("Append to Storyline"), QKeySequence(Qt::Key_E), [this] { sourceEdit(0); });
+    add(clip, tr("Insert"), QKeySequence(Qt::Key_W), [this] { sourceEdit(1); });
+    add(clip, tr("Connect"), QKeySequence(Qt::Key_Q), [this] { sourceEdit(2); });
+    add(clip, tr("Overwrite"), QKeySequence(Qt::Key_D), [this] { sourceEdit(3); });
+    add(clip, tr("Insert Gap"), QKeySequence("Alt+W"), [this] {
+        Ticks at = playback_->position();
+        report(doc_->edit(tr("Insert Gap"), [at](Timeline& t) { return t.insertGap(at, 3 * kTicksPerSecond); }));
+    });
+    clip->addSeparator();
+    add(clip, tr("Blade"), QKeySequence("Ctrl+B"), [this] {
+        Ticks at = playback_->position();
+        report(doc_->edit(tr("Blade"), [at](Timeline& t) { return t.blade(at); }));
+    });
+    add(clip, tr("Blade All"), QKeySequence("Ctrl+Shift+B"), [this] {
+        Ticks at = playback_->position();
+        report(doc_->edit(tr("Blade All"), [at](Timeline& t) { return t.bladeAll(at); }));
+    });
+    add(clip, tr("Join Through Edit"), QKeySequence(), [this] {
+        if (doc_->selection().size() != 1) return statusBar()->showMessage(tr("Select the left clip of a through edit"), 3000);
+        ObjectId id = *doc_->selection().begin();
+        report(doc_->edit(tr("Join Clips"), [id](Timeline& t) { return t.joinThroughEdit(id); }));
+    });
+    clip->addSeparator();
+    add(clip, tr("Trim Start to Playhead"), QKeySequence("Alt+["), [this] { trimToPlayhead(true); });
+    add(clip, tr("Trim End to Playhead"), QKeySequence("Alt+]"), [this] { trimToPlayhead(false); });
+    add(clip, tr("Nudge Left"), QKeySequence(Qt::Key_Comma), [this] { nudge(-1); });
+    add(clip, tr("Nudge Right"), QKeySequence(Qt::Key_Period), [this] { nudge(1); });
+    add(clip, tr("Nudge Left 10 Frames"), QKeySequence("Shift+,"), [this] { nudge(-10); });
+    add(clip, tr("Nudge Right 10 Frames"), QKeySequence("Shift+."), [this] { nudge(10); });
+    clip->addSeparator();
+    add(clip, tr("Add Marker"), QKeySequence(Qt::Key_M), [this] {
+        Ticks at = playback_->position();
+        report(doc_->edit(tr("Add Marker"), [at](Timeline& t) { return t.addMarker(at, "Marker"); }));
+    });
+
+    QMenu* play = menuBar()->addMenu(tr("&Playback"));
+    add(play, tr("Play/Pause"), QKeySequence(Qt::Key_Space), [this] { playback_->togglePlay(); });
+    add(play, tr("Play Forward"), QKeySequence(Qt::Key_L), [this] { playback_->play(); });
+    add(play, tr("Stop"), QKeySequence(Qt::Key_K), [this] { playback_->pause(); });
+    play->addSeparator();
+    add(play, tr("Previous Frame"), QKeySequence(Qt::Key_Left), [this] { stepFrames(-1); });
+    add(play, tr("Next Frame"), QKeySequence(Qt::Key_Right), [this] { stepFrames(1); });
+    add(play, tr("Back 10 Frames"), QKeySequence("Shift+Left"), [this] { stepFrames(-10); });
+    add(play, tr("Forward 10 Frames"), QKeySequence("Shift+Right"), [this] { stepFrames(10); });
+    add(play, tr("Previous Edit"), QKeySequence(Qt::Key_Up), [this] { jumpEdit(-1); });
+    add(play, tr("Next Edit"), QKeySequence(Qt::Key_Down), [this] { jumpEdit(1); });
+    add(play, tr("Go to Start"), QKeySequence(Qt::Key_Home), [this] { playback_->seek(0); });
+    add(play, tr("Go to End"), QKeySequence(Qt::Key_End), [this] {
+        playback_->seek(doc_->sequence().format.frameRate.floorToFrame(std::max<Ticks>(0, sequenceDuration(doc_->sequence()) - 1)));
+    });
+
+    QMenu* view = menuBar()->addMenu(tr("&View"));
+    add(view, tr("Zoom In"), QKeySequence("Ctrl+="), [this] { timeline_->zoomIn(); });
+    add(view, tr("Zoom Out"), QKeySequence("Ctrl+-"), [this] { timeline_->zoomOut(); });
+    add(view, tr("Zoom to Fit"), QKeySequence("Shift+Z"), [this] { timeline_->zoomToFit(); });
+    snapAct_ = add(view, tr("Snapping"), QKeySequence(Qt::Key_N), [this] { timeline_->setSnapping(snapAct_->isChecked()); });
+    snapAct_->setCheckable(true);
+    snapAct_->setChecked(true);
+
+    QMenu* tools = menuBar()->addMenu(tr("&Tools"));
+    auto* group = new QActionGroup(this);
+    selectToolAct_ = add(tools, tr("Select"), QKeySequence(Qt::Key_A), [this] { timeline_->setTool(EditTool::Select); });
+    trimToolAct_ = add(tools, tr("Trim (roll, slip, Alt-drag slide)"), QKeySequence(Qt::Key_T), [this] { timeline_->setTool(EditTool::Trim); });
+    bladeToolAct_ = add(tools, tr("Blade"), QKeySequence(Qt::Key_B), [this] { timeline_->setTool(EditTool::Blade); });
+    for (QAction* a : {selectToolAct_, trimToolAct_, bladeToolAct_}) {
+        a->setCheckable(true);
+        group->addAction(a);
+    }
+    selectToolAct_->setChecked(true);
+    connect(timeline_, &TimelineWidget::toolChanged, this, [this](EditTool t) {
+        (t == EditTool::Select ? selectToolAct_ : t == EditTool::Trim ? trimToolAct_ : bladeToolAct_)->setChecked(true);
+    });
+
+    QMenu* help = menuBar()->addMenu(tr("&Help"));
+    add(help, tr("About Vela"), QKeySequence(), [this] {
+        QMessageBox::about(this, tr("About Vela"),
+                           tr("<b>Vela</b> %1<br>Cross-platform professional video editor.<br><br>%2<br>Qt %3")
+                               .arg(QApplication::applicationVersion(), QString::fromStdString(ffmpegVersionString()), qVersion()));
+    });
+
+    // Timeline toolbar
+    auto* tbar = findChild<QToolBar*>("timelineToolbar");
+    tbar->addAction(selectToolAct_);
+    tbar->addAction(trimToolAct_);
+    tbar->addAction(bladeToolAct_);
+    tbar->addSeparator();
+    tbar->addAction(snapAct_);
+    tbar->addSeparator();
+    QAction* zi = tbar->addAction(tr("Zoom +"));
+    connect(zi, &QAction::triggered, timeline_, &TimelineWidget::zoomIn);
+    QAction* zo = tbar->addAction(tr("Zoom −"));
+    connect(zo, &QAction::triggered, timeline_, &TimelineWidget::zoomOut);
+    QAction* zf = tbar->addAction(tr("Fit"));
+    connect(zf, &QAction::triggered, timeline_, &TimelineWidget::zoomToFit);
+}
+
+// ---------------------------------------------------------------------------------
+
+void MainWindow::updateTitle() {
+    QString name = doc_->filePath().isEmpty() ? tr("Untitled Project") : QFileInfo(doc_->filePath()).completeBaseName();
+    setWindowTitle(QString("%1%2 — Vela").arg(name, doc_->isDirty() ? "*" : ""));
+    setWindowModified(doc_->isDirty());
+}
+
+void MainWindow::updateActions() {
+    undoAct_->setEnabled(doc_->canUndo());
+    redoAct_->setEnabled(doc_->canRedo());
+    undoAct_->setText(doc_->canUndo() ? tr("&Undo %1").arg(doc_->undoLabel()) : tr("&Undo"));
+    redoAct_->setText(doc_->canRedo() ? tr("&Redo %1").arg(doc_->redoLabel()) : tr("&Redo"));
+}
+
+void MainWindow::updateTimecode(Ticks t) {
+    const auto& seq = doc_->sequence();
+    timecode_->setText(QString::fromStdString(formatTimecode(t, seq.format.frameRate)));
+    durationLabel_->setText(" / " + QString::fromStdString(formatTimecode(sequenceDuration(seq), seq.format.frameRate)));
+}
+
+void MainWindow::applyPreviewQuality() {
+    double q = quality_->currentData().toDouble();
+    playback_->setPreviewSize(int(viewerPixels_.width() * q), int(viewerPixels_.height() * q));
+}
+
+void MainWindow::report(const EditResult& r) {
+    if (!r) statusBar()->showMessage(QString::fromStdString(r.error), 4000);
+}
+
+// ---------------------------------------------------------------------------------
+// File handling
+// ---------------------------------------------------------------------------------
+
+bool MainWindow::maybeSave() {
+    if (!doc_->isDirty()) return true;
+    auto b = QMessageBox::warning(this, tr("Unsaved Changes"), tr("Save changes to this project before closing it?"),
+                                  QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
+    if (b == QMessageBox::Cancel) return false;
+    if (b == QMessageBox::Save) return save();
+    return true;
+}
+
+void MainWindow::newProject() {
+    if (!maybeSave()) return;
+    playback_->pause();
+    QFile::remove(autosavePath());
+    doc_->newProject();
+    playback_->seek(0);
+}
+
+void MainWindow::openProject() {
+    if (!maybeSave()) return;
+    QString f = QFileDialog::getOpenFileName(this, tr("Open Project"), QSettings().value("lastDir").toString(),
+                                             tr("Vela Project (*.vela)"));
+    if (!f.isEmpty()) openFile(f);
+}
+
+bool MainWindow::openFile(const QString& path) {
+    playback_->pause();
+    QString err;
+    if (!doc_->open(path, &err)) {
+        QMessageBox::critical(this, tr("Cannot Open Project"), err);
+        return false;
+    }
+    QSettings().setValue("lastDir", QFileInfo(path).absolutePath());
+    int offline = 0;
+    for (const auto& [id, a] : doc_->project().assets) offline += a.online ? 0 : 1;
+    if (offline)
+        QMessageBox::warning(this, tr("Missing Media"),
+                             tr("%1 media file(s) could not be found. They are shown in red and render as black.").arg(offline));
+    playback_->seek(0);
+    timeline_->zoomToFit();
+    return true;
+}
+
+bool MainWindow::save() {
+    if (doc_->filePath().isEmpty()) return saveAs();
+    QString err;
+    if (!doc_->save(&err)) {
+        QMessageBox::critical(this, tr("Save Failed"), err);
+        return false;
+    }
+    QFile::remove(autosavePath());
+    statusBar()->showMessage(tr("Saved"), 2000);
+    return true;
+}
+
+bool MainWindow::saveAs() {
+    QString f = QFileDialog::getSaveFileName(this, tr("Save Project"),
+                                             QSettings().value("lastDir").toString() + "/Untitled.vela",
+                                             tr("Vela Project (*.vela)"));
+    if (f.isEmpty()) return false;
+    if (!f.endsWith(".vela", Qt::CaseInsensitive)) f += ".vela";
+    QString err;
+    if (!doc_->saveAs(f, &err)) {
+        QMessageBox::critical(this, tr("Save Failed"), err);
+        return false;
+    }
+    QSettings().setValue("lastDir", QFileInfo(f).absolutePath());
+    QFile::remove(autosavePath());
+    return true;
+}
+
+void MainWindow::importMedia() {
+    QStringList files = QFileDialog::getOpenFileNames(this, tr("Import Media"), QSettings().value("mediaDir").toString(),
+                                                      tr(kMediaFilter));
+    if (files.isEmpty()) return;
+    QSettings().setValue("mediaDir", QFileInfo(files.first()).absolutePath());
+    importPaths(files);
+}
+
+void MainWindow::importPaths(const QStringList& paths) {
+    QStringList errors;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    auto ids = doc_->importFiles(paths, &errors);
+    QApplication::restoreOverrideCursor();
+    if (!errors.isEmpty())
+        QMessageBox::warning(this, tr("Import"), tr("Some files could not be imported:\n\n%1").arg(errors.join("\n")));
+    statusBar()->showMessage(tr("Imported %1 file(s)").arg(ids.size()), 3000);
+}
+
+void MainWindow::exportMovie() {
+    if (doc_->sequence().primary.empty()) {
+        QMessageBox::information(this, tr("Export"), tr("The timeline is empty."));
+        return;
+    }
+    playback_->pause();
+    QString base = doc_->filePath().isEmpty() ? QDir::homePath() + "/Untitled"
+                                              : QFileInfo(doc_->filePath()).absolutePath() + "/" +
+                                                    QFileInfo(doc_->filePath()).completeBaseName();
+    ExportDialog dlg(doc_->snapshot(), base + ".mp4", this);
+    if (dlg.exec() != QDialog::Accepted) return;
+    QString msg;
+    bool ok = ExportDialog::runExport(doc_->snapshot(), dlg.settings(), this, &msg);
+    if (ok) statusBar()->showMessage(msg, 8000);
+    else QMessageBox::warning(this, tr("Export"), msg);
+}
+
+void MainWindow::sequenceSettings() {
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("Sequence Settings"));
+    auto* form = new QFormLayout(&dlg);
+    auto* w = new QSpinBox;
+    auto* h = new QSpinBox;
+    w->setRange(16, 8192);
+    h->setRange(16, 8192);
+    w->setSingleStep(2);
+    h->setSingleStep(2);
+    VideoFormat f = doc_->sequence().format;
+    w->setValue(f.width);
+    h->setValue(f.height);
+    auto* rate = new QComboBox;
+    const std::vector<std::pair<QString, FrameRate>> rates = {
+        {"23.976", {24000, 1001}}, {"24", {24, 1}}, {"25", {25, 1}}, {"29.97", {30000, 1001}}, {"30", {30, 1}},
+        {"50", {50, 1}}, {"59.94", {60000, 1001}}, {"60", {60, 1}}};
+    for (size_t i = 0; i < rates.size(); ++i) {
+        rate->addItem(rates[i].first);
+        if (rates[i].second == f.frameRate) rate->setCurrentIndex(int(i));
+    }
+    bool locked = !doc_->sequence().primary.empty();
+    rate->setEnabled(!locked);
+    if (locked) rate->setToolTip(tr("The frame rate cannot change once the timeline contains clips"));
+    form->addRow(tr("Width"), w);
+    form->addRow(tr("Height"), h);
+    form->addRow(tr("Frame rate"), rate);
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    form->addRow(bb);
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted) return;
+    f.width = w->value() & ~1;
+    f.height = h->value() & ~1;
+    if (!locked) f.frameRate = rates[size_t(rate->currentIndex())].second;
+    doc_->setSequenceFormat(f);
+}
+
+QString MainWindow::autosavePath() const {
+    QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/Autosave";
+    QDir().mkpath(dir);
+    return dir + "/" + autosaveId_ + ".vela";
+}
+
+void MainWindow::autosave() {
+    if (!doc_->isDirty() || doc_->isEmpty()) return;
+    QString err;
+    if (!doc_->saveAutosave(autosavePath(), &err)) statusBar()->showMessage(tr("Autosave failed: %1").arg(err), 5000);
+    // Remember which real file the autosave belongs to.
+    QSettings().setValue("autosave/" + autosaveId_, doc_->filePath());
+}
+
+void MainWindow::checkRecovery() {
+    QDir dir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/Autosave");
+    auto files = dir.entryInfoList({"*.vela"}, QDir::Files, QDir::Time);
+    for (const auto& fi : files) {
+        if (fi.completeBaseName() == autosaveId_) continue;
+        auto b = QMessageBox::question(this, tr("Recover Project"),
+                                       tr("Vela did not shut down normally. Recover unsaved changes from %1?")
+                                           .arg(fi.lastModified().toString()),
+                                       QMessageBox::Yes | QMessageBox::No | QMessageBox::Discard);
+        if (b == QMessageBox::Yes) {
+            QString original = QSettings().value("autosave/" + fi.completeBaseName()).toString();
+            QString err;
+            if (doc_->open(fi.absoluteFilePath(), &err)) {
+                // Recovered work stays unsaved; Save writes to the original project file (if any).
+                doc_->adoptRecovered(original);
+                statusBar()->showMessage(tr("Recovered project — save to keep the changes"), 8000);
+            } else {
+                QMessageBox::warning(this, tr("Recover Project"), err);
+            }
+        }
+        if (b != QMessageBox::No) {
+            QFile::remove(fi.absoluteFilePath());
+            QSettings().remove("autosave/" + fi.completeBaseName());
+        }
+        break;
+    }
+}
+
+void MainWindow::closeEvent(QCloseEvent* e) {
+    if (!maybeSave()) {
+        e->ignore();
+        return;
+    }
+    playback_->pause();
+    QFile::remove(autosavePath());
+    QSettings().remove("autosave/" + autosaveId_);
+    e->accept();
+}
+
+void MainWindow::dragEnterEvent(QDragEnterEvent* e) {
+    if (e->mimeData()->hasUrls()) e->acceptProposedAction();
+}
+
+void MainWindow::dropEvent(QDropEvent* e) {
+    QStringList paths;
+    for (const auto& u : e->mimeData()->urls())
+        if (u.isLocalFile()) paths << u.toLocalFile();
+    if (paths.size() == 1 && paths.first().endsWith(".vela", Qt::CaseInsensitive)) {
+        if (maybeSave()) openFile(paths.first());
+        return;
+    }
+    if (!paths.isEmpty()) importPaths(paths);
+}
+
+// ---------------------------------------------------------------------------------
+// Editing commands
+// ---------------------------------------------------------------------------------
+
+ObjectId MainWindow::clipUnderPlayhead() const {
+    if (doc_->selection().size() == 1) return *doc_->selection().begin();
+    Ticks t = playback_->position();
+    ObjectId best = 0;
+    int bestLane = INT32_MIN;
+    for (const auto& pc : layoutSequence(doc_->sequence()))
+        if (pc.range.contains(t) && !pc.clip->isGap() && !pc.clip->isStoryline() && pc.lane > bestLane) {
+            best = pc.clip->id;
+            bestLane = pc.lane;
+        }
+    return best;
+}
+
+void MainWindow::sourceEdit(int kind) {
+    auto assets = browser_->selectedAssets();
+    if (assets.empty()) {
+        statusBar()->showMessage(tr("Select media in the browser first"), 3000);
+        return;
+    }
+    static const char* labels[] = {"Append", "Insert", "Connect", "Overwrite"};
+    Ticks at = playback_->position();
+    Ticks endPos = at;
+    report(doc_->edit(tr(labels[kind]), [&](Timeline& tl) -> EditResult {
+        for (ObjectId aid : assets) {
+            const Asset* a = doc_->project().findAsset(aid);
+            if (!a) continue;
+            Ticks dur = a->info.isStill ? 5 * kTicksPerSecond : a->info.duration;
+            Clip c = tl.makeMediaClip(*a, 0, dur);
+            Ticks d = c.duration;
+            EditResult r;
+            switch (kind) {
+                case 0: r = tl.append(std::move(c)); break;
+                case 1: r = tl.insert(std::move(c), at); break;
+                case 2: r = tl.connect(std::move(c), at, a->info.hasVideo ? 1 : -1); break;
+                default: r = tl.overwrite(std::move(c), at); break;
+            }
+            if (!r) return r;
+            at += d;
+        }
+        endPos = at;
+        return {};
+    }));
+    if (kind == 1 || kind == 3) playback_->seek(endPos);  // playhead moves to the end of the edit
+}
+
+void MainWindow::deleteSelection(int mode) {
+    std::vector<ObjectId> ids(doc_->selection().begin(), doc_->selection().end());
+    if (ids.empty()) return;
+    if (mode == 0) report(doc_->edit(tr("Delete"), [&](Timeline& t) { return t.remove(ids); }));
+    else if (mode == 1) report(doc_->edit(tr("Replace with Gap"), [&](Timeline& t) { return t.replaceWithGap(ids); }));
+    else
+        report(doc_->edit(tr("Delete"), [&](Timeline& t) -> EditResult {
+            for (ObjectId id : ids)
+                if (auto r = t.removeKeepConnected(id); !r) return r;
+            return {};
+        }));
+}
+
+void MainWindow::trimToPlayhead(bool start) {
+    ObjectId id = clipUnderPlayhead();
+    if (!id) return;
+    Ticks t = playback_->position();
+    report(doc_->edit(start ? tr("Trim Start") : tr("Trim End"), [&](Timeline& tl) -> EditResult {
+        auto pc = tl.find(id);
+        if (!pc || !pc->range.contains(t)) return EditResult::fail("The playhead must be inside the clip");
+        return start ? tl.rippleTrimStart(id, t - pc->range.start) : tl.rippleTrimEnd(id, t - pc->range.end());
+    }));
+}
+
+void MainWindow::nudge(int frames) {
+    if (doc_->selection().empty()) return;
+    Ticks d = doc_->sequence().format.frameRate.frameDuration() * frames;
+    std::vector<ObjectId> ids(doc_->selection().begin(), doc_->selection().end());
+    report(doc_->edit(tr("Nudge"), [&](Timeline& tl) -> EditResult {
+        for (ObjectId id : ids) {
+            auto pc = tl.find(id);
+            if (!pc) continue;
+            if (pc->depth == 0) return EditResult::fail("Primary storyline clips are moved by dragging (magnetic)");
+            if (auto r = tl.moveConnected(id, pc->range.start + d, pc->lane); !r) return r;
+        }
+        return {};
+    }));
+}
+
+void MainWindow::stepFrames(int frames) {
+    if (playback_->isPlaying()) playback_->pause();
+    const FrameRate r = doc_->sequence().format.frameRate;
+    int64_t f = r.ticksToFrame(playback_->position()) + frames;
+    playback_->seek(r.frameToTicks(std::max<int64_t>(0, f)));
+}
+
+void MainWindow::jumpEdit(int dir) {
+    Ticks t = playback_->position();
+    std::vector<Ticks> pts;
+    for (const auto& pc : layoutSequence(doc_->sequence())) {
+        pts.push_back(pc.range.start);
+        pts.push_back(pc.range.end());
+    }
+    std::sort(pts.begin(), pts.end());
+    if (dir > 0) {
+        auto it = std::upper_bound(pts.begin(), pts.end(), t);
+        if (it != pts.end()) playback_->seek(*it);
+    } else {
+        auto it = std::lower_bound(pts.begin(), pts.end(), t);
+        if (it != pts.begin()) playback_->seek(*std::prev(it));
+    }
+}
+
+}  // namespace vela

@@ -1,0 +1,355 @@
+// Magnetic timeline acceptance tests. Scenario and expected values come from
+// docs/research/fcp-behavior.md §12 (T-numbers refer to that table).
+#include "vela/core/Timeline.h"
+
+#include <catch2/catch_test_macros.hpp>
+
+using namespace vela;
+
+namespace {
+
+const FrameRate kRate{30, 1};
+Ticks F(int64_t frames) { return kRate.frameToTicks(frames); }
+
+struct Fixture {
+    Project project;
+    Sequence seq;
+    Timeline tl;
+    ObjectId A = 0, B = 0, C = 0, X = 0;
+    ObjectId assetId = 0;
+
+    Fixture() : tl(seq, project.nextId, [this](const Clip& c) { return limits(c); }) {
+        seq.format.frameRate = kRate;
+        Asset a;
+        a.id = project.allocateId();
+        a.name = "media";
+        a.info.hasVideo = true;
+        a.info.duration = F(1000);
+        assetId = a.id;
+        project.assets[a.id] = a;
+        // Each clip starts 60 frames into its media (handles >= 60 on both sides).
+        A = add(100);
+        B = add(50);
+        C = add(80);
+        // X: lane +1, anchored to B at project frame 120 (B-local +20).
+        Clip x = tl.makeMediaClip(project.assets[assetId], F(200), F(30));
+        X = x.id;
+        REQUIRE(tl.connect(x, F(120), 1));
+        REQUIRE(tl.validate().empty());
+    }
+    MediaLimits limits(const Clip& c) const {
+        const Asset* a = project.findAsset(c.assetId);
+        return {0, a ? a->info.duration : F(1000)};
+    }
+    ObjectId add(int64_t frames) {
+        Clip c = tl.makeMediaClip(project.assets[assetId], F(60), F(frames));
+        ObjectId id = c.id;
+        REQUIRE(tl.append(c));
+        return id;
+    }
+    // (position, duration) of a clip in frames.
+    std::pair<int64_t, int64_t> at(ObjectId id) const {
+        auto pc = tl.find(id);
+        REQUIRE(pc.has_value());
+        return {kRate.ticksToFrame(pc->range.start), kRate.ticksToFrame(pc->range.duration)};
+    }
+    int64_t pos(ObjectId id) const { return at(id).first; }
+    int64_t totalFrames() const { return kRate.ticksToFrame(tl.duration()); }
+    size_t primaryCount() const { return seq.primary.size(); }
+    bool exists(ObjectId id) const { return tl.find(id).has_value(); }
+    ObjectId parentOf(ObjectId id) const { return tl.find(id)->parentId; }
+};
+
+}  // namespace
+
+TEST_CASE("fixture layout matches the spec scenario") {
+    Fixture f;
+    CHECK(f.at(f.A) == std::pair<int64_t, int64_t>{0, 100});
+    CHECK(f.at(f.B) == std::pair<int64_t, int64_t>{100, 50});
+    CHECK(f.at(f.C) == std::pair<int64_t, int64_t>{150, 80});
+    CHECK(f.pos(f.X) == 120);
+    CHECK(f.parentOf(f.X) == f.B);
+    CHECK(f.tl.find(f.X)->lane == 1);
+    CHECK(f.totalFrames() == 230);
+}
+
+TEST_CASE("T1 delete B ripples and removes connected clips") {
+    Fixture f;
+    REQUIRE(f.tl.remove({f.B}));
+    CHECK(f.at(f.A) == std::pair<int64_t, int64_t>{0, 100});
+    CHECK(f.at(f.C) == std::pair<int64_t, int64_t>{100, 80});
+    CHECK_FALSE(f.exists(f.X));
+    CHECK(f.totalFrames() == 180);
+    CHECK(f.tl.validate().empty());
+}
+
+TEST_CASE("T2 replace with gap keeps timing and connected clips") {
+    Fixture f;
+    REQUIRE(f.tl.replaceWithGap({f.B}));
+    CHECK(f.seq.primary[1].isGap());
+    CHECK(f.at(f.C) == std::pair<int64_t, int64_t>{150, 80});
+    CHECK(f.pos(f.X) == 120);
+    CHECK(f.parentOf(f.X) == f.seq.primary[1].id);
+    CHECK(f.totalFrames() == 230);
+}
+
+TEST_CASE("T3 delete keeping connected clips re-parents them") {
+    Fixture f;
+    REQUIRE(f.tl.removeKeepConnected(f.B));
+    CHECK(f.at(f.C) == std::pair<int64_t, int64_t>{100, 80});
+    CHECK(f.pos(f.X) == 120);
+    CHECK(f.parentOf(f.X) == f.C);
+}
+
+TEST_CASE("T4 select-tool move reorders and carries connected clips") {
+    Fixture f;
+    REQUIRE(f.tl.movePrimary(f.C, 0));
+    CHECK(f.at(f.C) == std::pair<int64_t, int64_t>{0, 80});
+    CHECK(f.at(f.A) == std::pair<int64_t, int64_t>{80, 100});
+    CHECK(f.at(f.B) == std::pair<int64_t, int64_t>{180, 50});
+    CHECK(f.pos(f.X) == 200);
+    CHECK(f.totalFrames() == 230);
+}
+
+TEST_CASE("T6 ripple trim end of A") {
+    Fixture f;
+    REQUIRE(f.tl.rippleTrimEnd(f.A, F(-10)));
+    CHECK(f.at(f.A) == std::pair<int64_t, int64_t>{0, 90});
+    CHECK(f.at(f.B) == std::pair<int64_t, int64_t>{90, 50});
+    CHECK(f.at(f.C) == std::pair<int64_t, int64_t>{140, 80});
+    CHECK(f.pos(f.X) == 110);
+    CHECK(f.totalFrames() == 220);
+}
+
+TEST_CASE("T7 ripple trim start of B keeps X pinned to B's media") {
+    Fixture f;
+    REQUIRE(f.tl.rippleTrimStart(f.B, F(10)));
+    CHECK(f.at(f.B) == std::pair<int64_t, int64_t>{100, 40});
+    CHECK(f.pos(f.C) == 140);
+    CHECK(f.pos(f.X) == 110);
+}
+
+TEST_CASE("T8 roll keeps duration and X position") {
+    Fixture f;
+    REQUIRE(f.tl.roll(f.A, F(10)));
+    CHECK(f.at(f.A) == std::pair<int64_t, int64_t>{0, 110});
+    CHECK(f.at(f.B) == std::pair<int64_t, int64_t>{110, 40});
+    CHECK(f.at(f.C) == std::pair<int64_t, int64_t>{150, 80});
+    CHECK(f.pos(f.X) == 120);
+    CHECK(f.totalFrames() == 230);
+}
+
+TEST_CASE("T9 slip changes source only; X follows B's media") {
+    Fixture f;
+    Ticks before = f.seq.primary[1].start;
+    REQUIRE(f.tl.slip(f.B, F(10)));
+    CHECK(f.seq.primary[1].start == before + F(10));
+    CHECK(f.at(f.B) == std::pair<int64_t, int64_t>{100, 50});
+    CHECK(f.pos(f.X) == 110);
+}
+
+TEST_CASE("T10 slide moves B between its neighbours") {
+    Fixture f;
+    REQUIRE(f.tl.slide(f.B, F(10)));
+    CHECK(f.at(f.A) == std::pair<int64_t, int64_t>{0, 110});
+    CHECK(f.at(f.B) == std::pair<int64_t, int64_t>{110, 50});
+    CHECK(f.at(f.C) == std::pair<int64_t, int64_t>{160, 70});
+    CHECK(f.pos(f.X) == 130);
+    CHECK(f.totalFrames() == 230);
+}
+
+TEST_CASE("T11 insert mid-clip splits; X stays with the first half") {
+    Fixture f;
+    Clip d = f.tl.makeMediaClip(f.project.assets[f.assetId], F(0), F(30));
+    ObjectId D = d.id;
+    REQUIRE(f.tl.insert(d, F(125)));
+    REQUIRE(f.primaryCount() == 5);
+    CHECK(f.at(f.seq.primary[1].id) == std::pair<int64_t, int64_t>{100, 25});
+    CHECK(f.at(D) == std::pair<int64_t, int64_t>{125, 30});
+    CHECK(f.at(f.seq.primary[3].id) == std::pair<int64_t, int64_t>{155, 25});
+    CHECK(f.pos(f.C) == 180);
+    CHECK(f.pos(f.X) == 120);
+    CHECK(f.parentOf(f.X) == f.seq.primary[1].id);
+    CHECK(f.tl.validate().empty());
+}
+
+TEST_CASE("T12 insert before X's anchor moves X with the second half") {
+    Fixture f;
+    Clip d = f.tl.makeMediaClip(f.project.assets[f.assetId], F(0), F(30));
+    REQUIRE(f.tl.insert(d, F(110)));
+    CHECK(f.at(f.seq.primary[1].id) == std::pair<int64_t, int64_t>{100, 10});
+    CHECK(f.at(f.seq.primary[3].id) == std::pair<int64_t, int64_t>{140, 40});
+    CHECK(f.pos(f.X) == 150);
+    CHECK(f.parentOf(f.X) == f.seq.primary[3].id);
+}
+
+TEST_CASE("T13 overwrite does not ripple") {
+    Fixture f;
+    Clip d = f.tl.makeMediaClip(f.project.assets[f.assetId], F(0), F(30));
+    ObjectId D = d.id;
+    REQUIRE(f.tl.overwrite(d, F(140)));
+    CHECK(f.at(f.B) == std::pair<int64_t, int64_t>{100, 40});
+    CHECK(f.at(D) == std::pair<int64_t, int64_t>{140, 30});
+    CHECK(f.at(f.seq.primary[3].id) == std::pair<int64_t, int64_t>{170, 60});
+    CHECK(f.totalFrames() == 230);
+    CHECK(f.pos(f.X) == 120);
+}
+
+TEST_CASE("T14 append ignores the playhead") {
+    Fixture f;
+    Clip d = f.tl.makeMediaClip(f.project.assets[f.assetId], F(0), F(30));
+    ObjectId D = d.id;
+    REQUIRE(f.tl.append(d));
+    CHECK(f.pos(D) == 230);
+}
+
+TEST_CASE("T15/T16 connect anchors to the clip under the playhead and avoids lane collisions") {
+    Fixture f;
+    Clip d = f.tl.makeMediaClip(f.project.assets[f.assetId], F(0), F(20));
+    ObjectId D = d.id;
+    REQUIRE(f.tl.connect(d, F(10), 1));
+    CHECK(f.parentOf(D) == f.A);
+    CHECK(f.tl.find(D)->lane == 1);
+    Clip e = f.tl.makeMediaClip(f.project.assets[f.assetId], F(0), F(20));
+    ObjectId E = e.id;
+    REQUIRE(f.tl.connect(e, F(125), 1));  // overlaps X (120..150) on lane 1
+    CHECK(f.tl.find(E)->lane == 2);
+    Clip g = f.tl.makeMediaClip(f.project.assets[f.assetId], F(0), F(20));
+    ObjectId G = g.id;
+    REQUIRE(f.tl.connect(g, F(125), -1));  // audio below
+    CHECK(f.tl.find(G)->lane == -1);
+}
+
+TEST_CASE("T17 blade splits; X attached to the first half; join restores") {
+    Fixture f;
+    REQUIRE(f.tl.blade(F(125)));
+    REQUIRE(f.primaryCount() == 4);
+    CHECK(f.at(f.B) == std::pair<int64_t, int64_t>{100, 25});
+    CHECK(f.at(f.seq.primary[2].id) == std::pair<int64_t, int64_t>{125, 25});
+    CHECK(f.parentOf(f.X) == f.B);
+    REQUIRE(f.tl.joinThroughEdit(f.B));
+    CHECK(f.at(f.B) == std::pair<int64_t, int64_t>{100, 50});
+    CHECK(f.primaryCount() == 3);
+    CHECK(f.pos(f.X) == 120);
+    CHECK_FALSE(f.tl.blade(F(100)));  // already an edit point
+}
+
+TEST_CASE("T20 range delete keeps the connected clip") {
+    Fixture f;
+    REQUIRE(f.tl.removeRange({F(110), F(20)}));
+    CHECK(f.totalFrames() == 210);
+    CHECK(f.pos(f.C) == 130);
+    CHECK(f.exists(f.X));
+    CHECK(f.pos(f.X) == 110);
+    CHECK(f.tl.validate().empty());
+}
+
+TEST_CASE("T22/T23 moving a connected clip re-anchors it") {
+    Fixture f;
+    REQUIRE(f.tl.moveConnected(f.X, F(123), 1));
+    CHECK(f.pos(f.X) == 123);
+    CHECK(f.parentOf(f.X) == f.B);
+    REQUIRE(f.tl.moveConnected(f.X, F(160), 1));
+    CHECK(f.pos(f.X) == 160);
+    CHECK(f.parentOf(f.X) == f.C);
+    // Re-anchored to C: rippling A now moves X too.
+    REQUIRE(f.tl.rippleTrimEnd(f.A, F(-10)));
+    CHECK(f.pos(f.X) == 150);
+}
+
+TEST_CASE("T24 insert gap ripples downstream") {
+    Fixture f;
+    REQUIRE(f.tl.insertGap(F(100), F(30)));
+    CHECK(f.seq.primary[1].isGap());
+    CHECK(f.pos(f.B) == 130);
+    CHECK(f.pos(f.X) == 150);
+}
+
+TEST_CASE("Blade All cuts connected clips too") {
+    Fixture f;
+    REQUIRE(f.tl.bladeAll(F(130)));
+    int xCount = 0;
+    for (const auto& pc : f.tl.layout())
+        if (pc.depth == 1) ++xCount;
+    CHECK(xCount == 2);
+    CHECK(f.tl.validate().empty());
+}
+
+TEST_CASE("Blade tool on a connected clip splits it in place") {
+    Fixture f;
+    REQUIRE(f.tl.bladeClip(f.X, F(130)));
+    int pieces = 0;
+    for (const auto& pc : f.tl.layout())
+        if (pc.depth == 1) {
+            ++pieces;
+            CHECK(pc.parentId == f.B);
+            CHECK(pc.lane == 1);
+        }
+    CHECK(pieces == 2);
+    CHECK(f.at(f.X) == std::pair<int64_t, int64_t>{120, 10});
+    CHECK_FALSE(f.tl.bladeClip(f.X, F(120)));  // on its edge
+    CHECK(f.tl.validate().empty());
+}
+
+TEST_CASE("Trims respect media limits and minimum duration") {
+    Fixture f;
+    CHECK_FALSE(f.tl.rippleTrimStart(f.B, F(-61)));  // only 60 frames of handle
+    CHECK(f.tl.rippleTrimStart(f.B, F(-60)));
+    CHECK_FALSE(f.tl.rippleTrimEnd(f.A, F(-100)));    // would be zero length
+    CHECK_FALSE(f.tl.slip(f.B, F(-200)));
+    CHECK(f.tl.validate().empty());
+}
+
+TEST_CASE("Deleting the last clip leaves no trailing gap") {
+    Fixture f;
+    REQUIRE(f.tl.replaceWithGap({f.C}));
+    CHECK(f.primaryCount() == 2);  // empty trailing gap removed
+    CHECK(f.totalFrames() == 150);
+}
+
+TEST_CASE("T29 undo/redo restores exact state including anchors and lanes") {
+    Fixture f;
+    EditHistory h;
+    Sequence original = f.seq;
+    h.push(f.seq, "Insert");
+    Clip d = f.tl.makeMediaClip(f.project.assets[f.assetId], F(0), F(30));
+    REQUIRE(f.tl.insert(d, F(110)));
+    h.push(f.seq, "Delete");
+    REQUIRE(f.tl.remove({f.A}));
+    Sequence afterAll = f.seq;
+    REQUIRE(h.undo(f.seq));
+    REQUIRE(h.undo(f.seq));
+    CHECK(f.seq == original);
+    REQUIRE(h.redo(f.seq));
+    REQUIRE(h.redo(f.seq));
+    CHECK(f.seq == afterAll);
+    CHECK_FALSE(h.canRedo());
+}
+
+TEST_CASE("Connecting into an empty timeline creates a gap") {
+    Project p;
+    Sequence s;
+    Timeline tl(s, p.nextId);
+    Clip c;
+    c.id = p.allocateId();
+    c.duration = F(30);
+    REQUIRE(tl.connect(c, 0, 1));
+    REQUIRE(s.primary.size() == 1);
+    CHECK(s.primary[0].isGap());
+    CHECK(tl.validate().empty());
+}
+
+TEST_CASE("29.97 fps edits stay frame-aligned over long timelines") {
+    Project p;
+    Sequence s;
+    s.format.frameRate = FrameRate(30000, 1001);
+    Timeline tl(s, p.nextId);
+    Asset a;
+    a.id = p.allocateId();
+    a.info.duration = s.format.frameRate.frameToTicks(1'000'000);
+    for (int i = 0; i < 500; ++i) REQUIRE(tl.append(tl.makeMediaClip(a, 0, s.format.frameRate.frameToTicks(37))));
+    Ticks d = tl.duration();
+    CHECK(d == s.format.frameRate.frameToTicks(500 * 37));
+    REQUIRE(tl.blade(s.format.frameRate.frameToTicks(12345)));
+    for (Ticks e : tl.editPoints()) CHECK(s.format.frameRate.floorToFrame(e) == e);
+}

@@ -1,0 +1,317 @@
+#include "vela/core/ProjectIO.h"
+
+#include <nlohmann/json.hpp>
+
+#include <cstdio>
+#include <fstream>
+#include <random>
+#include <sstream>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+namespace fs = std::filesystem;
+using nlohmann::json;
+
+namespace vela {
+
+std::filesystem::path pathFromUtf8(const std::string& s) {
+    return fs::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
+
+std::string pathToUtf8(const std::filesystem::path& p) {
+    auto u = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u.data()), u.size());
+}
+
+namespace {
+
+constexpr const char* kFormatTag = "vela.project";
+
+const char* kindName(ClipKind k) {
+    switch (k) {
+        case ClipKind::Media: return "media";
+        case ClipKind::Gap: return "gap";
+        case ClipKind::Storyline: return "storyline";
+    }
+    return "media";
+}
+
+ClipKind kindFromName(const std::string& s) {
+    if (s == "gap") return ClipKind::Gap;
+    if (s == "storyline") return ClipKind::Storyline;
+    return ClipKind::Media;
+}
+
+json rationalJson(const Rational& r) { return json::array({r.num, r.den}); }
+Rational rationalFrom(const json& j) { return {j.at(0).get<int64_t>(), j.at(1).get<int64_t>()}; }
+
+json clipJson(const Clip& c) {
+    json j;
+    j["id"] = c.id;
+    j["kind"] = kindName(c.kind);
+    if (c.kind == ClipKind::Media) j["asset"] = c.assetId;
+    j["name"] = c.name;
+    if (c.lane != 0) {
+        j["lane"] = c.lane;
+        j["offset"] = c.offset;
+    }
+    j["start"] = c.start;
+    j["duration"] = c.duration;
+    const auto& s = c.settings;
+    if (!(s == ClipSettings{})) {
+        j["settings"] = {{"enabled", s.enabled},       {"video", s.videoEnabled}, {"audio", s.audioEnabled},
+                         {"volumeDb", s.volumeDb},     {"opacity", s.opacity},    {"scale", s.scale},
+                         {"positionX", s.positionX},   {"positionY", s.positionY}, {"rotation", s.rotationDeg}};
+    }
+    if (!c.anchored.empty()) {
+        json a = json::array();
+        for (const auto& x : c.anchored) a.push_back(clipJson(x));
+        j["anchored"] = std::move(a);
+    }
+    if (!c.spine.empty()) {
+        json a = json::array();
+        for (const auto& x : c.spine) a.push_back(clipJson(x));
+        j["spine"] = std::move(a);
+    }
+    return j;
+}
+
+Clip clipFrom(const json& j) {
+    Clip c;
+    c.id = j.at("id").get<ObjectId>();
+    c.kind = kindFromName(j.value("kind", "media"));
+    c.assetId = j.value("asset", ObjectId(0));
+    c.name = j.value("name", "");
+    c.lane = j.value("lane", 0);
+    c.offset = j.value("offset", Ticks(0));
+    c.start = j.value("start", Ticks(0));
+    c.duration = j.at("duration").get<Ticks>();
+    if (j.contains("settings")) {
+        const auto& s = j["settings"];
+        auto& o = c.settings;
+        o.enabled = s.value("enabled", true);
+        o.videoEnabled = s.value("video", true);
+        o.audioEnabled = s.value("audio", true);
+        o.volumeDb = s.value("volumeDb", 0.0);
+        o.opacity = s.value("opacity", 1.0);
+        o.scale = s.value("scale", 1.0);
+        o.positionX = s.value("positionX", 0.0);
+        o.positionY = s.value("positionY", 0.0);
+        o.rotationDeg = s.value("rotation", 0.0);
+    }
+    if (j.contains("anchored"))
+        for (const auto& x : j["anchored"]) c.anchored.push_back(clipFrom(x));
+    if (j.contains("spine"))
+        for (const auto& x : j["spine"]) c.spine.push_back(clipFrom(x));
+    return c;
+}
+
+json mediaInfoJson(const MediaInfo& m) {
+    return {{"hasVideo", m.hasVideo},
+            {"hasAudio", m.hasAudio},
+            {"isStill", m.isStill},
+            {"duration", m.duration},
+            {"width", m.width},
+            {"height", m.height},
+            {"frameRate", rationalJson(m.frameRate)},
+            {"vfr", m.variableFrameRate},
+            {"sar", rationalJson(m.sampleAspect)},
+            {"rotation", m.rotation},
+            {"videoCodec", m.videoCodec},
+            {"pixelFormat", m.pixelFormat},
+            {"videoBitrate", m.videoBitrate},
+            {"sampleRate", m.sampleRate},
+            {"channels", m.channels},
+            {"audioCodec", m.audioCodec},
+            {"container", m.container},
+            {"fileSize", m.fileSize}};
+}
+
+MediaInfo mediaInfoFrom(const json& j) {
+    MediaInfo m;
+    m.hasVideo = j.value("hasVideo", false);
+    m.hasAudio = j.value("hasAudio", false);
+    m.isStill = j.value("isStill", false);
+    m.duration = j.value("duration", Ticks(0));
+    m.width = j.value("width", 0);
+    m.height = j.value("height", 0);
+    if (j.contains("frameRate")) m.frameRate = FrameRate(rationalFrom(j["frameRate"]));
+    m.variableFrameRate = j.value("vfr", false);
+    if (j.contains("sar")) m.sampleAspect = rationalFrom(j["sar"]);
+    m.rotation = j.value("rotation", 0);
+    m.videoCodec = j.value("videoCodec", "");
+    m.pixelFormat = j.value("pixelFormat", "");
+    m.videoBitrate = j.value("videoBitrate", int64_t(0));
+    m.sampleRate = j.value("sampleRate", 0);
+    m.channels = j.value("channels", 0);
+    m.audioCodec = j.value("audioCodec", "");
+    m.container = j.value("container", "");
+    m.fileSize = j.value("fileSize", int64_t(0));
+    return m;
+}
+
+}  // namespace
+
+std::string projectToJson(const Project& p, const fs::path& projectFile) {
+    json j;
+    j["format"] = kFormatTag;
+    j["version"] = Project::kFormatVersion;
+    j["name"] = p.name;
+    j["nextId"] = p.nextId;
+    json assets = json::array();
+    fs::path baseDir = projectFile.empty() ? fs::path() : projectFile.parent_path();
+    for (const auto& [id, a] : p.assets) {
+        std::string rel = a.relativePath;
+        if (!baseDir.empty()) {
+            std::error_code ec;
+            auto r = fs::relative(pathFromUtf8(a.path), baseDir, ec);
+            if (!ec && !r.empty()) {
+                auto g = r.generic_u8string();  // forward slashes: portable across OSes
+                rel.assign(reinterpret_cast<const char*>(g.data()), g.size());
+            }
+        }
+        assets.push_back({{"id", a.id},
+                          {"name", a.name},
+                          {"path", a.path},
+                          {"relativePath", rel},
+                          {"info", mediaInfoJson(a.info)}});
+    }
+    j["assets"] = std::move(assets);
+    json seqs = json::array();
+    for (const auto& s : p.sequences) {
+        json js;
+        js["id"] = s.id;
+        js["name"] = s.name;
+        js["width"] = s.format.width;
+        js["height"] = s.format.height;
+        js["frameRate"] = rationalJson(s.format.frameRate);
+        js["audioRate"] = s.audioSampleRate;
+        js["audioChannels"] = s.audioChannels;
+        json prim = json::array();
+        for (const auto& c : s.primary) prim.push_back(clipJson(c));
+        js["primary"] = std::move(prim);
+        json markers = json::array();
+        for (const auto& m : s.markers) markers.push_back({{"id", m.id}, {"time", m.time}, {"name", m.name}});
+        js["markers"] = std::move(markers);
+        seqs.push_back(std::move(js));
+    }
+    j["sequences"] = std::move(seqs);
+    return j.dump(1, '\t');
+}
+
+IOResult projectFromJson(const std::string& text, Project& out, const fs::path& projectFile) {
+    try {
+        json j = json::parse(text);
+        if (j.value("format", "") != kFormatTag) return {false, "Not a Vela project file"};
+        int version = j.value("version", 0);
+        if (version < 1) return {false, "Unknown project version"};
+        if (version > Project::kFormatVersion)
+            return {false, "Project was saved by a newer version of Vela (format " + std::to_string(version) + ")"};
+        Project p;
+        p.name = j.value("name", "Untitled Project");
+        p.nextId = j.value("nextId", ObjectId(1));
+        fs::path baseDir = projectFile.empty() ? fs::path() : projectFile.parent_path();
+        for (const auto& ja : j.at("assets")) {
+            Asset a;
+            a.id = ja.at("id").get<ObjectId>();
+            a.name = ja.value("name", "");
+            a.path = ja.value("path", "");
+            a.relativePath = ja.value("relativePath", "");
+            a.info = mediaInfoFrom(ja.value("info", json::object()));
+            std::error_code ec;
+            if (!fs::exists(pathFromUtf8(a.path), ec) && !a.relativePath.empty() && !baseDir.empty()) {
+                auto candidate = (baseDir / pathFromUtf8(a.relativePath)).lexically_normal();
+                if (fs::exists(candidate, ec)) a.path = pathToUtf8(candidate);
+            }
+            a.online = fs::exists(pathFromUtf8(a.path), ec);
+            p.nextId = std::max(p.nextId, a.id + 1);
+            p.assets[a.id] = std::move(a);
+        }
+        for (const auto& js : j.at("sequences")) {
+            Sequence s;
+            s.id = js.at("id").get<ObjectId>();
+            s.name = js.value("name", "Untitled");
+            s.format.width = js.value("width", 1920);
+            s.format.height = js.value("height", 1080);
+            if (js.contains("frameRate")) s.format.frameRate = FrameRate(rationalFrom(js["frameRate"]));
+            s.audioSampleRate = js.value("audioRate", 48000);
+            s.audioChannels = js.value("audioChannels", 2);
+            for (const auto& jc : js.at("primary")) s.primary.push_back(clipFrom(jc));
+            if (js.contains("markers"))
+                for (const auto& jm : js["markers"])
+                    s.markers.push_back({jm.at("id").get<ObjectId>(), jm.at("time").get<Ticks>(), jm.value("name", "")});
+            if (!s.format.frameRate.valid()) return {false, "Invalid sequence frame rate"};
+            p.sequences.push_back(std::move(s));
+        }
+        out = std::move(p);
+        return {};
+    } catch (const std::exception& e) {
+        return {false, std::string("Project file is damaged: ") + e.what()};
+    }
+}
+
+IOResult writeFileAtomic(const fs::path& file, const std::string& data) {
+    std::error_code ec;
+    if (file.has_parent_path()) fs::create_directories(file.parent_path(), ec);
+    std::mt19937_64 rng{std::random_device{}()};
+    fs::path tmp = file;
+    tmp += ".tmp-" + std::to_string(rng() & 0xffffff);
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return {false, "Cannot write " + pathToUtf8(tmp)};
+        f.write(data.data(), std::streamsize(data.size()));
+        f.flush();
+        if (!f) {
+            f.close();
+            fs::remove(tmp, ec);
+            return {false, "Write failed (disk full?)"};
+        }
+    }
+#ifdef _WIN32
+    {
+        HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            FlushFileBuffers(h);
+            CloseHandle(h);
+        }
+    }
+    if (!MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        fs::remove(tmp, ec);
+        return {false, "Cannot replace " + pathToUtf8(file)};
+    }
+#else
+    {
+        int fd = ::open(tmp.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            ::fsync(fd);
+            ::close(fd);
+        }
+    }
+    fs::rename(tmp, file, ec);  // atomic on POSIX
+    if (ec) {
+        fs::remove(tmp, ec);
+        return {false, "Cannot replace " + pathToUtf8(file)};
+    }
+#endif
+    return {};
+}
+
+IOResult saveProject(const Project& p, const fs::path& file) { return writeFileAtomic(file, projectToJson(p, file)); }
+
+IOResult loadProject(const fs::path& file, Project& out) {
+    std::ifstream f(file, std::ios::binary);
+    if (!f) return {false, "Cannot open " + pathToUtf8(file)};
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return projectFromJson(ss.str(), out, file);
+}
+
+}  // namespace vela

@@ -1,0 +1,715 @@
+#include "vela/core/Timeline.h"
+
+#include <algorithm>
+#include <set>
+
+namespace vela {
+
+namespace {
+
+Ticks storylineDuration(const Clip& s) {
+    Ticks d = 0;
+    for (const auto& c : s.spine) d += c.duration;
+    return d;
+}
+
+void refreshStorylines(std::vector<Clip>& items) {
+    for (auto& c : items) {
+        refreshStorylines(c.anchored);
+        if (c.isStoryline()) {
+            refreshStorylines(c.spine);
+            c.duration = storylineDuration(c);
+        }
+    }
+}
+
+void reassignIds(Clip& c, ObjectId& next) {
+    c.id = next++;
+    for (auto& a : c.anchored) reassignIds(a, next);
+    for (auto& s : c.spine) reassignIds(s, next);
+}
+
+}  // namespace
+
+Timeline::Timeline(Sequence& seq, ObjectId& idCounter, LimitsFn limits)
+    : seq_(seq), nextId_(idCounter), limits_(std::move(limits)) {}
+
+// ---------------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------------
+
+namespace {
+
+void layoutChildren(const Clip& parent, Ticks parentAbs, int parentLane, int depth, std::vector<PlacedClip>& out) {
+    for (const auto& a : parent.anchored) {
+        Ticks abs = parentAbs + (a.offset - parent.start);
+        int lane = parentLane + a.lane;
+        out.push_back({&a, {abs, a.duration}, lane, parent.id, depth});
+        if (a.isStoryline()) {
+            Ticks p = abs;
+            for (const auto& s : a.spine) {
+                out.push_back({&s, {p, s.duration}, lane, a.id, depth + 1});
+                layoutChildren(s, p, lane, depth + 2, out);
+                p += s.duration;
+            }
+        }
+        layoutChildren(a, abs, lane, depth + 1, out);
+    }
+}
+
+}  // namespace
+
+std::vector<PlacedClip> layoutSequence(const Sequence& seq) {
+    std::vector<PlacedClip> out;
+    out.reserve(seq.primary.size() * 2);
+    Ticks p = 0;
+    for (const auto& c : seq.primary) {
+        out.push_back({&c, {p, c.duration}, 0, 0, 0});
+        p += c.duration;
+    }
+    p = 0;
+    for (const auto& c : seq.primary) {
+        layoutChildren(c, p, 0, 1, out);
+        p += c.duration;
+    }
+    return out;
+}
+
+Ticks sequenceDuration(const Sequence& seq) {
+    Ticks d = 0;
+    for (const auto& c : seq.primary) d += c.duration;
+    // Connected clips may extend past the primary storyline.
+    for (const auto& pc : layoutSequence(seq)) d = std::max(d, pc.range.end());
+    return d;
+}
+
+Ticks Timeline::duration() const {
+    Ticks d = 0;
+    for (const auto& c : seq_.primary) d += c.duration;
+    return d;
+}
+
+Ticks Timeline::positionOfPrimary(size_t index) const {
+    Ticks p = 0;
+    for (size_t i = 0; i < index && i < seq_.primary.size(); ++i) p += seq_.primary[i].duration;
+    return p;
+}
+
+int Timeline::primaryIndexAt(Ticks t) const {
+    Ticks p = 0;
+    for (size_t i = 0; i < seq_.primary.size(); ++i) {
+        Ticks d = seq_.primary[i].duration;
+        if (t >= p && t < p + d) return int(i);
+        p += d;
+    }
+    return -1;
+}
+
+std::vector<PlacedClip> Timeline::layout() const { return layoutSequence(seq_); }
+
+std::optional<PlacedClip> Timeline::find(ObjectId id) const {
+    for (const auto& pc : layout())
+        if (pc.clip->id == id) return pc;
+    return std::nullopt;
+}
+
+std::vector<Ticks> Timeline::editPoints() const {
+    std::vector<Ticks> pts{0};
+    Ticks p = 0;
+    for (const auto& c : seq_.primary) {
+        p += c.duration;
+        pts.push_back(p);
+    }
+    return pts;
+}
+
+// ---------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------
+
+std::optional<Timeline::Located> Timeline::locate(ObjectId id) {
+    std::function<std::optional<Located>(std::vector<Clip>&, Clip*, bool)> search =
+        [&](std::vector<Clip>& vec, Clip* parent, bool inSpine) -> std::optional<Located> {
+        for (size_t i = 0; i < vec.size(); ++i) {
+            if (vec[i].id == id) return Located{&vec, i, parent, inSpine};
+            if (auto r = search(vec[i].anchored, &vec[i], false)) return r;
+            if (auto r = search(vec[i].spine, &vec[i], true)) return r;
+        }
+        return std::nullopt;
+    };
+    return search(seq_.primary, nullptr, true);
+}
+
+Clip* Timeline::clipById(ObjectId id) {
+    auto loc = locate(id);
+    return loc ? &(*loc->container)[loc->index] : nullptr;
+}
+
+MediaLimits Timeline::limitsOf(const Clip& c) const {
+    if (c.kind != ClipKind::Media || !limits_) return {};
+    return limits_(c);
+}
+
+void Timeline::normalizePrimary() {
+    std::function<void(std::vector<Clip>&)> dropEmpty = [&](std::vector<Clip>& v) {
+        for (auto& c : v) {
+            dropEmpty(c.anchored);
+            dropEmpty(c.spine);
+        }
+        v.erase(std::remove_if(v.begin(), v.end(),
+                               [](const Clip& c) {
+                                   return c.duration <= 0 && !(c.isStoryline() && !c.spine.empty());
+                               }),
+                v.end());
+    };
+    // Remove empty storylines first (their duration is recomputed below).
+    refreshStorylines(seq_.primary);
+    dropEmpty(seq_.primary);
+    // Trailing gaps that carry nothing are meaningless: drop them.
+    while (!seq_.primary.empty() && seq_.primary.back().isGap() && seq_.primary.back().anchored.empty())
+        seq_.primary.pop_back();
+}
+
+std::pair<Clip, Clip> Timeline::splitClip(const Clip& c, Ticks localT) {
+    Clip left = c, right = c;
+    left.anchored.clear();
+    right.anchored.clear();
+    right.id = nextId_++;
+    left.duration = localT - c.start;
+    right.start = localT;
+    right.duration = c.end() - localT;
+    for (const auto& a : c.anchored) {
+        // A connected clip follows the half that contains its anchor (connection point).
+        if (a.offset < localT)
+            left.anchored.push_back(a);
+        else
+            right.anchored.push_back(a);
+    }
+    return {left, right};
+}
+
+int Timeline::splitPrimaryAt(Ticks t) {
+    int idx = primaryIndexAt(t);
+    if (idx < 0) return -1;
+    Ticks pos = positionOfPrimary(size_t(idx));
+    if (t == pos) return idx;  // already an edit point
+    const Clip& c = seq_.primary[size_t(idx)];
+    auto [l, r] = splitClip(c, c.start + (t - pos));
+    seq_.primary[size_t(idx)] = std::move(l);
+    seq_.primary.insert(seq_.primary.begin() + idx + 1, std::move(r));
+    return idx + 1;
+}
+
+void Timeline::collectAbsolute(const Clip& c, Ticks absStart, std::vector<std::pair<Clip, Ticks>>& out) const {
+    for (const auto& a : c.anchored) out.emplace_back(a, absStart + (a.offset - c.start));
+}
+
+int Timeline::freeLane(Ticks absStart, Ticks dur, int desiredLane, ObjectId ignoreId) const {
+    int dir = desiredLane >= 0 ? 1 : -1;
+    int lane = desiredLane == 0 ? 1 : desiredLane;
+    TimeRange r{absStart, dur};
+    auto placed = layout();
+    for (int guard = 0; guard < 1000; ++guard, lane += dir) {
+        bool busy = false;
+        for (const auto& pc : placed) {
+            if (pc.depth == 0 || pc.clip->id == ignoreId || pc.lane != lane) continue;
+            if (pc.parentId == ignoreId) continue;
+            if (pc.range.overlaps(r)) {
+                busy = true;
+                break;
+            }
+        }
+        if (!busy) return lane;
+    }
+    return lane;
+}
+
+void Timeline::attachAt(Clip child, Ticks t, bool avoidCollisions) {
+    if (seq_.primary.empty()) seq_.primary.push_back(makeGap(std::max(child.duration, frameDuration())));
+    int idx = primaryIndexAt(t);
+    if (idx < 0) idx = t < 0 ? 0 : int(seq_.primary.size()) - 1;
+    Ticks pos = positionOfPrimary(size_t(idx));
+    Clip& parent = seq_.primary[size_t(idx)];
+    if (child.lane == 0) child.lane = 1;
+    if (avoidCollisions) child.lane = freeLane(t, child.duration, child.lane, child.id);
+    child.offset = parent.start + (t - pos);
+    parent.anchored.push_back(std::move(child));
+}
+
+// ---------------------------------------------------------------------------------
+// Construction
+// ---------------------------------------------------------------------------------
+
+Clip Timeline::makeMediaClip(const Asset& asset, Ticks sourceIn, Ticks dur) {
+    Clip c;
+    c.id = nextId_++;
+    c.kind = ClipKind::Media;
+    c.assetId = asset.id;
+    c.name = asset.name;
+    c.start = sourceIn;
+    c.duration = std::max(frameDuration(), seq_.format.frameRate.roundToFrame(dur));
+    return c;
+}
+
+Clip Timeline::makeGap(Ticks dur) {
+    Clip c;
+    c.id = nextId_++;
+    c.kind = ClipKind::Gap;
+    c.name = "Gap";
+    c.duration = dur;
+    return c;
+}
+
+// ---------------------------------------------------------------------------------
+// Source-to-timeline edits
+// ---------------------------------------------------------------------------------
+
+EditResult Timeline::append(Clip clip) {
+    if (clip.duration <= 0) return EditResult::fail("Clip has no duration");
+    clip.lane = 0;
+    clip.offset = 0;
+    seq_.primary.push_back(std::move(clip));
+    return {};
+}
+
+EditResult Timeline::insert(Clip clip, Ticks at) {
+    if (clip.duration <= 0) return EditResult::fail("Clip has no duration");
+    at = seq_.format.frameRate.roundToFrame(at);
+    Ticks total = duration();
+    clip.lane = 0;
+    clip.offset = 0;
+    if (at < 0) at = 0;
+    if (at > total) {
+        // Inserting beyond the end: fill with a gap first so the clip lands where asked.
+        seq_.primary.push_back(makeGap(at - total));
+        seq_.primary.push_back(std::move(clip));
+        return {};
+    }
+    if (at == total) {
+        seq_.primary.push_back(std::move(clip));
+        return {};
+    }
+    int idx = splitPrimaryAt(at);
+    seq_.primary.insert(seq_.primary.begin() + idx, std::move(clip));
+    return {};
+}
+
+EditResult Timeline::overwrite(Clip clip, Ticks at) {
+    if (clip.duration <= 0) return EditResult::fail("Clip has no duration");
+    at = std::max<Ticks>(0, seq_.format.frameRate.roundToFrame(at));
+    clip.lane = 0;
+    clip.offset = 0;
+    Ticks total = duration();
+    if (at >= total) {
+        if (at > total) seq_.primary.push_back(makeGap(at - total));
+        seq_.primary.push_back(std::move(clip));
+        return {};
+    }
+    Ticks end = at + clip.duration;
+    int first = splitPrimaryAt(at);
+    if (end < duration()) splitPrimaryAt(end);
+    // Remove items fully covered by [at, end); keep their connected clips at absolute time.
+    std::vector<std::pair<Clip, Ticks>> orphans;
+    size_t i = size_t(first);
+    Ticks pos = positionOfPrimary(i);
+    while (i < seq_.primary.size() && pos < end) {
+        collectAbsolute(seq_.primary[i], pos, orphans);
+        pos += seq_.primary[i].duration;
+        seq_.primary.erase(seq_.primary.begin() + std::ptrdiff_t(i));
+    }
+    seq_.primary.insert(seq_.primary.begin() + first, std::move(clip));
+    for (auto& [c, t] : orphans) attachAt(std::move(c), t, false);
+    normalizePrimary();
+    return {};
+}
+
+EditResult Timeline::connect(Clip clip, Ticks at, int lane) {
+    if (clip.duration <= 0) return EditResult::fail("Clip has no duration");
+    at = seq_.format.frameRate.roundToFrame(at);
+    clip.lane = lane == 0 ? 1 : lane;
+    attachAt(std::move(clip), at, true);
+    return {};
+}
+
+EditResult Timeline::insertGap(Ticks at, Ticks dur) {
+    dur = seq_.format.frameRate.roundToFrame(dur);
+    if (dur <= 0) return EditResult::fail("Gap duration must be positive");
+    return insert(makeGap(dur), at);
+}
+
+// ---------------------------------------------------------------------------------
+// Cutting / deleting
+// ---------------------------------------------------------------------------------
+
+EditResult Timeline::blade(Ticks at) {
+    at = seq_.format.frameRate.roundToFrame(at);
+    int idx = primaryIndexAt(at);
+    if (idx < 0) return EditResult::fail("No clip at the blade position");
+    if (positionOfPrimary(size_t(idx)) == at) return EditResult::fail("Already an edit point");
+    splitPrimaryAt(at);
+    return {};
+}
+
+EditResult Timeline::bladeAll(Ticks at) {
+    at = seq_.format.frameRate.roundToFrame(at);
+    bool any = false;
+    // Split connected clips that straddle `at`: detach, split, re-attach both halves.
+    std::vector<std::pair<ObjectId, Ticks>> targets;  // copy ids first: erasing invalidates layout pointers
+    for (const auto& pc : layout()) {
+        if (pc.depth != 1 || pc.clip->isStoryline()) continue;
+        if (pc.range.start < at && at < pc.range.end()) targets.emplace_back(pc.clip->id, pc.range.start);
+    }
+    std::vector<std::pair<Clip, Ticks>> halves;
+    for (auto [id, absStart] : targets) {
+        auto loc = locate(id);
+        if (!loc) continue;
+        Clip original = (*loc->container)[loc->index];
+        loc->container->erase(loc->container->begin() + std::ptrdiff_t(loc->index));
+        auto [l, r] = splitClip(original, original.start + (at - absStart));
+        halves.emplace_back(std::move(l), absStart);
+        halves.emplace_back(std::move(r), at);
+        any = true;
+    }
+    int idx = primaryIndexAt(at);
+    if (idx >= 0 && positionOfPrimary(size_t(idx)) != at) {
+        splitPrimaryAt(at);
+        any = true;
+    }
+    for (auto& [c, t] : halves) attachAt(std::move(c), t, false);
+    if (!any) return EditResult::fail("Nothing to cut at this position");
+    return {};
+}
+
+EditResult Timeline::bladeClip(ObjectId id, Ticks at) {
+    at = seq_.format.frameRate.roundToFrame(at);
+    auto placed = find(id);
+    auto loc = locate(id);
+    if (!placed || !loc) return EditResult::fail("Clip not found");
+    if (!(placed->range.start < at && at < placed->range.end())) return EditResult::fail("Not inside the clip");
+    const Clip& c = (*loc->container)[loc->index];
+    if (c.isStoryline()) return EditResult::fail("Blade the clips inside the storyline");
+    auto [l, r] = splitClip(c, c.start + (at - placed->range.start));
+    if (!loc->inSpine) r.offset = l.offset + l.duration;  // both halves anchored to the same parent
+    (*loc->container)[loc->index] = std::move(l);
+    loc->container->insert(loc->container->begin() + std::ptrdiff_t(loc->index + 1), std::move(r));
+    return {};
+}
+
+EditResult Timeline::remove(const std::vector<ObjectId>& ids) {
+    bool any = false;
+    for (ObjectId id : ids) {
+        auto loc = locate(id);
+        if (!loc) continue;  // already removed together with its parent
+        loc->container->erase(loc->container->begin() + std::ptrdiff_t(loc->index));
+        any = true;
+    }
+    if (!any) return EditResult::fail("Nothing selected to delete");
+    normalizePrimary();
+    return {};
+}
+
+EditResult Timeline::removeKeepConnected(ObjectId id) {
+    auto loc = locate(id);
+    if (!loc) return EditResult::fail("Clip not found");
+    if (loc->container != &seq_.primary) return remove({id});
+    Ticks pos = positionOfPrimary(loc->index);
+    std::vector<std::pair<Clip, Ticks>> kids;
+    collectAbsolute(seq_.primary[loc->index], pos, kids);
+    seq_.primary.erase(seq_.primary.begin() + std::ptrdiff_t(loc->index));
+    for (auto& [c, t] : kids) attachAt(std::move(c), t, true);
+    normalizePrimary();
+    return {};
+}
+
+EditResult Timeline::replaceWithGap(const std::vector<ObjectId>& ids) {
+    bool any = false;
+    for (ObjectId id : ids) {
+        auto loc = locate(id);
+        if (!loc) continue;
+        Clip& c = (*loc->container)[loc->index];
+        if (!loc->inSpine) {  // connected clip: no storyline to preserve
+            loc->container->erase(loc->container->begin() + std::ptrdiff_t(loc->index));
+            any = true;
+            continue;
+        }
+        if (c.isGap()) continue;
+        Clip gap;
+        gap.id = c.id;  // keep identity so selection remains meaningful
+        gap.kind = ClipKind::Gap;
+        gap.name = "Gap";
+        gap.start = c.start;  // same local time base: connected offsets stay valid
+        gap.duration = c.duration;
+        gap.anchored = std::move(c.anchored);
+        c = std::move(gap);
+        any = true;
+    }
+    if (!any) return EditResult::fail("Nothing to replace");
+    normalizePrimary();
+    return {};
+}
+
+EditResult Timeline::removeRange(TimeRange range) {
+    auto& fr = seq_.format.frameRate;
+    Ticks s = std::max<Ticks>(0, fr.roundToFrame(range.start));
+    Ticks e = std::min(duration(), fr.roundToFrame(range.end()));
+    if (e <= s) return EditResult::fail("Empty range");
+    splitPrimaryAt(s);
+    if (e < duration()) splitPrimaryAt(e);
+    std::vector<std::pair<Clip, Ticks>> orphans;
+    size_t i = size_t(primaryIndexAt(s));
+    Ticks pos = s;
+    while (i < seq_.primary.size() && pos < e) {
+        collectAbsolute(seq_.primary[i], pos, orphans);
+        pos += seq_.primary[i].duration;
+        seq_.primary.erase(seq_.primary.begin() + std::ptrdiff_t(i));
+    }
+    Ticks removed = e - s;
+    for (auto& [c, t] : orphans) {
+        Ticks nt = t < s ? t : (t >= e ? t - removed : s);
+        attachAt(std::move(c), nt, true);
+    }
+    normalizePrimary();
+    return {};
+}
+
+EditResult Timeline::joinThroughEdit(ObjectId leftId) {
+    auto loc = locate(leftId);
+    if (!loc || !loc->inSpine) return EditResult::fail("Not a storyline clip");
+    auto& v = *loc->container;
+    if (loc->index + 1 >= v.size()) return EditResult::fail("No clip to the right");
+    Clip& l = v[loc->index];
+    Clip& r = v[loc->index + 1];
+    bool continuous = l.kind == r.kind && l.assetId == r.assetId && l.end() == r.start && l.settings == r.settings;
+    if (!continuous) return EditResult::fail("Not a through edit");
+    l.duration += r.duration;
+    for (auto& a : r.anchored) l.anchored.push_back(std::move(a));
+    v.erase(v.begin() + std::ptrdiff_t(loc->index + 1));
+    return {};
+}
+
+// ---------------------------------------------------------------------------------
+// Trimming
+// ---------------------------------------------------------------------------------
+
+EditResult Timeline::rippleTrimStart(ObjectId id, Ticks delta) {
+    delta = seq_.format.frameRate.roundToFrame(delta);
+    auto loc = locate(id);
+    if (!loc) return EditResult::fail("Clip not found");
+    Clip& c = (*loc->container)[loc->index];
+    if (c.isStoryline()) return EditResult::fail("Trim the clips inside the storyline");
+    auto lim = limitsOf(c);
+    Ticks ns = c.start + delta;
+    Ticks nd = c.duration - delta;
+    if (nd < frameDuration()) return EditResult::fail("Clip would become shorter than one frame");
+    if (ns < lim.minStart) return EditResult::fail("Reached the start of the media");
+    c.start = ns;
+    c.duration = nd;
+    if (!loc->inSpine) c.offset += delta;  // connected clip: its first frame moves in time
+    normalizePrimary();
+    return {};
+}
+
+EditResult Timeline::rippleTrimEnd(ObjectId id, Ticks delta) {
+    delta = seq_.format.frameRate.roundToFrame(delta);
+    auto loc = locate(id);
+    if (!loc) return EditResult::fail("Clip not found");
+    Clip& c = (*loc->container)[loc->index];
+    if (c.isStoryline()) return EditResult::fail("Trim the clips inside the storyline");
+    auto lim = limitsOf(c);
+    Ticks nd = c.duration + delta;
+    if (nd < frameDuration()) return EditResult::fail("Clip would become shorter than one frame");
+    if (c.start + nd > lim.maxEnd) return EditResult::fail("Reached the end of the media");
+    c.duration = nd;
+    normalizePrimary();
+    return {};
+}
+
+EditResult Timeline::roll(ObjectId leftId, Ticks delta) {
+    delta = seq_.format.frameRate.roundToFrame(delta);
+    auto loc = locate(leftId);
+    if (!loc || !loc->inSpine) return EditResult::fail("Roll needs an edit point in a storyline");
+    auto& v = *loc->container;
+    if (loc->index + 1 >= v.size()) return EditResult::fail("No clip to the right of this edit");
+    Clip& l = v[loc->index];
+    Clip& r = v[loc->index + 1];
+    if (l.duration + delta < frameDuration() || r.duration - delta < frameDuration())
+        return EditResult::fail("Clip would become shorter than one frame");
+    if (l.end() + delta > limitsOf(l).maxEnd) return EditResult::fail("Reached the end of the outgoing media");
+    if (r.start + delta < limitsOf(r).minStart) return EditResult::fail("Reached the start of the incoming media");
+    l.duration += delta;
+    r.start += delta;
+    r.duration -= delta;
+    return {};
+}
+
+EditResult Timeline::slip(ObjectId id, Ticks delta) {
+    delta = seq_.format.frameRate.roundToFrame(delta);
+    auto loc = locate(id);
+    if (!loc) return EditResult::fail("Clip not found");
+    Clip& c = (*loc->container)[loc->index];
+    if (c.kind != ClipKind::Media) return EditResult::fail("Only media clips can be slipped");
+    auto lim = limitsOf(c);
+    if (c.start + delta < lim.minStart || c.end() + delta > lim.maxEnd)
+        return EditResult::fail("Not enough media to slip");
+    // Position and duration are unchanged. Clips connected to this one are pinned to its
+    // media frames (FCPXML model), so their offsets stay and they follow the slipped media.
+    c.start += delta;
+    return {};
+}
+
+EditResult Timeline::slide(ObjectId id, Ticks delta) {
+    delta = seq_.format.frameRate.roundToFrame(delta);
+    auto loc = locate(id);
+    if (!loc || !loc->inSpine) return EditResult::fail("Slide needs a storyline clip");
+    auto& v = *loc->container;
+    if (loc->index == 0 || loc->index + 1 >= v.size()) return EditResult::fail("Slide needs clips on both sides");
+    Clip& l = v[loc->index - 1];
+    Clip& r = v[loc->index + 1];
+    if (l.duration + delta < frameDuration() || r.duration - delta < frameDuration())
+        return EditResult::fail("Neighbouring clip would become shorter than one frame");
+    if (l.end() + delta > limitsOf(l).maxEnd) return EditResult::fail("Not enough media in the previous clip");
+    if (r.start + delta < limitsOf(r).minStart) return EditResult::fail("Not enough media in the next clip");
+    l.duration += delta;
+    r.start += delta;
+    r.duration -= delta;
+    return {};
+}
+
+// ---------------------------------------------------------------------------------
+// Moving
+// ---------------------------------------------------------------------------------
+
+EditResult Timeline::movePrimary(ObjectId id, Ticks at) {
+    auto loc = locate(id);
+    if (!loc || loc->container != &seq_.primary) return EditResult::fail("Not a primary storyline clip");
+    Clip c = std::move(seq_.primary[loc->index]);
+    seq_.primary.erase(seq_.primary.begin() + std::ptrdiff_t(loc->index));
+    // Choose the edit point nearest the drop position.
+    size_t best = 0;
+    Ticks bestDist = INT64_MAX, p = 0;
+    for (size_t k = 0; k <= seq_.primary.size(); ++k) {
+        Ticks d = p > at ? p - at : at - p;
+        if (d < bestDist) {
+            bestDist = d;
+            best = k;
+        }
+        if (k < seq_.primary.size()) p += seq_.primary[k].duration;
+    }
+    seq_.primary.insert(seq_.primary.begin() + std::ptrdiff_t(best), std::move(c));
+    normalizePrimary();
+    return {};
+}
+
+EditResult Timeline::moveConnected(ObjectId id, Ticks newStart, int lane) {
+    if (lane == 0) return EditResult::fail("Use insert/overwrite to move into the primary storyline");
+    auto loc = locate(id);
+    if (!loc || loc->inSpine) return EditResult::fail("Not a connected clip");
+    Clip c = std::move((*loc->container)[loc->index]);
+    loc->container->erase(loc->container->begin() + std::ptrdiff_t(loc->index));
+    c.lane = lane;
+    attachAt(std::move(c), std::max<Ticks>(0, seq_.format.frameRate.roundToFrame(newStart)), true);
+    normalizePrimary();
+    return {};
+}
+
+EditResult Timeline::setClipSettings(ObjectId id, const ClipSettings& s) {
+    Clip* c = clipById(id);
+    if (!c) return EditResult::fail("Clip not found");
+    c->settings = s;
+    return {};
+}
+
+EditResult Timeline::duplicateAfter(ObjectId id) {
+    auto placed = find(id);
+    auto loc = locate(id);
+    if (!loc || !placed) return EditResult::fail("Clip not found");
+    Clip copy = (*loc->container)[loc->index];
+    reassignIds(copy, nextId_);
+    if (loc->inSpine) {
+        loc->container->insert(loc->container->begin() + std::ptrdiff_t(loc->index + 1), std::move(copy));
+    } else {
+        attachAt(std::move(copy), placed->range.end(), true);
+    }
+    normalizePrimary();
+    return {};
+}
+
+// ---------------------------------------------------------------------------------
+// Markers
+// ---------------------------------------------------------------------------------
+
+EditResult Timeline::addMarker(Ticks at, std::string name) {
+    Marker m;
+    m.id = nextId_++;
+    m.time = seq_.format.frameRate.roundToFrame(at);
+    m.name = std::move(name);
+    auto it = std::lower_bound(seq_.markers.begin(), seq_.markers.end(), m.time,
+                               [](const Marker& a, Ticks t) { return a.time < t; });
+    seq_.markers.insert(it, std::move(m));
+    return {};
+}
+
+EditResult Timeline::removeMarker(ObjectId id) {
+    auto it = std::find_if(seq_.markers.begin(), seq_.markers.end(), [&](const Marker& m) { return m.id == id; });
+    if (it == seq_.markers.end()) return EditResult::fail("Marker not found");
+    seq_.markers.erase(it);
+    return {};
+}
+
+// ---------------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------------
+
+std::string Timeline::validate() const {
+    std::set<ObjectId> ids;
+    std::string err;
+    std::function<void(const std::vector<Clip>&, bool)> walk = [&](const std::vector<Clip>& v, bool spine) {
+        for (const auto& c : v) {
+            if (!ids.insert(c.id).second) err += "duplicate id " + std::to_string(c.id) + "; ";
+            if (c.duration <= 0) err += "non-positive duration on " + std::to_string(c.id) + "; ";
+            if (spine && c.lane != 0) err += "storyline item with lane on " + std::to_string(c.id) + "; ";
+            if (!spine && c.lane == 0) err += "connected clip without lane " + std::to_string(c.id) + "; ";
+            if (c.isStoryline() && c.duration != storylineDuration(c))
+                err += "storyline duration mismatch " + std::to_string(c.id) + "; ";
+            if (c.kind == ClipKind::Media) {
+                auto lim = limitsOf(c);
+                if (c.start < lim.minStart || c.end() > lim.maxEnd)
+                    err += "clip exceeds media " + std::to_string(c.id) + "; ";
+            }
+            walk(c.anchored, false);
+            walk(c.spine, true);
+        }
+    };
+    walk(seq_.primary, true);
+    return err;
+}
+
+// ---------------------------------------------------------------------------------
+// History
+// ---------------------------------------------------------------------------------
+
+void EditHistory::push(const Sequence& before, std::string label) {
+    undo_.emplace_back(before, std::move(label));
+    if (undo_.size() > max_) undo_.erase(undo_.begin());
+    redo_.clear();
+}
+
+bool EditHistory::undo(Sequence& current) {
+    if (undo_.empty()) return false;
+    auto [state, label] = std::move(undo_.back());
+    undo_.pop_back();
+    redo_.emplace_back(current, label);
+    current = std::move(state);
+    return true;
+}
+
+bool EditHistory::redo(Sequence& current) {
+    if (redo_.empty()) return false;
+    auto [state, label] = std::move(redo_.back());
+    redo_.pop_back();
+    undo_.emplace_back(current, label);
+    current = std::move(state);
+    return true;
+}
+
+}  // namespace vela
