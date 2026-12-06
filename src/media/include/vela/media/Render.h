@@ -19,13 +19,15 @@
 namespace vela {
 
 // 2D placement of a clip picture: scale about the frame centre, position in normalised
-// frame units (+y up), rotation in degrees (counter-clockwise), opacity 0..1.
+// frame units (+y up), rotation in degrees (counter-clockwise), opacity 0..1, and the
+// blend mode used against the destination.
 struct Transform2D {
     double scale = 1.0;
     double x = 0.0;
     double y = 0.0;
     double rotationDeg = 0.0;
     double opacity = 1.0;
+    BlendMode blend = BlendMode::Normal;
 };
 
 // Titles are drawn by a host-provided text rasterizer (the app/CLI install a Qt-based
@@ -42,7 +44,10 @@ public:
 
     // Composite of all visible video at timeline time t, output size w x h (RGBA).
     // Clips are drawn in lane order (lowest first); the primary storyline is lane 0.
-    // Applies retiming, effects, keyframed transforms, transitions and titles.
+    // Applies retiming, effects, keyframed transforms, blend modes, transitions and titles.
+    // Compound clips render their definition's storyline at the clip's local time onto a
+    // transparent canvas (nesting limited to kMaxCompoundDepth), then get the clip's own
+    // effects and transform like any other picture.
     ImagePtr render(const Project& project, const Sequence& seq, Ticks t, int w, int h);
     void clear();
     size_t decoderCount() const { return pool_.size(); }
@@ -62,7 +67,9 @@ private:
     };
     VideoDecoder* acquire(const Asset& asset, Ticks sourceTime);
     ImagePtr titleImage(const TitleSettings& t, int w, int h);
-    void drawClip(Image& canvas, const Project& project, const Clip& c, Ticks local, double weight);
+    void drawClip(Image& canvas, const Project& project, const Clip& c, Ticks local, double weight, int depth);
+    // Composites every visible clip of `seq` at t over `out` (compound clips recurse).
+    void renderInto(Image& out, const Project& project, const Sequence& seq, Ticks t, int depth);
 
     std::list<Entry> pool_;
     std::vector<TitleEntry> titleCache_;
@@ -112,16 +119,27 @@ private:
     };
     AudioDecoder* acquire(const Asset& asset, int64_t sourceSample);
     void readClip(const Asset& asset, const Clip& c, Ticks local0, int n, float* out);
-    // readClip followed by the clip's audio effects (state per clip id, see mix()).
-    void readClipWithEffects(const Asset& asset, const Clip& c, int64_t fromSample, Ticks local0, Ticks streamBegin,
-                             int n, float* out);
+    // A clip's own audio for local times from local0: decoded media, or the mix of a
+    // compound clip's contents (recursive, `key` identifies this instance).
+    void readSource(const Project& project, const Clip& c, uint64_t key, Ticks local0, int n, float* out, int depth);
+    // readSource followed by the clip's audio effects (state per instance key, see mix()).
+    void readClipWithEffects(const Project& project, const Clip& c, uint64_t key, int64_t fromSample, Ticks local0,
+                             Ticks streamBegin, int n, float* out, int depth);
+    // Adds the audio of `seq` for its samples [startSample, +frames) to `out` (no master
+    // bus). `instance` is 0 at the top level, else the key of the compound instance.
+    void mixSequence(const Project& project, const Sequence& seq, int64_t startSample, int frames, float* out,
+                     int depth, uint64_t instance);
     void masterLimit(int64_t startSample, int frames, float* out);
 
     int rate_, ch_;
     size_t max_;
     std::list<Entry> pool_;
-    std::vector<float> scratch_, scratch2_, fxScratch_;
-    std::unordered_map<ObjectId, FxEntry> fx_;
+    std::vector<float> scratch2_;
+    struct LevelBuffers {
+        std::vector<float> clip, fx;  // per nesting level: compound mixing recurses
+    };
+    std::vector<LevelBuffers> levels_;
+    std::unordered_map<uint64_t, FxEntry> fx_;  // key: clip id (top level) or instance path hash
     double limiterEnv_ = 0;
     int64_t limiterNext_ = INT64_MIN;
     uint64_t clock_ = 0;
@@ -129,7 +147,10 @@ private:
 };
 
 // Blends `src` over `dst` with a transform. The source is assumed already fitted to the
-// destination; `magnify` (>1) enlarges it further (clip scale above 100 %).
+// destination; `magnify` (>1) enlarges it further (clip scale above 100 %). Both images
+// use straight (non-premultiplied) alpha; `dst` may be transparent (compound canvases):
+// the result is the exact straight-alpha "source over" (with the blend mode applied
+// against the backdrop as in the W3C compositing spec).
 void compositeTransformed(Image& dst, const Image& src, const Transform2D& tr, double magnify = 1.0);
 // Convenience: transform taken from static clip settings (scale is NOT applied; the
 // caller decodes at the fitted size and passes the remaining factor as `magnify`).

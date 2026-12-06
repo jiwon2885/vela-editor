@@ -45,6 +45,8 @@ signals:
     void toolChanged(EditTool t);
     void skimmed(qint64 t);
     void skimEnded();
+    // Double-click on a compound clip (FCP: opens it in the timeline).
+    void compoundOpenRequested(qint64 clipId);
 
 protected:
     void paintEvent(QPaintEvent*) override;

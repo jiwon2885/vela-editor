@@ -9,11 +9,13 @@
 
 #include <QObject>
 #include <QString>
+#include <QStringList>
 
 #include <functional>
 #include <map>
 #include <memory>
 #include <set>
+#include <vector>
 
 namespace vela {
 
@@ -22,7 +24,12 @@ struct Snapshot {
     Project project;
     size_t sequenceIndex = 0;
     uint64_t projectEpoch = 0;  // changes when a different project is loaded (asset ids are per-project)
-    const Sequence& sequence() const { return project.sequences.at(sequenceIndex); }
+    // Non-zero while a compound clip is open in the timeline: playback, scopes, AI and
+    // export then work on that compound's storyline (what the timeline shows).
+    ObjectId compoundId = 0;
+    const Sequence& sequence() const {
+        return compoundId ? project.compounds.at(compoundId) : project.sequences.at(sequenceIndex);
+    }
 };
 using SnapshotPtr = std::shared_ptr<const Snapshot>;
 
@@ -33,8 +40,16 @@ public:
 
     Project& project() { return project_; }
     const Project& project() const { return project_; }
-    Sequence& sequence() { return project_.sequences.at(seqIndex_); }
-    const Sequence& sequence() const { return project_.sequences.at(seqIndex_); }
+    // The timeline being shown and edited: the active sequence, or the innermost compound
+    // clip opened from it (see openCompound).
+    Sequence& sequence() {
+        return compoundStack_.empty() ? project_.sequences.at(seqIndex_) : project_.compounds.at(compoundStack_.back());
+    }
+    const Sequence& sequence() const {
+        return compoundStack_.empty() ? project_.sequences.at(seqIndex_) : project_.compounds.at(compoundStack_.back());
+    }
+    // The active top-level sequence (ignores open compound clips).
+    const Sequence& rootSequence() const { return project_.sequences.at(seqIndex_); }
     Timeline timeline();
     SnapshotPtr snapshot() const { return snapshot_; }
 
@@ -92,6 +107,20 @@ public:
     bool removeSequence(size_t index);
     MediaLimits limitsFor(const Clip& c) const;
 
+    // ---- compound clip navigation (FCP: double-click opens a compound clip) ---------
+    // Opens the compound clip `clipId` of the current timeline: the timeline and viewer
+    // then show its contents; edits change the shared definition (every instance) and
+    // have their own undo history. Selection and range are reset.
+    bool openCompound(ObjectId clipId);
+    // Returns to the parent timeline (false if none is open).
+    bool closeCompound();
+    void closeAllCompounds();
+    bool inCompound() const { return !compoundStack_.empty(); }
+    // Definition ids from the outermost opened compound to the current one.
+    const std::vector<ObjectId>& compoundPath() const { return compoundStack_; }
+    // "Sequence > Compound > Inner" names for a breadcrumb.
+    QStringList breadcrumb() const;
+
     // Timeline range selection (I/O marks); duration 0 = none.
     TimeRange timelineRange() const { return range_; }
     void setTimelineRange(TimeRange r);
@@ -110,6 +139,7 @@ signals:
     void sequencesChanged();   // a sequence was added/removed/renamed or the active one changed
     void assetsChanged();
     void mediaRelinked();  // cached thumbnails/waveforms are stale
+    void navigationChanged();  // a compound clip was opened or closed
 
 private:
     void touch(bool markDirty = true);
@@ -127,6 +157,8 @@ private:
     std::set<ObjectId> selection_;
     TimeRange range_{0, 0};
     std::unique_ptr<Sequence> gesture_;
+    std::vector<ObjectId> compoundStack_;
+    std::map<ObjectId, Ticks> compoundDurations_;  // last seen, for syncCompoundInstances
     SnapshotPtr snapshot_;
     uint64_t projectEpoch_ = 0;
 };

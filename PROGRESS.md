@@ -2,7 +2,7 @@
 
 ## Current state (update at the end of every session)
 - **Phase:** 0 + 1 + 2 core + 3 (AI) implemented. Remaining: Phase 2 audio effects/meters (agent working),
-  UI polish (icons), compound clips, proxies, render queue, multicam, shortcut editor; then performance phase
+  UI polish (icons), proxies, render queue, multicam, shortcut editor; then performance phase
   (§19), re-verification (§20), release packaging (§21).
 - **Last good build:** commit f047873, CI run 47704888594, green on Windows x64 and macOS arm64: 144 tests
   (141 pass + 3 opt-in skips), GUI E2E, CLI E2E, packaged .app/.dmg. Real whisper transcription in CI
@@ -11,7 +11,8 @@
   (window screenshot reviewed 2026-12-07).
 - **Open bugs:** B-029 (reverse retime first frame). See BUGS.md.
 - **Next steps:** integrate the audio agent's work → icon/UI polish (src/app/Icons.cpp is ready, not yet in CMake)
-  → compound clips / proxies / render queue → performance profiling and GPU compositing.
+  → proxies / render queue → performance profiling and GPU compositing. Compound clips, blend modes and
+  shape masks are implemented (T2-COMPOUND, Testing: local 186/186, CI pending).
 - **Commands:** `./scripts/dev.ps1 build`; tests: set PATH to Qt bin + CMake bin, `QT_QPA_PLATFORM=offscreen`,
   `ctest --test-dir E:\dev\vela-build\windows-release -j 3`.
 ## Environment facts (verified 2026-12-07)

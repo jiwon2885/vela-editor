@@ -274,3 +274,122 @@ TEST_CASE("malformed or foreign XML is rejected with a message") {
     r = importFcpxml("<fcpxml version=\"1.10\"><resources/></fcpxml>", p);
     CHECK_FALSE(r.ok);  // no project
 }
+
+TEST_CASE("compound clips round-trip as <media><sequence> resources and <ref-clip>") {
+    Project p;
+    Asset a;
+    a.id = p.allocateId();
+    a.name = "A";
+    a.path = "/m/a.mov";
+    a.info.hasVideo = a.info.hasAudio = true;
+    a.info.duration = f(600);
+    a.info.width = 1920;
+    a.info.height = 1080;
+    a.info.frameRate = kNtsc;
+    p.assets[a.id] = a;
+    Sequence s;
+    s.id = p.allocateId();
+    s.name = "Compounds";
+    s.format = {1920, 1080, kNtsc};
+    Timeline tl(s, p.nextId, {}, &p.compounds);
+    Clip c1 = tl.makeMediaClip(a, f(60), f(100));
+    Clip c2 = tl.makeMediaClip(a, f(200), f(50));
+    const ObjectId id1 = c1.id, id2 = c2.id;
+    REQUIRE(tl.append(c1));
+    REQUIRE(tl.append(c2));
+    REQUIRE(tl.append(tl.makeMediaClip(a, f(300), f(40))));
+    Clip inner = tl.makeMediaClip(a, f(0), f(30));
+    inner.name = "Inner B-roll";
+    REQUIRE(tl.connect(inner, f(20), 1));  // connected to c1: goes inside
+    ObjectId cc = 0;
+    REQUIRE(tl.createCompound({id1, id2}, "My Compound", &cc));
+    REQUIRE(tl.rippleTrimStart(cc, f(10)));  // the instance shows compound time 10..150
+    Clip over = tl.makeTitle("On compound", f(20));
+    over.name = "Over";
+    REQUIRE(tl.connect(over, f(30), 2));  // connected to the compound clip
+    REQUIRE(tl.duplicateAfter(cc));       // second instance of the same definition
+    REQUIRE(tl.validate().empty());
+    p.sequences.push_back(s);
+
+    std::string xml;
+    auto ex = exportFcpxml(p, p.sequences[0], xml);
+    REQUIRE(ex.ok);
+    CHECK(xml.find("<media id=") != std::string::npos);
+    CHECK(xml.find("name=\"My Compound\"") != std::string::npos);
+    CHECK(xml.find("<ref-clip") != std::string::npos);
+    // One definition, written once for both instances.
+    CHECK(xml.find("<media ") == xml.rfind("<media "));
+
+    Project q;
+    auto im = importFcpxml(xml, q);
+    INFO(im.error);
+    REQUIRE(im.ok);
+    for (const auto& w : im.warnings) CHECK(w.find("imported as gaps") == std::string::npos);
+    REQUIRE(q.compounds.size() == 1);
+    const Sequence& defP = p.compounds.begin()->second;
+    const Sequence& defQ = q.compounds.begin()->second;
+    CHECK(defQ.name == "My Compound");
+    CHECK(compoundDuration(defQ) == compoundDuration(defP));
+    auto LP = layoutSequence(defP), LQ = layoutSequence(defQ);
+    REQUIRE(LP.size() == LQ.size());
+    for (size_t i = 0; i < LP.size(); ++i) {
+        CHECK(LQ[i].range == LP[i].range);
+        CHECK(LQ[i].lane == LP[i].lane);
+        CHECK(LQ[i].clip->start == LP[i].clip->start);
+    }
+    const Sequence& s1 = p.sequences[0];
+    const Sequence& s2 = q.sequences[0];
+    auto L1 = layoutSequence(s1), L2 = layoutSequence(s2);
+    REQUIRE(L1.size() == L2.size());
+    int compounds = 0;
+    for (size_t i = 0; i < L1.size(); ++i) {
+        INFO("item " << i << " " << L1[i].clip->name);
+        CHECK(L2[i].range == L1[i].range);
+        CHECK(L2[i].lane == L1[i].lane);
+        CHECK(L2[i].clip->kind == L1[i].clip->kind);
+        CHECK(L2[i].clip->start == L1[i].clip->start);
+        if (L2[i].clip->isCompound()) {
+            ++compounds;
+            CHECK(L2[i].clip->compoundId == defQ.id);
+            CHECK(L2[i].clip->name == "My Compound");
+        }
+    }
+    CHECK(compounds == 2);
+    auto ov = byName(s2, "Over");
+    REQUIRE(ov);
+    CHECK(ov->range.start == f(30));
+    CHECK(ov->lane == 2);
+}
+
+TEST_CASE("an FCP ref-clip with a compound tcStart maps to compound time") {
+    const char* xml = R"(<fcpxml version="1.10"><resources>
+      <format id="r1" frameDuration="1/25s" width="1920" height="1080"/>
+      <asset id="r2" name="Cam" start="0s" duration="60s" hasVideo="1" hasAudio="0" format="r1">
+        <media-rep kind="original-media" src="file:///cam.mov"/></asset>
+      <media id="r3" name="Nest"><sequence format="r1" duration="10s" tcStart="3600s"><spine>
+        <asset-clip ref="r2" name="Shot" offset="3600s" start="5s" duration="10s"/>
+      </spine></sequence></media>
+      <media id="r4" name="Cams"><multicam/></media></resources>
+      <library><event name="e"><project name="P"><sequence format="r1" tcStart="0s"><spine>
+        <ref-clip ref="r3" name="Nest" offset="0s" start="3602s" duration="6s">
+          <asset-clip ref="r2" name="Child" lane="1" offset="3603s" start="0s" duration="1s"/>
+        </ref-clip>
+      </spine></sequence></project></event></library></fcpxml>)";
+    Project p;
+    auto r = importFcpxml(xml, p);
+    REQUIRE(r.ok);
+    REQUIRE(p.compounds.size() == 1);
+    const Sequence& def = p.compounds.begin()->second;
+    REQUIRE(def.primary.size() == 1);
+    CHECK(def.primary[0].duration == 10 * kTicksPerSecond);
+    const Clip& rc = p.sequences[0].primary[0];
+    CHECK(rc.isCompound());
+    CHECK(rc.start == 2 * kTicksPerSecond);  // 3602 s - tcStart 3600 s
+    CHECK(rc.duration == 6 * kTicksPerSecond);
+    auto child = byName(p.sequences[0], "Child");
+    REQUIRE(child);
+    CHECK(child->range.start == kTicksPerSecond);  // 3603 - 3602
+    bool multicamWarned = false;
+    for (const auto& w : r.warnings) multicamWarned |= w.find("Multicam") != std::string::npos;
+    CHECK(multicamWarned);
+}

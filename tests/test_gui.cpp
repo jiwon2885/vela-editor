@@ -16,6 +16,7 @@
 
 #include "vela/core/ProjectIO.h"
 #include "vela/media/AudioEffects.h"
+#include "vela/media/Effects.h"
 #include "vela/media/Media.h"
 #include "vela/media/Render.h"
 #include "vela/media/TestMedia.h"
@@ -32,6 +33,7 @@
 #include <QCryptographicHash>
 #include <QDoubleSpinBox>
 #include <QFile>
+#include <QLabel>
 #include <QLineEdit>
 #include <QUrl>
 #include <QPlainTextEdit>
@@ -976,6 +978,202 @@ TEST_CASE("GUI: master limiter toggle is a sequence setting with undo") {
     CHECK_FALSE(g.seq().masterLimiter);
     action(g.w, "Undo")->trigger();
     CHECK(g.seq().masterLimiter);
+}
+
+namespace {
+
+// Two clips (gui-a then gui-b, 90 frames each) turned into one compound clip with Alt+G's
+// action. Returns the compound clip's id.
+ObjectId makeCompound(Gui& g) {
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    appendClip(g, makeMedia("gui-b.mp4", 2));
+    REQUIRE(g.seq().primary.size() == 2);
+    g.doc->setSelection({g.seq().primary[0].id, g.seq().primary[1].id});
+    action(g.w, "New Compound Clip")->trigger();
+    REQUIRE(g.seq().primary.size() == 1);
+    const Clip& c = g.seq().primary[0];
+    REQUIRE(c.isCompound());
+    CHECK(c.duration == g.rate().frameToTicks(180));
+    CHECK(g.doc->project().compounds.size() == 1);
+    CHECK(g.doc->selection() == std::set<ObjectId>{c.id});
+    return c.id;
+}
+
+int codeAt(Gui& g, const Sequence& seq, int64_t frame) {
+    FrameRenderer fr;
+    auto img = fr.render(g.doc->project(), seq, g.rate().frameToTicks(frame), 320, 180);
+    return readFrameCode(*img);
+}
+
+}  // namespace
+
+TEST_CASE("GUI: New Compound Clip, open by double-click, edit inside with undo, return, break apart") {
+    Gui g;
+    const ObjectId cc = makeCompound(g);
+    const ObjectId def = g.seq().primary[0].compoundId;
+    CHECK(action(g.w, "New Compound Clip")->shortcut() == QKeySequence("Alt+G"));
+    // Undo/redo of the creation.
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary.size() == 2);
+    action(g.w, "Redo")->trigger();
+    REQUIRE(g.seq().primary.size() == 1);
+    CHECK(g.seq().primary[0].id == cc);
+
+    // Double-click opens it: the timeline (and the viewer's snapshot) show its contents.
+    g.timeline->zoomToFit();
+    QApplication::processEvents();
+    const QRectF r = g.timeline->clipRectFor(cc);
+    REQUIRE_FALSE(r.isEmpty());
+    QTest::mouseDClick(g.timeline, Qt::LeftButton, Qt::NoModifier, r.center().toPoint());
+    QEvent leave(QEvent::Leave);  // no skimmer: keyboard edits below use the playhead
+    QApplication::sendEvent(g.timeline, &leave);
+    REQUIRE(g.doc->inCompound());
+    CHECK(g.doc->compoundPath() == std::vector<ObjectId>{def});
+    CHECK(g.seq().id == def);
+    CHECK(g.seq().primary.size() == 2);
+    CHECK(g.doc->snapshot()->compoundId == def);
+    CHECK(g.doc->snapshot()->sequence().primary.size() == 2);
+    auto* crumb = g.w.findChild<QLabel*>("breadcrumb");
+    REQUIRE(crumb);
+    CHECK(crumb->text().contains("Compound Clip 1"));
+    auto* back = g.w.findChild<QToolButton*>("compoundBack");
+    REQUIRE(back);
+    QApplication::processEvents();  // the toolbar lays out its widgets on the event loop
+    CHECK(back->isVisibleTo(&g.w));
+
+    // Edit inside (blade at frame 30), with its own undo history.
+    CHECK_FALSE(g.doc->canUndo());
+    g.play->seek(g.rate().frameToTicks(30));
+    action(g.w, "Blade")->trigger();
+    CHECK(g.seq().primary.size() == 3);
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary.size() == 2);
+    action(g.w, "Redo")->trigger();
+    CHECK(g.seq().primary.size() == 3);
+
+    // Back button returns to the parent: the instance shows the edited definition.
+    QTest::mouseClick(back, Qt::LeftButton);
+    REQUIRE_FALSE(g.doc->inCompound());
+    QApplication::processEvents();
+    CHECK_FALSE(back->isVisibleTo(&g.w));
+    REQUIRE(g.seq().primary.size() == 1);
+    CHECK(g.doc->project().compounds.at(def).primary.size() == 3);
+    CHECK(g.doc->canUndo());  // the parent's history is intact
+    CHECK(codeAt(g, g.seq(), 45) == 45);
+    CHECK(codeAt(g, g.seq(), 100) == 10);
+
+    // Break Apart Clip Items (Ctrl+Shift+G): the three pieces at the same positions.
+    g.doc->setSelection({cc});
+    action(g.w, "Break Apart Clip Items")->trigger();
+    REQUIRE(g.seq().primary.size() == 3);
+    CHECK(g.seq().primary[0].duration == g.rate().frameToTicks(30));
+    CHECK(g.seq().primary[1].duration == g.rate().frameToTicks(60));
+    CHECK(g.seq().primary[2].duration == g.rate().frameToTicks(90));
+    CHECK(codeAt(g, g.seq(), 100) == 10);
+    action(g.w, "Undo")->trigger();
+    REQUIRE(g.seq().primary.size() == 1);
+    CHECK(g.seq().primary[0].isCompound());
+}
+
+TEST_CASE("GUI: editing inside a compound clip changes every instance; Reference New Parent Clip separates one") {
+    Gui g;
+    const ObjectId cc = makeCompound(g);
+    const ObjectId def = g.seq().primary[0].compoundId;
+    action(g.w, "Duplicate")->trigger();
+    REQUIRE(g.seq().primary.size() == 2);
+    const ObjectId cc2 = g.seq().primary[1].id;
+    CHECK(g.seq().primary[1].compoundId == def);
+    CHECK(sequenceDuration(g.seq()) == g.rate().frameToTicks(360));
+
+    // Open the first instance from the menu and delete its first clip (gui-a).
+    g.doc->setSelection({cc});
+    action(g.w, "Open Compound Clip")->trigger();
+    REQUIRE(g.doc->inCompound());
+    REQUIRE(g.seq().primary.size() == 2);
+    g.doc->setSelection({g.seq().primary[0].id});
+    action(g.w, "Delete")->trigger();
+    CHECK(g.seq().primary.size() == 1);
+    action(g.w, "Back to Parent Timeline")->trigger();
+    REQUIRE_FALSE(g.doc->inCompound());
+
+    // Both instances shrank with their contents (90 frames each) and show gui-b.
+    REQUIRE(g.seq().primary.size() == 2);
+    for (const Clip& c : g.seq().primary) {
+        CHECK(c.compoundId == def);
+        CHECK(c.duration == g.rate().frameToTicks(90));
+    }
+    CHECK(codeAt(g, g.seq(), 10) == 10);
+    CHECK(codeAt(g, g.seq(), 100) == 10);
+
+    // Reference New Parent Clip: the second instance gets its own copy; editing the
+    // original no longer affects it.
+    g.doc->setSelection({cc2});
+    action(g.w, "Reference New Parent Clip")->trigger();
+    const ObjectId def2 = g.seq().primary[1].compoundId;
+    CHECK(def2 != def);
+    REQUIRE(g.doc->openCompound(cc));
+    g.play->seek(g.rate().frameToTicks(45));
+    action(g.w, "Blade")->trigger();
+    CHECK(g.seq().primary.size() == 2);
+    g.doc->closeCompound();
+    CHECK(g.doc->project().compounds.at(def).primary.size() == 2);
+    CHECK(g.doc->project().compounds.at(def2).primary.size() == 1);
+
+    // Saved and reopened: the shared definitions come back.
+    const QString file = QString::fromStdString(pathToUtf8(workDir() / "compound.vela"));
+    REQUIRE(g.doc->saveAs(file, nullptr));
+    REQUIRE(g.w.openFile(file));
+    REQUIRE(g.seq().primary.size() == 2);
+    CHECK(g.doc->project().compounds.size() == 2);
+    CHECK(g.seq().primary[0].compoundId == def);
+}
+
+TEST_CASE("GUI: blend mode combo in the Inspector's Video section") {
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    const ObjectId id = g.seq().primary[0].id;
+    g.doc->setSelection({id});
+    auto* blend = g.w.findChild<QComboBox*>("blendMode");
+    REQUIRE(blend);
+    CHECK(blend->count() == int(std::size(kBlendModes)));
+    CHECK(blend->currentText() == "Normal");
+    const int mul = blend->findText("Multiply");
+    REQUIRE(mul >= 0);
+    blend->setCurrentIndex(mul);
+    emit blend->activated(mul);
+    CHECK(g.seq().primary[0].settings.blendMode == BlendMode::Multiply);
+    const int soft = blend->findText("Soft Light");
+    blend->setCurrentIndex(soft);
+    emit blend->activated(soft);
+    CHECK(g.seq().primary[0].settings.blendMode == BlendMode::SoftLight);
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].settings.blendMode == BlendMode::Multiply);
+    CHECK(blend->currentText() == "Multiply");  // the Inspector follows undo
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].settings.blendMode == BlendMode::Normal);
+    CHECK(blend->currentText() == "Normal");
+}
+
+TEST_CASE("GUI: shape mask from the Effects browser, parameters in the Inspector") {
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    const ObjectId id = g.seq().primary[0].id;
+    g.doc->setSelection({id});
+    const auto targets = effectTargets(*g.doc);
+    REQUIRE(targets.size() == 1);
+    REQUIRE(g.doc->edit("Add Effect", [&](Timeline& t) { return t.setEffects(id, {makeEffect("mask-ellipse")}); }));
+    QApplication::processEvents();
+    // The generic effect rows exist for the mask's parameters.
+    bool widthRow = false;
+    for (auto* s : g.w.findChildren<QDoubleSpinBox*>())
+        widthRow |= s->objectName().contains("width");
+    CHECK(widthRow);
+    // The corners of the rendered frame are now black (outside the ellipse).
+    FrameRenderer fr;
+    auto img = fr.render(g.doc->project(), g.seq(), 0, 320, 180);
+    double corner[3];
+    meanColor(*img, 0, 0, 30, 20, corner);
+    CHECK(corner[0] + corner[1] + corner[2] < 3);
 }
 
 int main(int argc, char** argv) {

@@ -119,3 +119,60 @@ TEST_CASE("missing media is reported offline, not fatal") {
     REQUIRE(loadProject(dir / "p.vela", q));
     CHECK_FALSE(q.assets.at(1).online);
 }
+
+TEST_CASE("compound clips and blend modes survive a save/load round trip (format 3)") {
+    Project p = sampleProject();
+    Sequence& s = p.sequences[0];
+    Timeline tl(s, p.nextId, {}, &p.compounds);
+    ObjectId cc = 0;
+    REQUIRE(tl.createCompound({s.primary[0].id, s.primary[1].id}, "Both", &cc));
+    REQUIRE(tl.duplicateAfter(cc));
+    ClipSettings blended = s.primary[1].settings;
+    blended.blendMode = BlendMode::SoftLight;
+    REQUIRE(tl.setClipSettings(s.primary[1].id, blended));
+    REQUIRE(p.compounds.size() == 1);
+    {
+        // A blend mode inside the compound too.
+        Sequence& def = p.compounds.begin()->second;
+        def.primary[0].settings.blendMode = BlendMode::Multiply;
+    }
+    const std::string json = projectToJson(p);
+    CHECK(json.find("\"version\": 3") != std::string::npos);
+    CHECK(json.find("\"compound\"") != std::string::npos);
+    CHECK(json.find("soft-light") != std::string::npos);
+    Project q;
+    auto r = projectFromJson(json, q);
+    INFO(r.error);
+    REQUIRE(r);
+    CHECK(q.sequences[0] == p.sequences[0]);
+    CHECK(q.compounds == p.compounds);
+    CHECK(q.nextId == p.nextId);
+    CHECK(q.sequences[0].primary[1].settings.blendMode == BlendMode::SoftLight);
+    CHECK(projectToJson(q) == json);
+
+    // Projects without compound clips stay version 2 (readable by older builds), and
+    // version-2 files (no "compounds", no "blend") still load.
+    Project plain = sampleProject();
+    const std::string v2 = projectToJson(plain);
+    CHECK(v2.find("\"version\": 2") != std::string::npos);
+    Project back;
+    REQUIRE(projectFromJson(v2, back));
+    CHECK(back.compounds.empty());
+    CHECK(back.sequences[0].primary[0].settings.blendMode == BlendMode::Normal);
+}
+
+TEST_CASE("a project whose compound contains itself is rejected") {
+    Project p = sampleProject();
+    Sequence& s = p.sequences[0];
+    Timeline tl(s, p.nextId, {}, &p.compounds);
+    ObjectId cc = 0;
+    REQUIRE(tl.createCompound({s.primary[0].id}, "Loop", &cc));
+    Sequence& def = p.compounds.begin()->second;
+    Clip self = s.primary[0];  // the instance
+    self.id = p.allocateId();
+    def.primary.push_back(self);  // bypasses the edit guard
+    Project q;
+    auto r = projectFromJson(projectToJson(p), q);
+    CHECK_FALSE(r.ok);
+    CHECK(r.error.find("contains itself") != std::string::npos);
+}

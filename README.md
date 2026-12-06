@@ -16,6 +16,11 @@ workflow and contains no Apple code or design assets. "Final Cut Pro" is a trade
 - **Edits:** Append (E), Insert (W), Connect (Q), Overwrite (D), Blade (Ctrl+B / B tool),
   Delete (ripple), Replace with Gap (Shift+Del), and ripple trim, roll, slip and slide (T tool).
 - **Timeline:** snapping (N), zoom, markers (M), and undo/redo for every edit.
+- **Compound clips:** New Compound Clip (Alt+G) from storyline or connected clips, double-click to open and
+  edit the contents (Back button / Ctrl+[ returns), shared by every instance; Reference New Parent Clip;
+  Break Apart Clip Items (Ctrl+Shift+G, also for storylines). Exported/imported as FCPXML `ref-clip`.
+- **Compositing:** blend modes per clip (Normal, Multiply, Screen, Overlay, Add, Darken, Lighten,
+  Difference, Soft Light) and rectangle/ellipse shape masks (animatable, feathered, invertible).
 - **Frame accuracy:** exact integer time, frame-accurate decoding and seeking, and sample-accurate audio.
 - **Playback:** real-time with audio as the master clock, and Full/Half/Quarter preview resolution.
 - **Inspector:** opacity, scale, position and volume, video effects and audio effects (add, enable, reorder,
@@ -64,6 +69,8 @@ native whisper.cpp builds.
 | M | Marker | N | Snapping |
 | Ctrl+= Ctrl+- Shift+Z | Zoom in/out/fit | Ctrl+Z, Ctrl+Shift+Z | Undo / redo |
 | Ctrl+I, Ctrl+E | Import / export | Ctrl+S | Save |
+| Alt+G | New compound clip | Ctrl+Shift+G | Break apart clip items |
+| Ctrl+[ | Back to parent timeline | Ctrl+G | Create storyline |
 On macOS, Ctrl maps to ⌘.
 
 ## Build

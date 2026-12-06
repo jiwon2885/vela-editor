@@ -116,6 +116,18 @@ const std::vector<EffectSpec>& registry() {
                      {{"amount", "Amount", 0, 1, 0.5}, {"size", "Size", 0, 1, 0.5}},
                      false});
         s.push_back({"black-white", "Black & White", "Stylize", {{"amount", "Amount", 0, 1, 1}}, false});
+        // Shape masks: they only produce alpha (outside the shape becomes transparent).
+        // Centre in normalised frame units (+y up), size as fractions of the frame width /
+        // height, rotation counter-clockwise, feather as a fraction of the frame height.
+        const std::vector<EffectParamSpec> maskParams = {{"center_x", "Center X", -1, 1, 0},
+                                                         {"center_y", "Center Y", -1, 1, 0},
+                                                         {"width", "Width", 0, 2, 0.5},
+                                                         {"height", "Height", 0, 2, 0.5},
+                                                         {"rotation", "Rotation", -180, 180, 0},
+                                                         {"feather", "Feather", 0, 0.5, 0.02},
+                                                         {"invert", "Invert", 0, 1, 0}};
+        s.push_back({"mask-rect", "Shape Mask (Rectangle)", "Masks", maskParams, false});
+        s.push_back({"mask-ellipse", "Shape Mask (Ellipse)", "Masks", maskParams, false});
         return s;
     }();
     return specs;
@@ -624,6 +636,54 @@ void applyVignette(Image& img, const Params& p) {
     }
 }
 
+// ---- Shape masks ---------------------------------------------------------------------
+// Coverage from the signed distance d to the shape edge (pixels, negative inside): a
+// linear ramp of `feather` pixels centred on the edge (at least 1 px: anti-aliased).
+// The image alpha is multiplied by the coverage (or by 1 - coverage when inverted).
+void applyShapeMask(Image& img, const Params& p, bool ellipse) {
+    const int w = img.width, h = img.height;
+    const double cx = w / 2.0 + p("center_x") * w, cy = h / 2.0 - p("center_y") * h;  // +y up
+    const double hw = p("width") * w / 2.0, hh = p("height") * h / 2.0;
+    const double th = p("rotation") * 3.14159265358979323846 / 180.0;
+    const double cs = std::cos(th), sn = std::sin(th);
+    const double f = std::max(1.0, p("feather") * h);
+    const bool invert = p("invert") >= 0.5;
+    const bool hadAlpha = img.hasAlpha;
+    for (int y = 0; y < h; ++y) {
+        uint8_t* px = img.row(y);
+        const double py = y + 0.5 - cy;
+        for (int x = 0; x < w; ++x, px += 4) {
+            const double qx0 = x + 0.5 - cx;
+            // Into the shape's own (unrotated) frame, as compositing does for rotation.
+            const double u = cs * qx0 - sn * py, v = sn * qx0 + cs * py;
+            double d;
+            if (ellipse) {
+                if (hw <= 1e-9 || hh <= 1e-9) {
+                    d = 1e9;
+                } else {
+                    const double nx = u / hw, ny = v / hh;
+                    const double r = std::sqrt(nx * nx + ny * ny);
+                    if (r < 1e-12) {
+                        d = -std::min(hw, hh);
+                    } else {
+                        const double gx = u / (hw * hw), gy = v / (hh * hh);
+                        const double g = std::sqrt(gx * gx + gy * gy) / r;  // |grad r|
+                        d = (r - 1.0) / g;                                   // first-order distance
+                    }
+                }
+            } else {
+                const double qx = std::abs(u) - hw, qy = std::abs(v) - hh;
+                d = std::hypot(std::max(qx, 0.0), std::max(qy, 0.0)) + std::min(std::max(qx, qy), 0.0);
+            }
+            double cov = clampD(0.5 - d / f, 0.0, 1.0);
+            if (invert) cov = 1.0 - cov;
+            const double oldA = hadAlpha ? px[3] : 255.0;
+            px[3] = toByte(oldA * cov);
+        }
+    }
+    img.hasAlpha = true;
+}
+
 void applyBlackWhite(Image& img, const Params& p) {
     const double amount = p("amount");
     if (amount <= 0.0) return;
@@ -894,6 +954,8 @@ void applyEffect(const Effect& e, Image& img, Ticks t) {
     else if (ty == "flip") applyFlip(img, p);
     else if (ty == "vignette") applyVignette(img, p);
     else if (ty == "black-white") applyBlackWhite(img, p);
+    else if (ty == "mask-rect") applyShapeMask(img, p, false);
+    else if (ty == "mask-ellipse") applyShapeMask(img, p, true);
 }
 
 void applyEffects(const std::vector<Effect>& effects, Image& img, Ticks t) {

@@ -325,10 +325,23 @@ void MainWindow::buildActions() {
         std::vector<ObjectId> ids(doc_->selection().begin(), doc_->selection().end());
         report(doc_->edit(tr("Create Storyline"), [&](Timeline& t) { return t.createStoryline(ids); }));
     });
-    add(clip, tr("Break Apart Storyline"), QKeySequence("Ctrl+Shift+G"), [this] {
+    // One command for both kinds of container (FCP: Break Apart Clip Items).
+    add(clip, tr("Break Apart Clip Items"), QKeySequence("Ctrl+Shift+G"), [this] {
         for (ObjectId id : std::vector<ObjectId>(doc_->selection().begin(), doc_->selection().end()))
-            report(doc_->edit(tr("Break Apart"), [id](Timeline& t) { return t.breakApartStoryline(id); }));
+            report(doc_->edit(tr("Break Apart"), [id](Timeline& t) { return t.breakApart(id); }));
     });
+    clip->addSeparator();
+    add(clip, tr("New Compound Clip"), QKeySequence("Alt+G"), [this] { newCompoundClip(); });
+    add(clip, tr("Open Compound Clip"), QKeySequence(), [this] {
+        ObjectId id = clipUnderPlayhead();
+        if (!doc_->openCompound(id)) statusBar()->showMessage(tr("Select a compound clip to open"), 3000);
+    });
+    add(clip, tr("Back to Parent Timeline"), QKeySequence("Ctrl+["), [this] { doc_->closeCompound(); });
+    add(clip, tr("Reference New Parent Clip"), QKeySequence(), [this] {
+        for (ObjectId id : std::vector<ObjectId>(doc_->selection().begin(), doc_->selection().end()))
+            report(doc_->edit(tr("Reference New Parent Clip"), [id](Timeline& t) { return t.referenceNewParentClip(id); }));
+    });
+    clip->addSeparator();
     add(clip, tr("Lift from Storyline"), QKeySequence("Ctrl+Alt+Up"), [this] {
         std::vector<ObjectId> ids(doc_->selection().begin(), doc_->selection().end());
         report(doc_->edit(tr("Lift from Storyline"), [&](Timeline& t) { return t.liftFromStoryline(ids); }));
@@ -484,6 +497,19 @@ void MainWindow::buildActions() {
     zf->setToolTip(tr("Zoom to fit (Shift+Z)"));
     connect(zf, &QAction::triggered, timeline_, &TimelineWidget::zoomToFit);
     tbar->addSeparator();
+    // Compound clip navigation: back button and the path of opened compound clips.
+    compoundBack_ = new QToolButton;
+    compoundBack_->setObjectName("compoundBack");
+    compoundBack_->setText(QStringLiteral("\u2190 ") + tr("Back"));
+    compoundBack_->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    compoundBack_->setToolTip(tr("Return to the parent timeline (Ctrl+[)"));
+    connect(compoundBack_, &QToolButton::clicked, this, [this] { doc_->closeCompound(); });
+    breadcrumb_ = new QLabel;
+    breadcrumb_->setObjectName("breadcrumb");
+    breadcrumb_->setStyleSheet("color: #d8d8de; padding: 0 6px;");
+    compoundBackAct_ = tbar->addWidget(compoundBack_);
+    breadcrumbAct_ = tbar->addWidget(breadcrumb_);
+    tbar->addSeparator();
     sequenceCombo_ = new QComboBox;
     sequenceCombo_->setObjectName("sequenceCombo");
     sequenceCombo_->setToolTip(tr("Sequence shown in the timeline"));
@@ -491,10 +517,35 @@ void MainWindow::buildActions() {
     tbar->addWidget(sequenceCombo_);
     connect(sequenceCombo_, &QComboBox::activated, this, [this](int i) { switchSequence(i); });
     connect(doc_, &Document::sequencesChanged, this, [this] {
+        navPlayheads_.clear();
         rebuildSequenceUi();
+        updateBreadcrumb();
         playback_->seek(0);
         timeline_->zoomToFit();
     });
+    connect(doc_, &Document::navigationChanged, this, [this] {
+        // Entering a compound clip starts at its beginning; returning restores the parent's
+        // playhead.
+        if (sourceAsset_) showTimeline();
+        playback_->pause();
+        const size_t depth = doc_->compoundPath().size();
+        Ticks t = 0;
+        if (depth > navPlayheads_.size()) {
+            navPlayheads_.push_back(playback_->position());
+        } else {
+            while (navPlayheads_.size() > depth) {
+                t = navPlayheads_.back();
+                navPlayheads_.pop_back();
+            }
+        }
+        updateBreadcrumb();
+        timeline_->zoomToFit();
+        playback_->seek(t);
+    });
+    connect(timeline_, &TimelineWidget::compoundOpenRequested, this, [this](qint64 id) {
+        if (!doc_->openCompound(ObjectId(id))) statusBar()->showMessage(tr("Not a compound clip"), 3000);
+    });
+    updateBreadcrumb();
     connect(ai_, &AiPanel::sequenceAdded, this, [this] { statusBar()->showMessage(tr("New sequence added"), 4000); });
     rebuildSequenceUi();
 }
@@ -520,6 +571,23 @@ void MainWindow::rebuildSequenceUi() {
     QAction* del = sequencesMenu_->addAction(tr("Delete Current Sequence…"));
     del->setEnabled(seqs.size() > 1);
     connect(del, &QAction::triggered, this, &MainWindow::deleteSequence);
+}
+
+void MainWindow::updateBreadcrumb() {
+    const bool in = doc_->inCompound();
+    compoundBackAct_->setVisible(in);
+    breadcrumbAct_->setVisible(in);
+    breadcrumb_->setText(doc_->breadcrumb().join(QStringLiteral("  \u203A  ")));
+}
+
+void MainWindow::newCompoundClip() {
+    std::vector<ObjectId> ids(doc_->selection().begin(), doc_->selection().end());
+    if (ids.empty()) return statusBar()->showMessage(tr("Select clips to put in a compound clip"), 3000);
+    const std::string name = tr("Compound Clip %1").arg(doc_->project().compounds.size() + 1).toStdString();
+    ObjectId made = 0;
+    EditResult r = doc_->edit(tr("New Compound Clip"), [&](Timeline& t) { return t.createCompound(ids, name, &made); });
+    report(r);
+    if (r && made) doc_->setSelection({made});
 }
 
 void MainWindow::switchSequence(int index) {

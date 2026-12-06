@@ -1,4 +1,5 @@
 #include "vela/core/ProjectIO.h"
+#include "vela/core/Timeline.h"
 
 #include <nlohmann/json.hpp>
 
@@ -44,6 +45,7 @@ const char* kindName(ClipKind k) {
         case ClipKind::Gap: return "gap";
         case ClipKind::Storyline: return "storyline";
         case ClipKind::Title: return "title";
+        case ClipKind::Compound: return "compound";
     }
     return "media";
 }
@@ -52,6 +54,7 @@ ClipKind kindFromName(const std::string& s) {
     if (s == "gap") return ClipKind::Gap;
     if (s == "storyline") return ClipKind::Storyline;
     if (s == "title") return ClipKind::Title;
+    if (s == "compound") return ClipKind::Compound;
     return ClipKind::Media;
 }
 
@@ -120,6 +123,7 @@ json clipJson(const Clip& c) {
     j["id"] = c.id;
     j["kind"] = kindName(c.kind);
     if (c.kind == ClipKind::Media) j["asset"] = c.assetId;
+    if (c.isCompound()) j["compound"] = c.compoundId;
     j["name"] = c.name;
     if (c.lane != 0) {
         j["lane"] = c.lane;
@@ -133,6 +137,7 @@ json clipJson(const Clip& c) {
                          {"volumeDb", fin(s.volumeDb)}, {"opacity", fin(s.opacity)},    {"scale", fin(s.scale)},
                          {"positionX", fin(s.positionX)}, {"positionY", fin(s.positionY)}, {"rotation", fin(s.rotationDeg)},
                          {"fadeIn", s.fadeIn},         {"fadeOut", s.fadeOut}};
+        if (s.blendMode != BlendMode::Normal) j["settings"]["blend"] = blendModeName(s.blendMode);  // absent = normal
         if (!s.keyframes.empty()) {
             json k = json::object();
             for (const auto& [name, keys] : s.keyframes) k[name] = keyframesJson(keys);
@@ -169,6 +174,7 @@ Clip clipFrom(const json& j) {
     c.id = j.at("id").get<ObjectId>();
     c.kind = kindFromName(j.value("kind", "media"));
     c.assetId = j.value("asset", ObjectId(0));
+    c.compoundId = j.value("compound", ObjectId(0));
     c.name = j.value("name", "");
     c.lane = j.value("lane", 0);
     c.offset = j.value("offset", Ticks(0));
@@ -188,6 +194,7 @@ Clip clipFrom(const json& j) {
         o.rotationDeg = s.value("rotation", 0.0);
         o.fadeIn = s.value("fadeIn", Ticks(0));
         o.fadeOut = s.value("fadeOut", Ticks(0));
+        o.blendMode = blendModeFromName(s.value("blend", std::string("normal")));
         if (s.contains("keyframes"))
             for (const auto& [name, keys] : s["keyframes"].items()) o.keyframes[name] = keyframesFrom(keys);
     }
@@ -268,12 +275,51 @@ MediaInfo mediaInfoFrom(const json& j) {
     return m;
 }
 
+json sequenceJson(const Sequence& s) {
+    json js;
+    js["id"] = s.id;
+    js["name"] = s.name;
+    js["width"] = s.format.width;
+    js["height"] = s.format.height;
+    js["frameRate"] = rationalJson(s.format.frameRate);
+    js["audioRate"] = s.audioSampleRate;
+    js["audioChannels"] = s.audioChannels;
+    if (!s.masterLimiter) js["masterLimiter"] = false;  // absent = on (the default)
+    json prim = json::array();
+    for (const auto& c : s.primary) prim.push_back(clipJson(c));
+    js["primary"] = std::move(prim);
+    json markers = json::array();
+    for (const auto& m : s.markers) markers.push_back({{"id", m.id}, {"time", m.time}, {"name", m.name}});
+    js["markers"] = std::move(markers);
+    return js;
+}
+
+Sequence sequenceFrom(const json& js) {
+    Sequence s;
+    s.id = js.at("id").get<ObjectId>();
+    s.name = js.value("name", "Untitled");
+    s.format.width = js.value("width", 1920);
+    s.format.height = js.value("height", 1080);
+    if (js.contains("frameRate")) s.format.frameRate = FrameRate(rationalFrom(js["frameRate"]));
+    s.audioSampleRate = js.value("audioRate", 48000);
+    s.audioChannels = js.value("audioChannels", 2);
+    s.masterLimiter = js.value("masterLimiter", true);
+    for (const auto& jc : js.at("primary")) s.primary.push_back(clipFrom(jc));
+    if (js.contains("markers"))
+        for (const auto& jm : js["markers"])
+            s.markers.push_back({jm.at("id").get<ObjectId>(), jm.at("time").get<Ticks>(), jm.value("name", "")});
+    if (!s.format.frameRate.valid()) throw std::runtime_error("invalid sequence frame rate");
+    return s;
+}
+
 }  // namespace
 
 std::string projectToJson(const Project& p, const fs::path& projectFile) {
     json j;
     j["format"] = kFormatTag;
-    j["version"] = Project::kFormatVersion;
+    // Version 3 only when needed (compound clips), so other projects stay readable by builds
+    // that know version 2.
+    j["version"] = p.compounds.empty() ? 2 : Project::kFormatVersion;
     j["name"] = p.name;
     j["nextId"] = p.nextId;
     json assets = json::array();
@@ -297,25 +343,13 @@ std::string projectToJson(const Project& p, const fs::path& projectFile) {
     }
     j["assets"] = std::move(assets);
     json seqs = json::array();
-    for (const auto& s : p.sequences) {
-        json js;
-        js["id"] = s.id;
-        js["name"] = s.name;
-        js["width"] = s.format.width;
-        js["height"] = s.format.height;
-        js["frameRate"] = rationalJson(s.format.frameRate);
-        js["audioRate"] = s.audioSampleRate;
-        js["audioChannels"] = s.audioChannels;
-        if (!s.masterLimiter) js["masterLimiter"] = false;  // absent = on (the default)
-        json prim = json::array();
-        for (const auto& c : s.primary) prim.push_back(clipJson(c));
-        js["primary"] = std::move(prim);
-        json markers = json::array();
-        for (const auto& m : s.markers) markers.push_back({{"id", m.id}, {"time", m.time}, {"name", m.name}});
-        js["markers"] = std::move(markers);
-        seqs.push_back(std::move(js));
-    }
+    for (const auto& s : p.sequences) seqs.push_back(sequenceJson(s));
     j["sequences"] = std::move(seqs);
+    if (!p.compounds.empty()) {
+        json comps = json::array();
+        for (const auto& [id, def] : p.compounds) comps.push_back(sequenceJson(def));
+        j["compounds"] = std::move(comps);
+    }
     return j.dump(1, '\t');
 }
 
@@ -349,33 +383,34 @@ IOResult projectFromJson(const std::string& text, Project& out, const fs::path& 
             p.assets[a.id] = std::move(a);
         }
         for (const auto& js : j.at("sequences")) {
-            Sequence s;
-            s.id = js.at("id").get<ObjectId>();
-            s.name = js.value("name", "Untitled");
-            s.format.width = js.value("width", 1920);
-            s.format.height = js.value("height", 1080);
-            if (js.contains("frameRate")) s.format.frameRate = FrameRate(rationalFrom(js["frameRate"]));
-            s.audioSampleRate = js.value("audioRate", 48000);
-            s.audioChannels = js.value("audioChannels", 2);
-            s.masterLimiter = js.value("masterLimiter", true);
-            for (const auto& jc : js.at("primary")) s.primary.push_back(clipFrom(jc));
-            if (js.contains("markers"))
-                for (const auto& jm : js["markers"])
-                    s.markers.push_back({jm.at("id").get<ObjectId>(), jm.at("time").get<Ticks>(), jm.value("name", "")});
-            if (!s.format.frameRate.valid()) return {false, "Invalid sequence frame rate"};
-            p.sequences.push_back(std::move(s));
+            if (js.contains("frameRate") && !FrameRate(rationalFrom(js["frameRate"])).valid())
+                return {false, "Invalid sequence frame rate"};
+            p.sequences.push_back(sequenceFrom(js));
         }
+        if (j.contains("compounds"))  // version 3
+            for (const auto& js : j["compounds"]) {
+                Sequence def = sequenceFrom(js);
+                const ObjectId id = def.id;
+                p.compounds[id] = std::move(def);
+            }
+        // A compound may never contain itself (Vela refuses such edits; renderers would
+        // stop at the nesting limit, but the file is inconsistent).
+        for (const auto& [id, def] : p.compounds)
+            for (const auto& c : def.primary)
+                if (clipContainsCompound(p.compounds, c, id)) return {false, "Project file is damaged: a compound clip contains itself"};
         // Never trust the stored counter alone: new ids must not collide with existing ones.
         std::function<void(const Clip&)> bump = [&](const Clip& c) {
             p.nextId = std::max(p.nextId, c.id + 1);
             for (const auto& a : c.anchored) bump(a);
             for (const auto& x : c.spine) bump(x);
         };
-        for (const auto& s : p.sequences) {
+        auto bumpSeq = [&](const Sequence& s) {
             p.nextId = std::max(p.nextId, s.id + 1);
             for (const auto& c : s.primary) bump(c);
             for (const auto& m : s.markers) p.nextId = std::max(p.nextId, m.id + 1);
-        }
+        };
+        for (const auto& s : p.sequences) bumpSeq(s);
+        for (const auto& [id, def] : p.compounds) bumpSeq(def);
         out = std::move(p);
         return {};
     } catch (const std::exception& e) {

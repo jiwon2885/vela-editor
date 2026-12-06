@@ -186,6 +186,11 @@ Inspector::Inspector(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc
     vf->addRow(tr("Position X"), makePropRow(videoRows_[2], -200, 200, 1, 1, " %"));
     vf->addRow(tr("Position Y"), makePropRow(videoRows_[3], -200, 200, 1, 1, " %"));
     vf->addRow(tr("Rotation"), makePropRow(videoRows_[4], -3600, 3600, 1, 1, QStringLiteral(" °")));
+    blend_ = new QComboBox;
+    blend_->setObjectName("blendMode");
+    blend_->setToolTip(tr("How the clip combines with the clips below it"));
+    for (BlendMode m : kBlendModes) blend_->addItem(tr(blendModeLabel(m)), QString::fromLatin1(blendModeName(m)));
+    vf->addRow(tr("Blend mode"), blend_);
     lay->addWidget(videoBox_);
 
     // ---- Audio ----
@@ -304,6 +309,11 @@ Inspector::Inspector(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc
     wireFade(fadeIn_, true);
     wireFade(fadeOut_, false);
     connect(speed_, &QComboBox::activated, this, &Inspector::setSpeed);
+    connect(blend_, &QComboBox::activated, this, [this](int i) {
+        if (updating_ || i < 0) return;
+        const BlendMode m = blendModeFromName(blend_->itemData(i).toString().toStdString());
+        apply(tr("Change Blend Mode"), [m](ClipSettings& s) { s.blendMode = m; });
+    });
 
     connect(addTrans_, &QPushButton::clicked, this, [this] { setTransitionFromUi(true); });
     connect(removeTrans_, &QPushButton::clicked, this, [this] {
@@ -679,6 +689,22 @@ void Inspector::refresh() {
     lines << tr("Start: %1").arg(QString::fromStdString(formatTimecode(pc->range.start, rate)))
           << tr("Duration: %1").arg(QString::fromStdString(formatTimecode(c.duration, rate)));
     if (!c.isTitle()) lines << tr("Source in: %1").arg(QString::fromStdString(formatTimecode(c.start, rate)));
+    if (c.isCompound()) {
+        const Sequence* def = doc_->project().findCompound(c.compoundId);
+        int instances = 0;
+        std::function<void(const std::vector<Clip>&)> count = [&](const std::vector<Clip>& v) {
+            for (const auto& x : v) {
+                if (x.isCompound() && x.compoundId == c.compoundId) ++instances;
+                count(x.anchored);
+                count(x.spine);
+            }
+        };
+        for (const auto& sq : doc_->project().sequences) count(sq.primary);
+        for (const auto& [id, d] : doc_->project().compounds) count(d.primary);
+        lines << tr("Compound clip: %1 item(s), %2 use(s) of this compound — double-click to open")
+                     .arg(def ? int(def->primary.size()) : 0)
+                     .arg(instances);
+    }
     lines << (pc->depth == 0 ? tr("Primary storyline") : tr("Connected clip, lane %1").arg(pc->lane));
     if (a) {
         QString path = QString::fromStdString(a->path);
@@ -692,8 +718,8 @@ void Inspector::refresh() {
     }
     details_->setText(lines.join("\n"));
 
-    const bool video = c.isTitle() || (a && a->info.hasVideo);
-    const bool audio = c.kind == ClipKind::Media && a && a->info.hasAudio;
+    const bool video = c.isTitle() || c.isCompound() || (a && a->info.hasVideo);
+    const bool audio = (c.kind == ClipKind::Media && a && a->info.hasAudio) || c.isCompound();
     videoBox_->setVisible(video);
     audioBox_->setVisible(audio);
     speedBox_->setVisible(c.kind == ClipKind::Media);
@@ -772,6 +798,7 @@ void Inspector::refreshValues(bool fromPlayhead) {
 
     if (!fromPlayhead) {
         enabled_->setChecked(s.enabled);
+        blend_->setCurrentIndex(std::max(0, blend_->findData(QString::fromLatin1(blendModeName(s.blendMode)))));
         const double durS = ticksToSeconds(c.duration);
         fadeIn_->setMaximum(durS);
         fadeOut_->setMaximum(durS);

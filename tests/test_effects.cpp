@@ -1,5 +1,6 @@
 // Effect, LUT and scope tests. Test images are built locally (no FFmpeg needed).
 #include "vela/media/Effects.h"
+#include "vela/media/Render.h"
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -130,8 +131,9 @@ std::string cubeText(int n, F f, const std::string& header = "") {
 
 // ---------------------------------------------------------------------------------
 TEST_CASE("effect registry lists the expected effects with valid specs", "[effects]") {
-    const std::vector<std::string> expected = {"color", "color-wheels", "lut",  "blur",     "sharpen",
-                                               "chroma-key", "crop",   "flip", "vignette", "black-white"};
+    const std::vector<std::string> expected = {"color",      "color-wheels", "lut",      "blur",        "sharpen",
+                                               "chroma-key", "crop",         "flip",     "vignette",    "black-white",
+                                               "mask-rect",  "mask-ellipse"};
     const auto& list = videoEffects();
     REQUIRE(list.size() == expected.size());
     std::set<std::string> types;
@@ -610,4 +612,198 @@ TEST_CASE("effects are reasonably fast on 1080p", "[effects][perf]") {
         INFO(type << " took " << ms << " ms");
         CHECK(ms < 2000.0);  // generous: guards against accidental O(radius) per pixel
     }
+}
+
+// ---------------------------------------------------------------------------------
+// Blend modes (compositeTransformed) and shape masks
+// ---------------------------------------------------------------------------------
+namespace {
+
+// Expected 8-bit result of blending source s over an opaque backdrop b with mode m.
+int expectBlend(BlendMode m, int b, int s) {
+    const double B = b / 255.0, S = s / 255.0;
+    double r = S;
+    switch (m) {
+        case BlendMode::Normal: r = S; break;
+        case BlendMode::Multiply: r = B * S; break;
+        case BlendMode::Screen: r = B + S - B * S; break;
+        case BlendMode::Overlay: r = B <= 0.5 ? 2 * B * S : 1 - 2 * (1 - B) * (1 - S); break;
+        case BlendMode::Add: r = std::min(1.0, B + S); break;
+        case BlendMode::Darken: r = std::min(B, S); break;
+        case BlendMode::Lighten: r = std::max(B, S); break;
+        case BlendMode::Difference: r = std::abs(B - S); break;
+        case BlendMode::SoftLight:
+            r = S <= 0.5 ? B - (1 - 2 * S) * B * (1 - B)
+                         : B + (2 * S - 1) * ((B <= 0.25 ? ((16 * B - 12) * B + 4) * B : std::sqrt(B)) - B);
+            break;
+    }
+    return int(std::lround(r * 255));
+}
+
+}  // namespace
+
+TEST_CASE("blend modes give the W3C results on known pixels", "[effects][blend]") {
+    // Backdrop (100, 150, 200), source (200, 100, 50): every mode, full opacity.
+    const int bd[3] = {100, 150, 200}, sc[3] = {200, 100, 50};
+    for (BlendMode m : kBlendModes) {
+        INFO(blendModeName(m));
+        Image dst = solid(4, 4, uint8_t(bd[0]), uint8_t(bd[1]), uint8_t(bd[2]));
+        Image src = solid(4, 4, uint8_t(sc[0]), uint8_t(sc[1]), uint8_t(sc[2]));
+        Transform2D tr;
+        tr.blend = m;
+        compositeTransformed(dst, src, tr);
+        for (int ch = 0; ch < 3; ++ch) CHECK(std::abs(int(dst.pixels[size_t(ch)]) - expectBlend(m, bd[ch], sc[ch])) <= 1);
+        CHECK(dst.pixels[3] == 255);
+    }
+    // Hand-checked values: multiply 100*200/255 = 78.4, screen 100+200-78.4 = 221.6.
+    Image dst = solid(2, 2, 100, 150, 200), src = solid(2, 2, 200, 100, 50);
+    Transform2D mul;
+    mul.blend = BlendMode::Multiply;
+    compositeTransformed(dst, src, mul);
+    CHECK(int(dst.pixels[0]) == 78);
+    CHECK(int(dst.pixels[1]) == 59);
+    CHECK(int(dst.pixels[2]) == 39);
+    // 50 % opacity: halfway between the backdrop and the blend result.
+    Image d2 = solid(2, 2, 100, 150, 200);
+    Transform2D scr;
+    scr.blend = BlendMode::Screen;
+    scr.opacity = 0.5;
+    compositeTransformed(d2, src, scr);
+    CHECK(std::abs(int(d2.pixels[0]) - int(std::lround((100 + expectBlend(BlendMode::Screen, 100, 200)) / 2.0))) <= 1);
+    // The magnified / rotated path applies the same blend.
+    Image d3 = solid(8, 8, 100, 150, 200);
+    Image small = solid(4, 4, 200, 100, 50);
+    compositeTransformed(d3, small, mul, 2.0);
+    CHECK(std::abs(int(d3.row(4)[4 * 4]) - 78) <= 1);
+}
+
+TEST_CASE("compositing onto a transparent canvas is straight-alpha correct", "[effects][blend]") {
+    // Half-transparent red over nothing stays full red at alpha 128 (premultiplying and
+    // forgetting to un-premultiply would give 128,0,0).
+    Image dst(2, 2);  // transparent black
+    dst.hasAlpha = true;
+    Image src = solid(2, 2, 255, 0, 0, 128);
+    src.hasAlpha = true;
+    compositeTransformed(dst, src, Transform2D{});
+    CHECK(int(dst.pixels[0]) == 255);
+    CHECK(int(dst.pixels[1]) == 0);
+    CHECK(int(dst.pixels[3]) == 128);
+    // That canvas over black equals drawing the source directly over black.
+    Image direct = solid(2, 2, 0, 0, 0);
+    compositeTransformed(direct, src, Transform2D{});
+    Image viaCanvas = solid(2, 2, 0, 0, 0);
+    compositeTransformed(viaCanvas, dst, Transform2D{});
+    for (int ch = 0; ch < 4; ++ch) CHECK(std::abs(int(viaCanvas.pixels[size_t(ch)]) - int(direct.pixels[size_t(ch)])) <= 1);
+    // Two layers: 50 % green over 50 % red -> alpha 0.75, colour (1/3 red, 2/3 green).
+    Image two(1, 1);
+    two.hasAlpha = true;
+    compositeTransformed(two, src, Transform2D{});
+    Image green = solid(1, 1, 0, 255, 0, 128);
+    green.hasAlpha = true;
+    compositeTransformed(two, green, Transform2D{});
+    CHECK(std::abs(int(two.pixels[3]) - 192) <= 1);
+    CHECK(std::abs(int(two.pixels[0]) - 85) <= 2);
+    CHECK(std::abs(int(two.pixels[1]) - 170) <= 2);
+    // Multiply over a transparent backdrop is the source itself (nothing to multiply with).
+    Image t2(1, 1);
+    t2.hasAlpha = true;
+    Image opaque = solid(1, 1, 200, 100, 50);
+    Transform2D mul;
+    mul.blend = BlendMode::Multiply;
+    compositeTransformed(t2, opaque, mul);
+    CHECK(int(t2.pixels[0]) == 200);
+    CHECK(int(t2.pixels[3]) == 255);
+}
+
+TEST_CASE("blend mode names are stable file ids", "[effects][blend]") {
+    for (BlendMode m : kBlendModes) CHECK(blendModeFromName(blendModeName(m)) == m);
+    CHECK(blendModeFromName("nonsense") == BlendMode::Normal);
+    CHECK(std::string(blendModeName(BlendMode::SoftLight)) == "soft-light");
+}
+
+TEST_CASE("rectangle mask: alpha inside, outside, feathered edge, invert, rotation", "[effects][mask]") {
+    auto alphaAt = [](const Image& img, int x, int y) { return int(img.row(y)[x * 4 + 3]); };
+    Effect e = makeEffect("mask-rect");
+    e.params["feather"].value = 0;  // hard edge (1 px anti-aliasing)
+    Image img = solid(100, 100, 200, 200, 200);
+    applyEffect(e, img, 0);
+    CHECK(img.hasAlpha);
+    // Default: centred, half the width and height -> [25, 75) x [25, 75).
+    CHECK(alphaAt(img, 50, 50) == 255);
+    CHECK(alphaAt(img, 26, 50) == 255);
+    CHECK(alphaAt(img, 23, 50) == 0);
+    CHECK(alphaAt(img, 5, 5) == 0);
+    CHECK(alphaAt(img, 76, 76) == 0);
+    CHECK(int(img.row(50)[50 * 4]) == 200);  // colour untouched
+    // Feather of 0.1 x height = 10 px centred on the edge: a ramp around x = 25.
+    e.params["feather"].value = 0.1;
+    Image f = solid(100, 100, 200, 200, 200);
+    applyEffect(e, f, 0);
+    CHECK(std::abs(alphaAt(f, 25, 50) - 140) <= 3);  // 0.5 px inside: 0.5 + 0.5/10
+    CHECK(std::abs(alphaAt(f, 24, 50) - 115) <= 3);
+    CHECK(alphaAt(f, 31, 50) == 255);                // 5.5 px inside: fully opaque
+    CHECK(alphaAt(f, 19, 50) == 0);                  // 5.5 px outside
+    CHECK(alphaAt(f, 22, 50) > 0);
+    CHECK(alphaAt(f, 22, 50) < alphaAt(f, 28, 50));
+    // Invert keeps the outside instead.
+    e.params["feather"].value = 0;
+    e.params["invert"].value = 1;
+    Image inv = solid(100, 100, 200, 200, 200);
+    applyEffect(e, inv, 0);
+    CHECK(alphaAt(inv, 50, 50) == 0);
+    CHECK(alphaAt(inv, 5, 5) == 255);
+    // Moved and rotated 90 degrees: a 0.6 x 0.2 bar centred at (+0.2, 0) becomes vertical.
+    Effect r = makeEffect("mask-rect");
+    r.params["feather"].value = 0;
+    r.params["center_x"].value = 0.2;
+    r.params["width"].value = 0.6;
+    r.params["height"].value = 0.2;
+    r.params["rotation"].value = 90;
+    Image rot = solid(100, 100, 10, 10, 10);
+    applyEffect(r, rot, 0);
+    CHECK(alphaAt(rot, 70, 50) == 255);  // centre at x = 50 + 20
+    CHECK(alphaAt(rot, 70, 25) == 255);  // vertical extent +-30 px
+    CHECK(alphaAt(rot, 70, 15) == 0);
+    CHECK(alphaAt(rot, 85, 50) == 0);    // horizontal extent +-10 px
+    // Existing alpha is multiplied, not replaced.
+    Image half = solid(100, 100, 10, 10, 10, 128);
+    half.hasAlpha = true;
+    applyEffect(makeEffect("mask-rect"), half, 0);
+    CHECK(alphaAt(half, 50, 50) == 128);
+}
+
+TEST_CASE("ellipse mask: alpha inside, outside and on the feathered edge; animatable", "[effects][mask]") {
+    auto alphaAt = [](const Image& img, int x, int y) { return int(img.row(y)[x * 4 + 3]); };
+    Effect e = makeEffect("mask-ellipse");
+    e.params["feather"].value = 0;
+    e.params["width"].value = 0.6;   // radius 30 px on a 100 px frame
+    e.params["height"].value = 0.6;
+    Image img = solid(100, 100, 50, 60, 70);
+    applyEffect(e, img, 0);
+    CHECK(alphaAt(img, 50, 50) == 255);
+    CHECK(alphaAt(img, 50 + 28, 50) == 255);
+    CHECK(alphaAt(img, 50 + 32, 50) == 0);
+    CHECK(alphaAt(img, 50 + 20, 50 + 20) == 255);  // r = 28.3 + 0.5
+    CHECK(alphaAt(img, 50 + 23, 50 + 23) == 0);    // r = 33.2
+    CHECK(alphaAt(img, 5, 5) == 0);
+    // Feathered: alpha falls off smoothly through the edge at r = 30.
+    e.params["feather"].value = 0.2;  // 20 px
+    Image f = solid(100, 100, 50, 60, 70);
+    applyEffect(e, f, 0);
+    const int in = alphaAt(f, 50 + 25, 50), edge = alphaAt(f, 50 + 30, 50), out = alphaAt(f, 50 + 35, 50);
+    CHECK(in > edge);
+    CHECK(edge > out);
+    CHECK(std::abs(edge - 121) <= 6);  // 0.5 px outside the edge: 0.5 - 0.5/20
+    CHECK(alphaAt(f, 50, 50) == 255);
+    CHECK(alphaAt(f, 50 + 45, 50) == 0);
+    // Keyframed width: the mask grows over time (clip-local time).
+    Effect k = makeEffect("mask-ellipse");
+    k.params["feather"].value = 0;
+    k.params["width"].keys = {{0, 0.2}, {kTicksPerSecond, 1.0}};
+    k.params["height"].keys = {{0, 0.2}, {kTicksPerSecond, 1.0}};
+    Image a0 = solid(100, 100, 1, 2, 3), a1 = solid(100, 100, 1, 2, 3);
+    applyEffect(k, a0, 0);
+    applyEffect(k, a1, kTicksPerSecond);
+    CHECK(alphaAt(a0, 50 + 30, 50) == 0);
+    CHECK(alphaAt(a1, 50 + 30, 50) == 255);
 }

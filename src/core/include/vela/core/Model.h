@@ -5,6 +5,9 @@
 //   Clip     -> may carry anchored (connected) Clips with lane != 0 and an
 //               offset expressed in the PARENT's local time (parent.start based).
 //   Clip of kind Storyline -> a connected storyline holding its own magnetic spine.
+//   Clip of kind Compound  -> an instance of a shared compound definition
+//               (Project::compounds); its local time is the compound's own time
+//               (local 0 = the compound's first frame), like media time for a media clip.
 // A connected clip is therefore pinned to a media frame of its parent:
 //   timelineStart(child) = timelineStart(parent) + (child.offset - parent.start)
 #pragma once
@@ -52,7 +55,17 @@ struct Asset {
     TimeRange marked{0, 0};    // browser In/Out in source time (duration 0 = whole clip)
 };
 
-enum class ClipKind { Media, Gap, Storyline, Title };
+enum class ClipKind { Media, Gap, Storyline, Title, Compound };
+
+// How a clip's picture combines with what lies below it (separable W3C compositing
+// formulas, applied with straight alpha). Stable names are used in project files.
+enum class BlendMode { Normal, Multiply, Screen, Overlay, Add, Darken, Lighten, Difference, SoftLight };
+inline constexpr BlendMode kBlendModes[] = {BlendMode::Normal,  BlendMode::Multiply, BlendMode::Screen,
+                                            BlendMode::Overlay, BlendMode::Add,      BlendMode::Darken,
+                                            BlendMode::Lighten, BlendMode::Difference, BlendMode::SoftLight};
+const char* blendModeName(BlendMode m);      // "normal", "multiply", ... (file format id)
+const char* blendModeLabel(BlendMode m);     // "Normal", "Soft Light", ... (UI)
+BlendMode blendModeFromName(const std::string& s);  // unknown -> Normal
 
 // ---- Animation --------------------------------------------------------------------
 // Keyframe times are in the clip's *local* time (the same base as Clip::start), so
@@ -125,6 +138,7 @@ struct ClipSettings {
     // Audio fades at the clip edges (equal-power), in ticks.
     Ticks fadeIn = 0;
     Ticks fadeOut = 0;
+    BlendMode blendMode = BlendMode::Normal;
     // Keyframes for the properties above (prop::k*); absent = constant value.
     std::map<std::string, std::vector<Keyframe>> keyframes;
     double animated(const char* name, double base, Ticks localT) const {
@@ -138,6 +152,7 @@ struct Clip {
     ObjectId id = 0;
     ClipKind kind = ClipKind::Media;
     ObjectId assetId = 0;      // Media only
+    ObjectId compoundId = 0;   // Compound only: key of Project::compounds (shared definition)
     std::string name;
 
     int lane = 0;              // 0 = in a storyline; >0 above, <0 below (connected)
@@ -167,6 +182,7 @@ struct Clip {
     bool isGap() const { return kind == ClipKind::Gap; }
     bool isStoryline() const { return kind == ClipKind::Storyline; }
     bool isTitle() const { return kind == ClipKind::Title; }
+    bool isCompound() const { return kind == ClipKind::Compound; }
     bool isRetimed() const { return speed.num != speed.den || mediaAnchor != retimeAnchor; }
     Ticks end() const { return start + duration; }  // local end
     // Source media time shown at local time t (honours speed/reverse/freeze).
@@ -210,16 +226,26 @@ struct Sequence {
 };
 
 struct Project {
-    static constexpr int kFormatVersion = 2;  // 2: effects, keyframes, titles, transitions, retime
+    // 2: effects, keyframes, titles, transitions, retime. 3: compound clips (written only
+    // when the project has compound definitions, so other projects stay readable by v2 builds).
+    static constexpr int kFormatVersion = 3;
     std::string name = "Untitled Project";
     std::map<ObjectId, Asset> assets;
     std::vector<Sequence> sequences;
+    // Compound clip definitions, shared by every instance (ClipKind::Compound clips refer
+    // to them by key). A definition is a Sequence whose id equals its key and whose name
+    // is the compound's name; its primary storyline holds the contents in compound time.
+    std::map<ObjectId, Sequence> compounds;
     ObjectId nextId = 1;
 
     ObjectId allocateId() { return nextId++; }
     const Asset* findAsset(ObjectId id) const {
         auto it = assets.find(id);
         return it == assets.end() ? nullptr : &it->second;
+    }
+    const Sequence* findCompound(ObjectId id) const {
+        auto it = compounds.find(id);
+        return it == compounds.end() ? nullptr : &it->second;
     }
 };
 

@@ -1,6 +1,26 @@
 # CHANGELOG
 
 ## [Unreleased]
+### Added — Phase 2 compound clips and compositing
+- Compound clips (FCP semantics): project-level shared definitions (`Project::compounds`), `ClipKind::Compound`
+  instances in compound time, trimmable/slippable/connectable with the contents as media limits. New Compound
+  Clip (Alt+G) from a contiguous storyline range or from connected clips; Break Apart Clip Items
+  (Ctrl+Shift+G) now handles storylines and compound clips (a trimmed compound breaks apart into its visible
+  part); Reference New Parent Clip; Open Compound Clip / double-click, Back to Parent Timeline (Ctrl+[) with
+  a breadcrumb and Back button in the timeline toolbar. Edits inside have their own undo history and change
+  every instance; instances follow their contents' length. Recursion guard (also on load).
+- Renderer and mixer render compound clips recursively (contents on a transparent canvas, then the clip's own
+  effects, transform and blend; inner audio mixed, then the clip's volume/fades/effects), depth limit 16.
+- Blend modes per clip (Normal, Multiply, Screen, Overlay, Add, Darken, Lighten, Difference, Soft Light):
+  Inspector "Blend mode" in the Video section; compositing is now straight-alpha correct on transparent
+  backdrops (unchanged, bit-identical results over opaque backdrops in Normal mode).
+- Shape masks: "Shape Mask (Rectangle)" and "Shape Mask (Ellipse)" video effects (category Masks): centre,
+  size, rotation, feather, invert, all animatable.
+- Project format 3 (written only when a project has compound clips; version-2 files still load and projects
+  without compounds are still written as version 2). Clip settings key `blend` (absent = normal).
+- FCPXML: compound definitions are exported as `<media><sequence>` resources used by `<ref-clip>`, and imported
+  back (FCP `tcStart` of the compound mapped to compound time); multicam is still imported as gaps with a
+  warning. Blend modes are not exchanged (the DTD leaves `adjust-blend mode` values undefined): warning.
 ### Added — Phase 2 audio
 - Per-clip audio effects (`Clip::audioEffects`, project key `audioEffects`; older version-2 files load with
   none): 3-band parametric EQ, high-pass, low-pass, compressor, limiter, spectral-gating noise reduction

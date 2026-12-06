@@ -1,6 +1,8 @@
 #include "vela/core/Timeline.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <iterator>
 #include <set>
 
 namespace vela {
@@ -31,8 +33,8 @@ void reassignIds(Clip& c, ObjectId& next) {
 
 }  // namespace
 
-Timeline::Timeline(Sequence& seq, ObjectId& idCounter, LimitsFn limits)
-    : seq_(seq), nextId_(idCounter), limits_(std::move(limits)) {}
+Timeline::Timeline(Sequence& seq, ObjectId& idCounter, LimitsFn limits, CompoundMap* compounds)
+    : seq_(seq), nextId_(idCounter), limits_(std::move(limits)), compounds_(compounds) {}
 
 // ---------------------------------------------------------------------------------
 // Queries
@@ -146,7 +148,12 @@ Clip* Timeline::clipById(ObjectId id) {
 }
 
 MediaLimits Timeline::limitsOf(const Clip& c) const {
-    if (c.kind != ClipKind::Media || !limits_) return {};
+    if (c.isCompound() && compounds_) {
+        // A compound's "media" is its contents: local time 0 .. the contents' extent.
+        auto it = compounds_->find(c.compoundId);
+        if (it != compounds_->end()) return {0, compoundDuration(it->second)};
+    }
+    if ((c.kind != ClipKind::Media && !c.isCompound()) || !limits_) return {};
     return limits_(c);
 }
 
@@ -304,8 +311,17 @@ Clip Timeline::makeGap(Ticks dur) {
 // Source-to-timeline edits
 // ---------------------------------------------------------------------------------
 
+EditResult Timeline::checkNesting(const Clip& c) const {
+    // Only a compound definition can be made to contain itself; a top-level sequence's id
+    // is never a definition key.
+    if (!compounds_ || !compounds_->count(seq_.id)) return {};
+    if (clipContainsCompound(*compounds_, c, seq_.id)) return EditResult::fail("A compound clip cannot contain itself");
+    return {};
+}
+
 EditResult Timeline::append(Clip clip) {
     if (clip.duration <= 0) return EditResult::fail("Clip has no duration");
+    if (auto r = checkNesting(clip); !r) return r;
     clip.lane = 0;
     clip.offset = 0;
     seq_.primary.push_back(std::move(clip));
@@ -314,6 +330,7 @@ EditResult Timeline::append(Clip clip) {
 
 EditResult Timeline::insert(Clip clip, Ticks at) {
     if (clip.duration <= 0) return EditResult::fail("Clip has no duration");
+    if (auto r = checkNesting(clip); !r) return r;
     at = seq_.format.frameRate.roundToFrame(at);
     Ticks total = duration();
     clip.lane = 0;
@@ -336,6 +353,7 @@ EditResult Timeline::insert(Clip clip, Ticks at) {
 
 EditResult Timeline::overwrite(Clip clip, Ticks at) {
     if (clip.duration <= 0) return EditResult::fail("Clip has no duration");
+    if (auto r = checkNesting(clip); !r) return r;
     at = std::max<Ticks>(0, seq_.format.frameRate.roundToFrame(at));
     clip.lane = 0;
     clip.offset = 0;
@@ -365,6 +383,7 @@ EditResult Timeline::overwrite(Clip clip, Ticks at) {
 
 EditResult Timeline::connect(Clip clip, Ticks at, int lane) {
     if (clip.duration <= 0) return EditResult::fail("Clip has no duration");
+    if (auto r = checkNesting(clip); !r) return r;
     at = seq_.format.frameRate.roundToFrame(at);
     clip.lane = lane == 0 ? 1 : lane;
     attachAt(std::move(clip), at, true);
@@ -525,7 +544,8 @@ EditResult Timeline::joinThroughEdit(ObjectId leftId) {
     ClipSettings ls = l.settings, rs = r.settings;
     ls.fadeOut = rs.fadeOut = 0;
     ls.fadeIn = rs.fadeIn = 0;
-    bool continuous = l.kind == r.kind && l.assetId == r.assetId && l.end() == r.start && ls == rs &&
+    bool continuous = l.kind == r.kind && l.assetId == r.assetId && l.compoundId == r.compoundId &&
+                      l.end() == r.start && ls == rs &&
                       l.speed == r.speed && l.retimeAnchor == r.retimeAnchor && l.mediaAnchor == r.mediaAnchor &&
                       l.effects == r.effects && l.audioEffects == r.audioEffects && l.title == r.title;
     if (!continuous) return EditResult::fail("Not a through edit");
@@ -608,7 +628,7 @@ EditResult Timeline::slip(ObjectId id, Ticks delta) {
     auto loc = locate(id);
     if (!loc) return EditResult::fail("Clip not found");
     Clip& c = (*loc->container)[loc->index];
-    if (c.kind != ClipKind::Media) return EditResult::fail("Only media clips can be slipped");
+    if (c.kind != ClipKind::Media && !c.isCompound()) return EditResult::fail("Only media and compound clips can be slipped");
     // Position and duration are unchanged. Clips connected to this one are pinned to its
     // media frames (FCPXML model), so their offsets stay and they follow the slipped media.
     // Retimed clips slip by moving the media anchor (the local time base stays put).
@@ -811,7 +831,7 @@ EditResult Timeline::detachAudio(ObjectId id) {
 }
 
 bool Timeline::fitsMedia(const Clip& c) const {
-    if (c.kind != ClipKind::Media) return true;
+    if (c.kind != ClipKind::Media && !c.isCompound()) return true;
     auto lim = limitsOf(c);
     TimeRange m = c.mediaSpan();
     return m.start >= lim.minStart && m.end() <= lim.maxEnd;
@@ -878,7 +898,7 @@ EditResult Timeline::setEffects(ObjectId id, std::vector<Effect> effects) {
 
 EditResult Timeline::setAudioEffects(ObjectId id, std::vector<Effect> effects) {
     Clip* c = clipById(id);
-    if (!c || c->kind != ClipKind::Media) return EditResult::fail("Select a clip with audio");
+    if (!c || (c->kind != ClipKind::Media && !c->isCompound())) return EditResult::fail("Select a clip with audio");
     c->audioEffects = std::move(effects);
     return {};
 }
@@ -927,6 +947,325 @@ EditResult Timeline::duplicateAfter(ObjectId id) {
 }
 
 // ---------------------------------------------------------------------------------
+// Compound clips
+// ---------------------------------------------------------------------------------
+
+namespace {
+
+bool containsRec(const CompoundMap& m, ObjectId from, ObjectId target, int depth, std::set<ObjectId>& clean);
+
+bool clipReaches(const CompoundMap& m, const Clip& c, ObjectId target, int depth, std::set<ObjectId>& clean) {
+    if (c.isCompound() && containsRec(m, c.compoundId, target, depth + 1, clean)) return true;
+    for (const auto& a : c.anchored)
+        if (clipReaches(m, a, target, depth, clean)) return true;
+    for (const auto& x : c.spine)
+        if (clipReaches(m, x, target, depth, clean)) return true;
+    return false;
+}
+
+bool containsRec(const CompoundMap& m, ObjectId from, ObjectId target, int depth, std::set<ObjectId>& clean) {
+    if (from == target) return true;
+    if (depth > kMaxCompoundDepth) return true;  // too deep (or a cycle elsewhere): refuse
+    if (clean.count(from)) return false;
+    auto it = m.find(from);
+    if (it == m.end()) return false;
+    for (const auto& c : it->second.primary)
+        if (clipReaches(m, c, target, depth, clean)) return true;
+    clean.insert(from);  // known not to reach the target: shared definitions are visited once
+    return false;
+}
+
+void collectCompoundRefs(const std::vector<Clip>& v, std::vector<ObjectId>& out) {
+    for (const auto& c : v) {
+        if (c.isCompound()) out.push_back(c.compoundId);
+        collectCompoundRefs(c.anchored, out);
+        collectCompoundRefs(c.spine, out);
+    }
+}
+
+}  // namespace
+
+bool compoundContains(const CompoundMap& compounds, ObjectId from, ObjectId target) {
+    std::set<ObjectId> clean;
+    return containsRec(compounds, from, target, 0, clean);
+}
+
+bool clipContainsCompound(const CompoundMap& compounds, const Clip& c, ObjectId target) {
+    std::set<ObjectId> clean;
+    return clipReaches(compounds, c, target, 0, clean);
+}
+
+bool syncCompoundInstances(Project& p, std::map<ObjectId, Ticks>& known) {
+    bool anyChange = false;
+    // A definition that changes length changes its instances, which may change the length
+    // of the definitions holding them: repeat (bounded by the nesting depth).
+    for (int pass = 0; pass <= kMaxCompoundDepth; ++pass) {
+        for (auto it = known.begin(); it != known.end();) it = p.compounds.count(it->first) ? std::next(it) : known.erase(it);
+        std::map<ObjectId, std::pair<Ticks, Ticks>> changed;  // id -> (old, new) duration
+        for (const auto& [id, def] : p.compounds) {
+            const Ticks d = compoundDuration(def);
+            auto it = known.find(id);
+            if (it != known.end() && it->second != d) changed[id] = {it->second, d};
+            known[id] = d;
+        }
+        if (changed.empty()) break;
+        bool any = false;
+        std::function<void(std::vector<Clip>&)> fix = [&](std::vector<Clip>& v) {
+            for (auto& c : v) {
+                fix(c.anchored);
+                fix(c.spine);
+                if (!c.isCompound()) continue;
+                auto ch = changed.find(c.compoundId);
+                if (ch == changed.end()) continue;
+                const auto [oldD, newD] = ch->second;
+                Ticks end = c.end();
+                if (end == oldD || end > newD) end = newD;  // follow the contents' end / clamp
+                if (end > c.start && end != c.end()) {
+                    c.duration = end - c.start;
+                    any = true;
+                }
+            }
+        };
+        for (auto& s : p.sequences) {
+            fix(s.primary);
+            refreshStorylines(s.primary);
+        }
+        for (auto& [id, def] : p.compounds) {
+            fix(def.primary);
+            refreshStorylines(def.primary);
+        }
+        if (!any) break;
+        anyChange = true;
+    }
+    return anyChange;
+}
+
+void pruneUnusedCompounds(Project& p) {
+    std::set<ObjectId> used;
+    std::vector<ObjectId> todo;
+    for (const auto& s : p.sequences) collectCompoundRefs(s.primary, todo);
+    while (!todo.empty()) {
+        ObjectId id = todo.back();
+        todo.pop_back();
+        if (!used.insert(id).second) continue;
+        if (const Sequence* def = p.findCompound(id)) collectCompoundRefs(def->primary, todo);
+    }
+    for (auto it = p.compounds.begin(); it != p.compounds.end();) it = used.count(it->first) ? std::next(it) : p.compounds.erase(it);
+}
+
+EditResult Timeline::createCompound(const std::vector<ObjectId>& ids, const std::string& name, ObjectId* newClipId) {
+    if (!compounds_) return EditResult::fail("Compound clips need a project");
+    const std::set<ObjectId> want(ids.begin(), ids.end());
+    std::vector<size_t> idx;
+    for (size_t i = 0; i < seq_.primary.size(); ++i)
+        if (want.count(seq_.primary[i].id)) idx.push_back(i);
+    for (size_t k = 1; k < idx.size(); ++k)
+        if (idx[k] != idx[0] + k) return EditResult::fail("Select a contiguous range of storyline clips");
+    // Without storyline items: the selected clips connected to the primary storyline.
+    std::vector<std::pair<Clip, Ticks>> items;
+    int lane = 0;
+    if (idx.empty()) {
+        for (ObjectId id : want) {
+            auto pc = find(id);
+            if (!pc || pc->depth != 1) continue;
+            if (lane == 0 || std::abs(pc->lane) < std::abs(lane)) lane = pc->lane;
+            items.emplace_back(*pc->clip, pc->range.start);
+        }
+        if (items.empty()) return EditResult::fail("Select storyline clips or connected clips");
+    }
+
+    Sequence def;
+    def.id = nextId_++;
+    def.name = name;
+    def.format = seq_.format;
+    def.audioSampleRate = seq_.audioSampleRate;
+    def.audioChannels = seq_.audioChannels;
+    Clip cc;
+    cc.id = nextId_++;
+    cc.kind = ClipKind::Compound;
+    cc.compoundId = def.id;
+    cc.name = name;
+    if (newClipId) *newClipId = cc.id;
+
+    if (!idx.empty()) {
+        // The range moves inside unchanged (connected clips included: they are anchored to
+        // its items), so positions inside equal the old positions minus the range start.
+        const size_t first = idx.front(), last = idx.back();
+        Ticks dur = 0;
+        for (size_t i = first; i <= last; ++i) {
+            dur += seq_.primary[i].duration;
+            def.primary.push_back(std::move(seq_.primary[i]));
+        }
+        def.primary.back().transitionOut = 0;  // the edit after the range stays outside
+        cc.duration = dur;
+        seq_.primary.erase(seq_.primary.begin() + std::ptrdiff_t(first), seq_.primary.begin() + std::ptrdiff_t(last + 1));
+        seq_.primary.insert(seq_.primary.begin() + std::ptrdiff_t(first), std::move(cc));
+    } else {
+        // Connected clips keep their exact layout: they are connected to a gap spanning them
+        // inside the compound; the compound connects where they began, on the lane nearest
+        // the primary storyline.
+        Ticks t0 = INT64_MAX, t1 = INT64_MIN;
+        for (const auto& [c, t] : items) {
+            t0 = std::min(t0, t);
+            t1 = std::max(t1, t + c.duration);
+        }
+        for (const auto& [c, t] : items) {
+            auto loc = locate(c.id);
+            loc->container->erase(loc->container->begin() + std::ptrdiff_t(loc->index));
+        }
+        Clip gap = makeGap(t1 - t0);
+        for (auto& [c, t] : items) {
+            c.offset = gap.start + (t - t0);
+            c.transitionOut = 0;
+            // Lanes relative to the compound's lane: inner lane +1 (-1) is the compound's
+            // own lane (the inverse of breakApartCompound's mapping).
+            const int sign = c.lane > 0 ? 1 : -1;
+            c.lane = (c.lane > 0) == (lane > 0) ? c.lane - lane + sign : c.lane - lane;
+            gap.anchored.push_back(std::move(c));
+        }
+        def.primary.push_back(std::move(gap));
+        cc.duration = t1 - t0;
+        cc.lane = lane;
+        attachAt(std::move(cc), t0, true);
+    }
+    (*compounds_)[def.id] = std::move(def);
+    normalizePrimary();
+    return {};
+}
+
+EditResult Timeline::breakApartCompound(ObjectId id) {
+    auto loc = locate(id);
+    if (!loc) return EditResult::fail("Clip not found");
+    const Clip cc = (*loc->container)[loc->index];
+    if (!cc.isCompound()) return EditResult::fail("Not a compound clip");
+    if (!compounds_) return EditResult::fail("Compound clips need a project");
+    auto def = compounds_->find(cc.compoundId);
+    if (def == compounds_->end()) return EditResult::fail("The compound clip's contents are missing");
+    auto placed = find(id);
+
+    // Work on a copy with fresh ids: the definition stays (other instances, undo).
+    Sequence inner = def->second;
+    for (auto& c : inner.primary) reassignIds(c, nextId_);
+    Timeline tmp(inner, nextId_, limits_, compounds_);
+    const Ticks w0 = cc.start, w1 = cc.end();
+    if (const Ticks len = tmp.duration(); w1 > len) inner.primary.push_back(tmp.makeGap(w1 - len));
+    if (w0 > 0) tmp.splitPrimaryAt(w0);
+    tmp.splitPrimaryAt(w1);
+    // Items inside the clip's window become the pieces; connected clips of items outside it
+    // survive if they overlap the window (times below are compound time).
+    std::vector<Clip> pieces;
+    std::vector<std::pair<Clip, Ticks>> orphans;
+    Ticks p = 0;
+    for (auto& c : inner.primary) {
+        const Ticks d = c.duration;
+        if (p >= w0 && p + d <= w1) {
+            pieces.push_back(std::move(c));
+        } else {
+            for (auto& a : c.anchored) {
+                const Ticks at = p + (a.offset - c.start);
+                if (at < w1 && at + a.duration > w0) orphans.emplace_back(std::move(a), at);
+            }
+        }
+        p += d;
+    }
+    if (pieces.empty()) return EditResult::fail("The compound clip has no contents");
+    pieces.back().transitionOut = cc.transitionOut;
+    pieces.back().transitionType = cc.transitionType;
+    auto& v = *loc->container;
+    const size_t at = loc->index;
+    if (loc->inSpine) {
+        // The compound's own connected clips are anchored in compound time as well.
+        for (const auto& a : cc.anchored) orphans.emplace_back(a, a.offset);
+        const bool primary = &v == &seq_.primary;
+        const Ticks parentPos = primary ? positionOfPrimary(at) : 0;
+        const size_t n = pieces.size();
+        v.erase(v.begin() + std::ptrdiff_t(at));
+        v.insert(v.begin() + std::ptrdiff_t(at), std::make_move_iterator(pieces.begin()), std::make_move_iterator(pieces.end()));
+        if (primary) {
+            for (auto& [c, t] : orphans) attachAt(std::move(c), parentPos + (t - w0), true);
+        } else {
+            // Inside a connected storyline: anchor each to the piece under its first frame.
+            for (auto& [c, t] : orphans) {
+                const Ticks rel = t - w0;
+                size_t k = at;
+                Ticks pos = 0;
+                for (size_t j = at; j < at + n; ++j) {
+                    k = j;
+                    if (rel < pos + v[j].duration || j + 1 == at + n) break;
+                    pos += v[j].duration;
+                }
+                c.offset = v[k].start + (rel - pos);
+                v[k].anchored.push_back(std::move(c));
+            }
+        }
+    } else {
+        // A connected compound: its storyline items become connected clips at their times.
+        const Ticks abs0 = placed ? placed->range.start : 0;
+        const int baseLane = placed ? placed->lane : cc.lane;
+        v.erase(v.begin() + std::ptrdiff_t(at));
+        Ticks pos = abs0;
+        for (auto& c : pieces) {
+            const Ticks d = c.duration;
+            if (c.isGap()) {
+                for (auto& a : c.anchored) {
+                    const Ticks t = w0 + (pos - abs0) + (a.offset - c.start);
+                    orphans.emplace_back(std::move(a), t);
+                }
+            } else {
+                c.lane = baseLane;
+                c.offset = 0;
+                c.transitionOut = 0;
+                attachAt(std::move(c), pos, false);
+            }
+            pos += d;
+        }
+        // Inner lanes above (below) a gap: lane +1 (-1) inside is the compound's own lane
+        // (that is how createCompound stores connected clips), so lanes map back exactly.
+        for (auto& [c, t] : orphans) {
+            int l = c.lane;
+            if ((baseLane > 0) == (l > 0)) l = baseLane + l - (l > 0 ? 1 : -1);
+            else l = baseLane + l;
+            if (l == 0) l = c.lane < 0 ? -1 : 1;
+            c.lane = l;
+            attachAt(std::move(c), abs0 + (t - w0), false);
+        }
+        // Clips connected to the compound itself: lanes relative to it.
+        for (const auto& a : cc.anchored) {
+            Clip k = a;
+            int l = baseLane + k.lane;
+            if (l == 0) l = k.lane < 0 ? -1 : 1;
+            k.lane = l;
+            attachAt(std::move(k), abs0 + (a.offset - w0), false);
+        }
+    }
+    normalizePrimary();
+    return {};
+}
+
+EditResult Timeline::breakApart(ObjectId id) {
+    Clip* c = clipById(id);
+    if (!c) return EditResult::fail("Clip not found");
+    if (c->isStoryline()) return breakApartStoryline(id);
+    if (c->isCompound()) return breakApartCompound(id);
+    return EditResult::fail("Select a storyline or a compound clip");
+}
+
+EditResult Timeline::referenceNewParentClip(ObjectId id) {
+    Clip* c = clipById(id);
+    if (!c || !c->isCompound()) return EditResult::fail("Select a compound clip");
+    if (!compounds_) return EditResult::fail("Compound clips need a project");
+    auto it = compounds_->find(c->compoundId);
+    if (it == compounds_->end()) return EditResult::fail("The compound clip's contents are missing");
+    Sequence copy = it->second;
+    copy.id = nextId_++;
+    for (auto& x : copy.primary) reassignIds(x, nextId_);
+    for (auto& m : copy.markers) m.id = nextId_++;
+    c->compoundId = copy.id;
+    (*compounds_)[copy.id] = std::move(copy);
+    return {};
+}
+
+// ---------------------------------------------------------------------------------
 // Markers
 // ---------------------------------------------------------------------------------
 
@@ -963,7 +1302,9 @@ std::string Timeline::validate() const {
             if (!spine && c.lane == 0) err += "connected clip without lane " + std::to_string(c.id) + "; ";
             if (c.isStoryline() && c.duration != storylineDuration(c))
                 err += "storyline duration mismatch " + std::to_string(c.id) + "; ";
-            if (c.kind == ClipKind::Media && !fitsMedia(c)) err += "clip exceeds media " + std::to_string(c.id) + "; ";
+            if ((c.kind == ClipKind::Media || c.isCompound()) && !fitsMedia(c)) err += "clip exceeds media " + std::to_string(c.id) + "; ";
+            if (c.isCompound() && compounds_ && !compounds_->count(c.compoundId))
+                err += "compound clip without definition " + std::to_string(c.id) + "; ";
             walk(c.anchored, false);
             walk(c.spine, true);
         }

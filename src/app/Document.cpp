@@ -11,10 +11,14 @@ namespace vela {
 Document::Document(QObject* parent) : QObject(parent) { newProject(); }
 
 Timeline Document::timeline() {
-    return Timeline(sequence(), project_.nextId, [this](const Clip& c) { return limitsFor(c); });
+    return Timeline(sequence(), project_.nextId, [this](const Clip& c) { return limitsFor(c); }, &project_.compounds);
 }
 
 MediaLimits Document::limitsFor(const Clip& c) const {
+    if (c.isCompound()) {
+        const Sequence* def = project_.findCompound(c.compoundId);
+        return def ? MediaLimits{0, compoundDuration(*def)} : MediaLimits{};
+    }
     const Asset* a = project_.findAsset(c.assetId);
     if (!a || a->info.isStill) return {};
     return {0, a->info.duration};
@@ -33,9 +37,12 @@ void Document::ensureSequence() {
 }
 
 void Document::touch(bool markDirty) {
+    // Instances follow their definitions' length (edits inside a compound clip, undo).
+    syncCompoundInstances(project_, compoundDurations_);
     auto snap = std::make_shared<Snapshot>();
     snap->project = project_;
     snap->sequenceIndex = seqIndex_;
+    snap->compoundId = compoundStack_.empty() ? 0 : compoundStack_.back();
     snap->projectEpoch = projectEpoch_;
     snapshot_ = std::move(snap);
     if (markDirty && !dirty_) {
@@ -49,6 +56,9 @@ void Document::newProject() {
     ++projectEpoch_;
     project_ = Project{};
     ensureSequence();
+    pruneUnusedCompounds(project_);  // no undo history can refer to them any more
+    compoundStack_.clear();
+    compoundDurations_.clear();
     histories_.clear();
     selection_.clear();
     range_ = {0, 0};
@@ -72,6 +82,9 @@ bool Document::open(const QString& path, QString* error) {
     ++projectEpoch_;
     project_ = std::move(p);
     ensureSequence();
+    pruneUnusedCompounds(project_);  // no undo history can refer to them any more
+    compoundStack_.clear();
+    compoundDurations_.clear();
     histories_.clear();
     selection_.clear();
     range_ = {0, 0};
@@ -117,6 +130,9 @@ void Document::replaceProject(Project p) {
     ++projectEpoch_;
     project_ = std::move(p);
     ensureSequence();
+    pruneUnusedCompounds(project_);  // no undo history can refer to them any more
+    compoundStack_.clear();
+    compoundDurations_.clear();
     histories_.clear();
     selection_.clear();
     range_ = {0, 0};
@@ -150,9 +166,12 @@ bool Document::relinkAsset(ObjectId id, const QString& path, QString* error) {
     }
     // Every clip using this asset must still fit inside the new media.
     Ticks needed = 0;
-    for (const auto& seq : project_.sequences)
+    auto scan = [&](const Sequence& seq) {
         for (const auto& pc : layoutSequence(seq))
-            if (pc.clip->assetId == id) needed = std::max(needed, pc.clip->end());
+            if (pc.clip->kind == ClipKind::Media && pc.clip->assetId == id) needed = std::max(needed, pc.clip->mediaSpan().end());
+    };
+    for (const auto& seq : project_.sequences) scan(seq);
+    for (const auto& [cid, def] : project_.compounds) scan(def);
     if (!r.info.isStill && r.info.duration + r.info.frameRate.frameDuration() < needed) {
         if (error) *error = tr("The file is shorter than the clips that use it.");
         return false;
@@ -300,9 +319,10 @@ const EditHistory& Document::history() const {
 
 bool Document::setActiveSequence(size_t index) {
     if (index >= project_.sequences.size()) return false;
-    if (index == seqIndex_) return true;
+    if (index == seqIndex_ && compoundStack_.empty()) return true;
     if (gesture_) cancelGesture();
     seqIndex_ = index;
+    compoundStack_.clear();
     selection_.clear();
     range_ = {0, 0};
     touch(false);
@@ -317,6 +337,7 @@ size_t Document::addSequence(Sequence s) {
     if (s.id == 0) s.id = project_.allocateId();
     project_.sequences.push_back(std::move(s));
     seqIndex_ = project_.sequences.size() - 1;
+    compoundStack_.clear();
     selection_.clear();
     range_ = {0, 0};
     touch();
@@ -332,6 +353,7 @@ bool Document::removeSequence(size_t index) {
     histories_.erase(project_.sequences[index].id);
     if (seqIndex_ > index) --seqIndex_;  // the active sequence moves down one slot
     project_.sequences.erase(project_.sequences.begin() + std::ptrdiff_t(index));
+    compoundStack_.clear();
     seqIndex_ = std::min(seqIndex_, project_.sequences.size() - 1);  // removed the active one: its neighbour
     selection_.clear();
     range_ = {0, 0};
@@ -340,6 +362,47 @@ bool Document::removeSequence(size_t index) {
     emit rangeChanged();
     emit sequencesChanged();
     return true;
+}
+
+bool Document::openCompound(ObjectId clipId) {
+    const Clip* clip = nullptr;
+    for (const auto& pc : layoutSequence(sequence()))
+        if (pc.clip->id == clipId) clip = pc.clip;
+    if (!clip || !clip->isCompound() || !project_.findCompound(clip->compoundId)) return false;
+    if (gesture_) cancelGesture();
+    compoundStack_.push_back(clip->compoundId);
+    selection_.clear();
+    range_ = {0, 0};
+    touch(false);
+    emit selectionChanged();
+    emit rangeChanged();
+    emit navigationChanged();
+    return true;
+}
+
+bool Document::closeCompound() {
+    if (compoundStack_.empty()) return false;
+    if (gesture_) cancelGesture();
+    compoundStack_.pop_back();
+    selection_.clear();
+    range_ = {0, 0};
+    touch(false);
+    emit selectionChanged();
+    emit rangeChanged();
+    emit navigationChanged();
+    return true;
+}
+
+void Document::closeAllCompounds() {
+    while (closeCompound()) {
+    }
+}
+
+QStringList Document::breadcrumb() const {
+    QStringList names{QString::fromStdString(rootSequence().name)};
+    for (ObjectId id : compoundStack_)
+        if (const Sequence* def = project_.findCompound(id)) names << QString::fromStdString(def->name);
+    return names;
 }
 
 void Document::setTimelineRange(TimeRange r) {

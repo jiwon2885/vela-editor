@@ -41,9 +41,32 @@ struct MediaLimits {
 };
 using LimitsFn = std::function<MediaLimits(const Clip&)>;
 
+// ---- Compound clips (fcp-behavior.md §3.2) ------------------------------------------
+using CompoundMap = std::map<ObjectId, Sequence>;
+// Nesting limit for compound clips (renderer, mixer and the recursion guard).
+inline constexpr int kMaxCompoundDepth = 16;
+// Duration of a compound definition: the extent of its contents (connected clips included).
+inline Ticks compoundDuration(const Sequence& def);
+// True if compound `from` is `target` or (transitively) contains an instance of it.
+// Nesting deeper than kMaxCompoundDepth counts as containing (treated as a cycle).
+bool compoundContains(const CompoundMap& compounds, ObjectId from, ObjectId target);
+// True if any compound clip in the tree of `c` (anchored, spine) reaches `target`.
+bool clipContainsCompound(const CompoundMap& compounds, const Clip& c, ObjectId target);
+// Keeps instances in step with their definitions: when a definition's duration changed
+// since the last call (`known` holds the durations seen then), every instance whose end
+// was at the old end follows the new end (FCP: the parent clip grows/shrinks with its
+// contents) and instances extending past a shorter definition are clamped. Returns true
+// if any instance changed. `known` is updated (first call only records durations).
+bool syncCompoundInstances(Project& project, std::map<ObjectId, Ticks>& known);
+// Removes definitions no sequence (or used definition) refers to. Only safe when no undo
+// history can bring such a reference back (e.g. right after loading).
+void pruneUnusedCompounds(Project& project);
+
 class Timeline {
 public:
-    Timeline(Sequence& seq, ObjectId& idCounter, LimitsFn limits = {});
+    // `compounds` (the project's definitions) is needed for compound clip operations and
+    // for the media limits of compound clips (a compound's duration).
+    Timeline(Sequence& seq, ObjectId& idCounter, LimitsFn limits = {}, CompoundMap* compounds = nullptr);
 
     // ---- queries ---------------------------------------------------------------
     Ticks duration() const;
@@ -118,6 +141,21 @@ public:
     Clip makeTitle(const std::string& text, Ticks duration);
     EditResult duplicateAfter(ObjectId id);              // copy placed right after original
 
+    // ---- compound clips (§3.2) ----------------------------------------------------
+    // Option-G. From a contiguous range of storyline items of this sequence's primary
+    // storyline (their connected clips go inside), or else from connected clips (kept at
+    // their exact positions and lanes above a gap inside). Adds a definition to the
+    // project; the new compound clip has the id returned in *newClipId (optional).
+    EditResult createCompound(const std::vector<ObjectId>& ids, const std::string& name = "Compound Clip",
+                              ObjectId* newClipId = nullptr);
+    // Shift-Cmd-G on a compound clip: replaces it by the visible part of its contents (the
+    // clip's start/duration window) at the same position. The definition is kept.
+    EditResult breakApartCompound(ObjectId id);
+    // Shift-Cmd-G for whatever is selected: storyline or compound clip.
+    EditResult breakApart(ObjectId id);
+    // Gives this instance its own copy of the definition (further edits affect only it).
+    EditResult referenceNewParentClip(ObjectId id);
+
     // ---- markers ---------------------------------------------------------------
     EditResult addMarker(Ticks at, std::string name);
     EditResult removeMarker(ObjectId id);
@@ -151,11 +189,16 @@ private:
     MediaLimits limitsOf(const Clip& c) const;
     bool fitsMedia(const Clip& c) const;  // media span (incl. retiming) within the source
     void collectAbsolute(const Clip& c, Ticks absStart, std::vector<std::pair<Clip, Ticks>>& out) const;
+    // Refuses clips whose compound instances would make this compound contain itself.
+    EditResult checkNesting(const Clip& c) const;
 
     Sequence& seq_;
     ObjectId& nextId_;
     LimitsFn limits_;
+    CompoundMap* compounds_ = nullptr;
 };
+
+inline Ticks compoundDuration(const Sequence& def) { return sequenceDuration(def); }
 
 // Snapshot-based undo/redo for a Sequence.
 class EditHistory {

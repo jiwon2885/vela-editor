@@ -23,11 +23,14 @@ const Asset* videoAsset(const Clip& c, const Project& p) {
 bool isVisualClip(const Clip& c, const Project& p) {
     if (!c.settings.enabled || !c.settings.videoEnabled) return false;
     if (c.isTitle()) return true;
+    if (c.isCompound()) return p.findCompound(c.compoundId) != nullptr;
     return videoAsset(c, p) != nullptr;
 }
 
 bool isAudible(const Clip& c, const Project& p) {
-    if (c.kind != ClipKind::Media || !c.settings.enabled || !c.settings.audioEnabled) return false;
+    if (!c.settings.enabled || !c.settings.audioEnabled) return false;
+    if (c.isCompound()) return p.findCompound(c.compoundId) != nullptr;
+    if (c.kind != ClipKind::Media) return false;
     const Asset* a = p.findAsset(c.assetId);
     return a && a->online && a->info.hasAudio;
 }
@@ -92,12 +95,59 @@ bool hasTitleRasterizer() {
 
 namespace {
 
-void blendPixel(uint8_t* dp, const double px[4], int opacity) {
-    int a = int(std::lround(px[3] * opacity / 255.0));
+// Separable blend function B(backdrop, source) of the W3C Compositing spec, values 0..1.
+double blendChannel(BlendMode m, double b, double s) {
+    switch (m) {
+        case BlendMode::Multiply: return b * s;
+        case BlendMode::Screen: return b + s - b * s;
+        case BlendMode::Overlay: return b <= 0.5 ? 2.0 * b * s : 1.0 - 2.0 * (1.0 - b) * (1.0 - s);
+        case BlendMode::Add: return std::min(1.0, b + s);
+        case BlendMode::Darken: return std::min(b, s);
+        case BlendMode::Lighten: return std::max(b, s);
+        case BlendMode::Difference: return std::abs(b - s);
+        case BlendMode::SoftLight: {
+            if (s <= 0.5) return b - (1.0 - 2.0 * s) * b * (1.0 - b);
+            const double d = b <= 0.25 ? ((16.0 * b - 12.0) * b + 4.0) * b : std::sqrt(b);
+            return b + (2.0 * s - 1.0) * (d - b);
+        }
+        case BlendMode::Normal: break;
+    }
+    return s;
+}
+
+inline uint8_t unitToByte(double v) {
+    const double x = v * 255.0 + 0.5;
+    if (!(x > 0.0)) return 0;
+    if (x >= 255.0) return 255;
+    return uint8_t(x);
+}
+
+// Straight-alpha "source over" of one pixel: rgb 0..255, `a` = source alpha times opacity
+// (0..255). Over an opaque backdrop in Normal mode this is the classic integer lerp (kept
+// bit-identical to earlier versions); otherwise the exact formula with the backdrop's
+// alpha: Cs' = (1 - ab) Cs + ab B(Cb, Cs); ao = as + ab (1 - as);
+// Co = (as Cs' + ab (1 - as) Cb) / ao.
+inline void blendOver(uint8_t* dp, const double rgb[3], int a, BlendMode mode) {
     if (a <= 0) return;
-    int ia = 255 - a;
-    for (int ch = 0; ch < 3; ++ch) dp[ch] = uint8_t((int(std::lround(px[ch])) * a + dp[ch] * ia + 127) / 255);
-    dp[3] = uint8_t(std::min(255, a + (dp[3] * ia + 127) / 255));
+    const int ab8 = dp[3];
+    if (mode == BlendMode::Normal && ab8 == 255) {
+        const int ia = 255 - a;
+        for (int ch = 0; ch < 3; ++ch) dp[ch] = uint8_t((int(std::lround(rgb[ch])) * a + dp[ch] * ia + 127) / 255);
+        return;
+    }
+    const double as = a / 255.0, ab = ab8 / 255.0;
+    const double ao = as + ab * (1.0 - as);
+    for (int ch = 0; ch < 3; ++ch) {
+        double cs = std::clamp(rgb[ch] / 255.0, 0.0, 1.0);
+        const double cb = dp[ch] / 255.0;
+        if (mode != BlendMode::Normal) cs = (1.0 - ab) * cs + ab * blendChannel(mode, cb, cs);
+        dp[ch] = unitToByte((as * cs + ab * (1.0 - as) * cb) / ao);
+    }
+    dp[3] = unitToByte(ao);
+}
+
+void blendPixel(uint8_t* dp, const double px[4], int opacity, BlendMode mode) {
+    blendOver(dp, px, int(std::lround(px[3] * opacity / 255.0)), mode);
 }
 
 // General path: magnification and/or rotation. Inverse-maps only destination pixels in
@@ -134,7 +184,7 @@ void compositeAffine(Image& dst, const Image& src, const Transform2D& tr, double
                 double bot = r1[ix * 4 + ch] * (1 - fx) + r1[ix1 * 4 + ch] * fx;
                 out[ch] = top * (1 - fy) + bot * fy;
             }
-            blendPixel(dp, out, opacity);
+            blendPixel(dp, out, opacity, tr.blend);
         }
     }
 }
@@ -150,8 +200,9 @@ void compositeTransformed(Image& dst, const Image& src, const Transform2D& tr, d
     const int y0 = int(std::lround((H - src.height) / 2.0 - tr.y * H));  // +Y is up
     const int opacity = int(std::lround(std::clamp(tr.opacity, 0.0, 1.0) * 255.0));
     if (opacity == 0) return;
+    const bool normal = tr.blend == BlendMode::Normal;
     // Fast path: opaque full-frame copy.
-    if (x0 == 0 && y0 == 0 && src.width == W && src.height == H && opacity == 255 && !src.hasAlpha) {
+    if (normal && x0 == 0 && y0 == 0 && src.width == W && src.height == H && opacity == 255 && !src.hasAlpha) {
         std::memcpy(dst.pixels.data(), src.pixels.data(), dst.pixels.size());
         return;
     }
@@ -160,24 +211,28 @@ void compositeTransformed(Image& dst, const Image& src, const Transform2D& tr, d
     for (int sy = sy0; sy < sy1; ++sy) {
         const uint8_t* sp = src.row(sy) + size_t(sx0) * 4;
         uint8_t* dp = dst.row(sy + y0) + size_t(sx0 + x0) * 4;
-        if (opacity == 255 && !src.hasAlpha) {
+        if (normal && opacity == 255 && !src.hasAlpha) {
             std::memcpy(dp, sp, size_t(sx1 - sx0) * 4);
             continue;
         }
         for (int sx = sx0; sx < sx1; ++sx, sp += 4, dp += 4) {
             int a = (sp[3] * opacity + 127) / 255;
             if (a == 0) continue;
-            int ia = 255 - a;
-            dp[0] = uint8_t((sp[0] * a + dp[0] * ia + 127) / 255);
-            dp[1] = uint8_t((sp[1] * a + dp[1] * ia + 127) / 255);
-            dp[2] = uint8_t((sp[2] * a + dp[2] * ia + 127) / 255);
-            dp[3] = uint8_t(std::min(255, a + (dp[3] * ia + 127) / 255));
+            if (normal && dp[3] == 255) {  // common case: integer lerp over an opaque backdrop
+                int ia = 255 - a;
+                dp[0] = uint8_t((sp[0] * a + dp[0] * ia + 127) / 255);
+                dp[1] = uint8_t((sp[1] * a + dp[1] * ia + 127) / 255);
+                dp[2] = uint8_t((sp[2] * a + dp[2] * ia + 127) / 255);
+                continue;
+            }
+            const double rgb[3] = {double(sp[0]), double(sp[1]), double(sp[2])};
+            blendOver(dp, rgb, a, tr.blend);
         }
     }
 }
 
 void compositeOver(Image& dst, const Image& src, const ClipSettings& s, double magnify) {
-    compositeTransformed(dst, src, {s.scale, s.positionX, s.positionY, s.rotationDeg, s.opacity}, magnify);
+    compositeTransformed(dst, src, {s.scale, s.positionX, s.positionY, s.rotationDeg, s.opacity, s.blendMode}, magnify);
 }
 
 // =====================================================================================
@@ -237,24 +292,33 @@ ImagePtr FrameRenderer::titleImage(const TitleSettings& t, int w, int h) {
 }
 
 // Draws one clip (at its local time) onto `canvas` with its effects and transform.
-void FrameRenderer::drawClip(Image& canvas, const Project& project, const Clip& c, Ticks local, double weight) {
+void FrameRenderer::drawClip(Image& canvas, const Project& project, const Clip& c, Ticks local, double weight, int depth) {
     const auto& s = c.settings;
     const int w = canvas.width, h = canvas.height;
     Transform2D tr{s.animated(prop::kScale, s.scale, local), s.animated(prop::kPositionX, s.positionX, local),
                    s.animated(prop::kPositionY, s.positionY, local), s.animated(prop::kRotation, s.rotationDeg, local),
-                   s.animated(prop::kOpacity, s.opacity, local) * weight};
+                   s.animated(prop::kOpacity, s.opacity, local) * weight, s.blendMode};
     if (tr.opacity <= 0) return;
     const double sc = std::clamp(tr.scale, 0.01, 16.0);
     const double decodeScale = std::min(sc, 1.0);
+    const int fw = std::max(2, int(std::lround(w * decodeScale))), fh = std::max(2, int(std::lround(h * decodeScale)));
     ImagePtr frame;
     if (c.isTitle()) {
         frame = titleImage(c.title, w, h);
+    } else if (c.isCompound()) {
+        // The contents at the clip's local time (compound time), on a transparent canvas
+        // at the decode size: below-100 % scales render the contents smaller, not larger.
+        const Sequence* def = depth < kMaxCompoundDepth ? project.findCompound(c.compoundId) : nullptr;
+        if (def) {
+            auto inner = std::make_shared<Image>(fw, fh);
+            inner->hasAlpha = true;
+            inner->pts = local;
+            renderInto(*inner, project, *def, local, depth + 1);
+            frame = std::move(inner);
+        }
     } else if (const Asset* asset = videoAsset(c, project)) {
         Ticks media = c.mediaTime(local);
-        if (VideoDecoder* dec = acquire(*asset, media)) {
-            int fw = std::max(2, int(std::lround(w * decodeScale))), fh = std::max(2, int(std::lround(h * decodeScale)));
-            frame = dec->frameAt(media, fw, fh);
-        }
+        if (VideoDecoder* dec = acquire(*asset, media)) frame = dec->frameAt(media, fw, fh);
     }
     if (!frame) return;
     if (!c.effects.empty()) {
@@ -271,7 +335,12 @@ ImagePtr FrameRenderer::render(const Project& project, const Sequence& seq, Tick
     auto out = std::make_shared<Image>(w, h);
     out->pts = t;
     for (size_t i = 3; i < out->pixels.size(); i += 4) out->pixels[i] = 255;  // opaque black
+    renderInto(*out, project, seq, t, 0);
+    return out;
+}
 
+void FrameRenderer::renderInto(Image& out, const Project& project, const Sequence& seq, Ticks t, int depth) {
+    const int w = out.width, h = out.height;
     // Collect layers: every visual clip covering t, in lane order.
     std::vector<Layer> layers;
     int order = 0;
@@ -303,15 +372,15 @@ ImagePtr FrameRenderer::render(const Project& project, const Sequence& seq, Tick
 
     for (const auto& L : layers) {
         if (!L.partner) {
-            drawClip(*out, project, *L.clip, L.local, 1.0);
+            drawClip(out, project, *L.clip, L.local, 1.0, depth);
             continue;
         }
         // Transition: render both sides on black, then mix.
         Image A(w, h), B(w, h);
         for (Image* im : {&A, &B})
             for (size_t i = 3; i < im->pixels.size(); i += 4) im->pixels[i] = 255;
-        if (isVisualClip(*L.clip, project)) drawClip(A, project, *L.clip, L.local, 1.0);
-        if (isVisualClip(*L.partner, project)) drawClip(B, project, *L.partner, L.partnerLocal, 1.0);
+        if (isVisualClip(*L.clip, project)) drawClip(A, project, *L.clip, L.local, 1.0, depth);
+        if (isVisualClip(*L.partner, project)) drawClip(B, project, *L.partner, L.partnerLocal, 1.0, depth);
         const double p = std::clamp(L.progress, 0.0, 1.0);
         Image mixed(w, h);
         if (L.transition == "dip-to-black") {
@@ -330,17 +399,27 @@ ImagePtr FrameRenderer::render(const Project& project, const Sequence& seq, Tick
             for (size_t i = 0; i < mixed.pixels.size(); ++i)
                 mixed.pixels[i] = uint8_t((A.pixels[i] * wa + B.pixels[i] * wb + 128) >> 8);
         }
-        compositeTransformed(*out, mixed, Transform2D{}, 1.0);
+        compositeTransformed(out, mixed, Transform2D{}, 1.0);
     }
-    return out;
 }
 
 // =====================================================================================
 // AudioMixer
 // =====================================================================================
 
+namespace {
+// Effect-state key of a clip inside a compound instance: distinct per instance (the same
+// definition may play twice at once) and never equal to a plain clip id (top bit set).
+uint64_t instanceKey(uint64_t parent, ObjectId id) {
+    if (parent == 0) return id;
+    uint64_t h = parent * 0x9E3779B97F4A7C15ull;
+    h ^= id + 0x632BE59BD9B4E019ull + (h << 6) + (h >> 2);
+    return h | (uint64_t(1) << 63);
+}
+}  // namespace
+
 AudioMixer::AudioMixer(int sampleRate, int channels, size_t maxDecoders)
-    : rate_(sampleRate), ch_(channels), max_(std::max<size_t>(1, maxDecoders)) {}
+    : rate_(sampleRate), ch_(channels), max_(std::max<size_t>(1, maxDecoders)), levels_(size_t(kMaxCompoundDepth) + 2) {}
 AudioMixer::~AudioMixer() = default;
 
 void AudioMixer::clear() {
@@ -420,13 +499,31 @@ void AudioMixer::readClip(const Asset& asset, const Clip& c, Ticks local0, int n
     }
 }
 
-void AudioMixer::readClipWithEffects(const Asset& asset, const Clip& c, int64_t fromSample, Ticks local0,
-                                     Ticks streamBegin, int n, float* out) {
-    if (!hasActiveAudioEffects(c.audioEffects)) {
-        readClip(asset, c, local0, n, out);
+void AudioMixer::readSource(const Project& project, const Clip& c, uint64_t key, Ticks local0, int n, float* out,
+                            int depth) {
+    if (c.isCompound()) {
+        // Compound time == the clip's local time: mix the contents at those samples.
+        std::fill(out, out + size_t(n) * size_t(ch_), 0.0f);
+        const Sequence* def = project.findCompound(c.compoundId);
+        if (!def || depth >= kMaxCompoundDepth) return;
+        mixSequence(project, *def, mulDivRound(local0, rate_, kTicksPerSecond), n, out, depth + 1, key);
         return;
     }
-    FxEntry& e = fx_[c.id];
+    const Asset* asset = project.findAsset(c.assetId);
+    if (!asset) {
+        std::fill(out, out + size_t(n) * size_t(ch_), 0.0f);
+        return;
+    }
+    readClip(*asset, c, local0, n, out);
+}
+
+void AudioMixer::readClipWithEffects(const Project& project, const Clip& c, uint64_t key, int64_t fromSample,
+                                     Ticks local0, Ticks streamBegin, int n, float* out, int depth) {
+    if (!hasActiveAudioEffects(c.audioEffects)) {
+        readSource(project, c, key, local0, n, out, depth);
+        return;
+    }
+    FxEntry& e = fx_[key];
     e.lastCall = call_;
     if (!e.chain || !e.chain->matches(c.audioEffects)) {  // effects added/removed/enabled: new state
         e.chain = std::make_unique<AudioFxChain>(rate_, ch_);
@@ -444,13 +541,15 @@ void AudioMixer::readClipWithEffects(const Asset& asset, const Clip& c, int64_t 
         const int pre = int(std::min<int64_t>(e.chain->preroll(), avail));
         const int primeN = pre + lat;
         if (primeN > 0) {
-            fxScratch_.resize(size_t(primeN) * size_t(ch_));
+            std::vector<float>& prime = levels_[size_t(depth)].fx;  // per level: compounds recurse
+            prime.resize(size_t(primeN) * size_t(ch_));
             const Ticks p0 = local0 - samplesToTicks(pre, rate_);
-            readClip(asset, c, p0, primeN, fxScratch_.data());
-            e.chain->process(c.audioEffects, fxScratch_.data(), primeN, p0);  // output discarded
+            readSource(project, c, key, p0, primeN, prime.data(), depth);
+            e.chain->process(c.audioEffects, prime.data(), primeN, p0);  // output discarded
         }
     }
-    readClip(asset, c, local0 + ahead, n, out);
+    // (Nested compound mixing may insert entries: unordered_map keeps references valid.)
+    readSource(project, c, key, local0 + ahead, n, out, depth);
     e.chain->process(c.audioEffects, out, n, local0 + ahead);
     e.nextSample = fromSample + n;
 }
@@ -476,8 +575,20 @@ void AudioMixer::masterLimit(int64_t startSample, int frames, float* out) {
 
 void AudioMixer::mix(const Project& project, const Sequence& seq, int64_t startSample, int frames, float* out) {
     ++call_;
-    std::fill(out, out + size_t(frames) * size_t(ch_), 0.0f);
+    std::fill(out, out + size_t(std::max(0, frames)) * size_t(ch_), 0.0f);
     if (frames <= 0) return;
+    mixSequence(project, seq, startSample, frames, out, 0, 0);
+    // Chains of clips that were not rendered in this call are stale (a continuing stream
+    // renders its clip in every call): drop them so memory stays bounded.
+    for (auto it = fx_.begin(); it != fx_.end();) it = it->second.lastCall == call_ ? std::next(it) : fx_.erase(it);
+    if (seq.masterLimiter) masterLimit(startSample, frames, out);
+    else limiterNext_ = INT64_MIN;
+    // Hard clip to the legal range: the final safety in every case.
+    for (int i = 0; i < frames * ch_; ++i) out[i] = std::clamp(out[i], -1.0f, 1.0f);
+}
+
+void AudioMixer::mixSequence(const Project& project, const Sequence& seq, int64_t startSample, int frames, float* out,
+                             int depth, uint64_t instance) {
     const int64_t endSample = startSample + frames;
     auto toSample = [&](Ticks t) { return mulDivRound(t, rate_, kTicksPerSecond); };
 
@@ -526,13 +637,14 @@ void AudioMixer::mix(const Project& project, const Sequence& seq, int64_t startS
     for (const auto& s : spans) {
         if (s.to <= s.from) continue;
         const Clip& c = *s.clip;
-        const Asset* asset = project.findAsset(c.assetId);
         const int n = int(s.to - s.from);
-        scratch_.resize(size_t(n) * size_t(ch_));
+        std::vector<float>& buf = levels_[size_t(depth)].clip;  // nested compounds use deeper levels
+        buf.resize(size_t(n) * size_t(ch_));
         const Ticks local0 = c.start + (samplesToTicks(s.from, rate_) - s.clipPos);
         const Ticks streamBegin = c.start + (samplesToTicks(s.begin, rate_) - s.clipPos);
-        readClipWithEffects(*asset, c, s.from, local0, streamBegin, n, scratch_.data());
-        if (auto it = fx_.find(c.id); it != fx_.end())  // where the next call continues this clip
+        const uint64_t key = instanceKey(instance, c.id);
+        readClipWithEffects(project, c, key, s.from, local0, streamBegin, n, buf.data(), depth);
+        if (auto it = fx_.find(key); it != fx_.end())  // where the next call continues this clip
             it->second.nextLocal = c.start + (samplesToTicks(s.from + n, rate_) - s.clipPos);
         const int64_t clipStart = toSample(s.clipPos), clipEnd = toSample(s.clipPos + c.duration);
         const int64_t fadeIn = toSample(c.settings.fadeIn), fadeOut = toSample(c.settings.fadeOut);
@@ -558,16 +670,9 @@ void AudioMixer::mix(const Project& project, const Sequence& seq, int64_t startS
                 double p = double(ts - fd->begin) / double(std::max<int64_t>(1, fd->end - fd->begin));
                 g *= float(fd == &s.xout ? std::cos(kHalfPi * p) : std::sin(kHalfPi * p));
             }
-            for (int ch = 0; ch < ch_; ++ch) dst[size_t(i) * size_t(ch_) + size_t(ch)] += scratch_[size_t(i) * size_t(ch_) + size_t(ch)] * g;
+            for (int ch = 0; ch < ch_; ++ch) dst[size_t(i) * size_t(ch_) + size_t(ch)] += buf[size_t(i) * size_t(ch_) + size_t(ch)] * g;
         }
     }
-    // Chains of clips that were not rendered in this call are stale (a continuing stream
-    // renders its clip in every call): drop them so memory stays bounded.
-    for (auto it = fx_.begin(); it != fx_.end();) it = it->second.lastCall == call_ ? std::next(it) : fx_.erase(it);
-    if (seq.masterLimiter) masterLimit(startSample, frames, out);
-    else limiterNext_ = INT64_MIN;
-    // Hard clip to the legal range: the final safety in every case.
-    for (int i = 0; i < frames * ch_; ++i) out[i] = std::clamp(out[i], -1.0f, 1.0f);
 }
 
 }  // namespace vela

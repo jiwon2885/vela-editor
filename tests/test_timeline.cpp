@@ -5,6 +5,9 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <map>
+
 using Catch::Approx;
 
 using namespace vela;
@@ -21,7 +24,7 @@ struct Fixture {
     ObjectId A = 0, B = 0, C = 0, X = 0;
     ObjectId assetId = 0;
 
-    Fixture() : tl(seq, project.nextId, [this](const Clip& c) { return limits(c); }) {
+    Fixture() : tl(seq, project.nextId, [this](const Clip& c) { return limits(c); }, &project.compounds) {
         seq.format.frameRate = kRate;
         Asset a;
         a.id = project.allocateId();
@@ -569,4 +572,271 @@ TEST_CASE("29.97 fps edits stay frame-aligned over long timelines") {
     CHECK(d == s.format.frameRate.frameToTicks(500 * 37));
     REQUIRE(tl.blade(s.format.frameRate.frameToTicks(12345)));
     for (Ticks e : tl.editPoints()) CHECK(s.format.frameRate.floorToFrame(e) == e);
+}
+
+// ---- Compound clips (fcp-behavior.md §3.2) ---------------------------------------------
+
+namespace {
+
+const Clip* clipIn(const Sequence& s, ObjectId id) {
+    for (const auto& pc : layoutSequence(s))
+        if (pc.clip->id == id) return pc.clip;
+    return nullptr;
+}
+
+// Timeline editing a compound definition of the fixture's project.
+Timeline innerTimeline(Fixture& f, ObjectId compoundId) {
+    return Timeline(f.project.compounds.at(compoundId), f.project.nextId, [&f](const Clip& c) { return f.limits(c); },
+                    &f.project.compounds);
+}
+
+}  // namespace
+
+TEST_CASE("compound: New Compound Clip from a contiguous range keeps positions; contents go inside") {
+    Fixture f;
+    ObjectId cc = 0;
+    REQUIRE(f.tl.createCompound({f.B, f.C}, "BC", &cc));
+    REQUIRE(f.primaryCount() == 2);
+    CHECK(f.tl.validate().empty());
+    CHECK(f.at(cc) == std::pair<int64_t, int64_t>{100, 130});
+    CHECK(f.totalFrames() == 230);
+    const Clip* c = clipIn(f.seq, cc);
+    REQUIRE(c);
+    CHECK(c->isCompound());
+    CHECK(c->start == 0);
+    CHECK(c->name == "BC");
+    REQUIRE(f.project.compounds.count(c->compoundId));
+    const Sequence& def = f.project.compounds.at(c->compoundId);
+    CHECK(def.id == c->compoundId);
+    CHECK(def.format == f.seq.format);
+    REQUIRE(def.primary.size() == 2);
+    CHECK(def.primary[0].id == f.B);  // the clips moved inside unchanged
+    CHECK(def.primary[1].id == f.C);
+    // X (connected to B) went inside with B, at the same offset from the range start.
+    CHECK_FALSE(f.exists(f.X));
+    bool xInside = false;
+    for (const auto& pc : layoutSequence(def))
+        if (pc.clip->id == f.X) xInside = pc.range.start == F(20) && pc.lane == 1;
+    CHECK(xInside);
+    CHECK(compoundDuration(def) == F(130));
+}
+
+TEST_CASE("compound: a non-contiguous selection or an empty one is refused without changes") {
+    Fixture f;
+    const Sequence before = f.seq;
+    CHECK_FALSE(f.tl.createCompound({f.A, f.C}));
+    CHECK_FALSE(f.tl.createCompound({}));
+    CHECK(f.seq == before);
+    CHECK(f.project.compounds.empty());
+    Timeline noProject(f.seq, f.project.nextId);
+    CHECK_FALSE(noProject.createCompound({f.A}));
+}
+
+TEST_CASE("compound: Break Apart restores the clips at the same positions") {
+    Fixture f;
+    ObjectId cc = 0;
+    REQUIRE(f.tl.createCompound({f.B, f.C}, "BC", &cc));
+    const ObjectId def = clipIn(f.seq, cc)->compoundId;
+    REQUIRE(f.tl.breakApart(cc));
+    CHECK(f.tl.validate().empty());
+    REQUIRE(f.primaryCount() == 3);
+    CHECK(f.totalFrames() == 230);
+    Ticks p = 0;
+    const std::vector<std::pair<int64_t, int64_t>> want{{0, 100}, {100, 50}, {150, 80}};
+    for (size_t i = 0; i < 3; ++i) {
+        CHECK(std::pair<int64_t, int64_t>{kRate.ticksToFrame(p), kRate.ticksToFrame(f.seq.primary[i].duration)} == want[i]);
+        CHECK(f.seq.primary[i].start == F(60));
+        p += f.seq.primary[i].duration;
+    }
+    // X is back at 120 on lane 1 (a fresh copy: the definition is kept for other instances).
+    int found = 0;
+    for (const auto& pc : f.tl.layout())
+        if (pc.depth == 1) {
+            ++found;
+            CHECK(pc.range == TimeRange{F(120), F(30)});
+            CHECK(pc.lane == 1);
+        }
+    CHECK(found == 1);
+    CHECK(f.project.compounds.count(def) == 1);
+    CHECK_FALSE(f.tl.breakApart(f.A));  // neither storyline nor compound
+}
+
+TEST_CASE("compound: trims are limited by the contents; a trimmed compound breaks apart into the visible part") {
+    Fixture f;
+    ObjectId cc = 0;
+    REQUIRE(f.tl.createCompound({f.A, f.B}, "AB", &cc));  // [0,150), X at compound time 120
+    // Untrimmed: no handles on either side (media limits = the compound's duration).
+    CHECK_FALSE(f.tl.rippleTrimStart(cc, -F(1)));
+    CHECK_FALSE(f.tl.rippleTrimEnd(cc, F(1)));
+    REQUIRE(f.tl.rippleTrimStart(cc, F(10)));
+    REQUIRE(f.tl.rippleTrimEnd(cc, -F(20)));  // visible window: compound time [10, 130)
+    CHECK(f.at(cc) == std::pair<int64_t, int64_t>{0, 120});
+    REQUIRE(f.tl.rippleTrimEnd(cc, F(20)));   // handles exist now
+    REQUIRE(f.tl.rippleTrimEnd(cc, -F(20)));
+    CHECK(f.tl.slip(cc, F(5)));               // slipping uses the handles too
+    CHECK(f.tl.slip(cc, -F(5)));
+    CHECK_FALSE(f.tl.slip(cc, F(21)));
+    CHECK(f.tl.validate().empty());
+
+    REQUIRE(f.tl.breakApart(cc));
+    CHECK(f.tl.validate().empty());
+    REQUIRE(f.primaryCount() == 3);
+    CHECK(f.totalFrames() == 200);
+    // A shows from its local 70 (60 + 10) for 90 frames, B its first 30 frames, then C.
+    CHECK(f.seq.primary[0].start == F(70));
+    CHECK(f.seq.primary[0].duration == F(90));
+    CHECK(f.seq.primary[1].start == F(60));
+    CHECK(f.seq.primary[1].duration == F(30));
+    CHECK(f.seq.primary[2].id == f.C);
+    // X overlapped the window (compound 120..150): it stays at timeline 110 (120 - 10).
+    int found = 0;
+    for (const auto& pc : f.tl.layout())
+        if (pc.depth == 1) {
+            ++found;
+            CHECK(pc.range == TimeRange{F(110), F(30)});
+            CHECK(pc.lane == 1);
+        }
+    CHECK(found == 1);
+}
+
+TEST_CASE("compound: connected clips become a connected compound clip and break apart in place") {
+    Fixture f;
+    Clip y = f.tl.makeMediaClip(f.project.assets[f.assetId], F(300), F(20));
+    const ObjectId Y = y.id;
+    REQUIRE(f.tl.connect(y, F(160), 2));
+    ObjectId cc = 0;
+    REQUIRE(f.tl.createCompound({f.X, Y}, "XY", &cc));
+    CHECK(f.tl.validate().empty());
+    CHECK(f.primaryCount() == 3);
+    auto pc = f.tl.find(cc);
+    REQUIRE(pc);
+    CHECK(pc->range == TimeRange{F(120), F(60)});  // from X's start to Y's end
+    CHECK(pc->lane == 1);
+    const Sequence& def = f.project.compounds.at(pc->clip->compoundId);
+    REQUIRE(def.primary.size() == 1);
+    CHECK(def.primary[0].isGap());
+    CHECK(def.primary[0].anchored.size() == 2);
+
+    REQUIRE(f.tl.breakApart(cc));
+    CHECK(f.tl.validate().empty());
+    std::vector<std::pair<TimeRange, int>> got;
+    for (const auto& q : f.tl.layout())
+        if (q.depth == 1) got.push_back({q.range, q.lane});
+    std::sort(got.begin(), got.end(), [](const auto& a, const auto& b) { return a.first.start < b.first.start; });
+    REQUIRE(got.size() == 2);
+    CHECK(got[0] == std::pair<TimeRange, int>{TimeRange{F(120), F(30)}, 1});
+    CHECK(got[1] == std::pair<TimeRange, int>{TimeRange{F(160), F(20)}, 2});
+}
+
+TEST_CASE("compound: a compound clip may not contain itself (directly or through another)") {
+    Fixture f;
+    ObjectId c1 = 0, c2 = 0;
+    REQUIRE(f.tl.createCompound({f.B}, "One", &c1));
+    REQUIRE(f.tl.createCompound({f.A}, "Two", &c2));
+    const Clip inst1 = *clipIn(f.seq, c1);
+    const Clip inst2 = *clipIn(f.seq, c2);
+    const ObjectId d1 = inst1.compoundId, d2 = inst2.compoundId;
+    {
+        Timeline in1 = innerTimeline(f, d1);
+        Clip again = inst1;
+        again.id = f.project.allocateId();
+        CHECK_FALSE(in1.append(again));
+        CHECK_FALSE(in1.connect(again, 0, 1));
+        CHECK_FALSE(in1.insert(again, 0));
+        CHECK_FALSE(in1.overwrite(again, 0));
+    }
+    // Two may contain One...
+    {
+        Timeline in2 = innerTimeline(f, d2);
+        Clip one = inst1;
+        one.id = f.project.allocateId();
+        REQUIRE(in2.append(one));
+    }
+    CHECK(compoundContains(f.project.compounds, d2, d1));
+    CHECK_FALSE(compoundContains(f.project.compounds, d1, d2));
+    // ...but then One may not contain Two (it would contain itself through Two).
+    {
+        Timeline in1 = innerTimeline(f, d1);
+        Clip two = inst2;
+        two.id = f.project.allocateId();
+        CHECK_FALSE(in1.append(two));
+        const Clip* wrapped = nullptr;
+        Clip holder = f.tl.makeGap(F(10));
+        Clip nested = inst2;
+        nested.lane = 1;
+        holder.anchored.push_back(nested);  // also found when nested in a clip's children
+        wrapped = &holder;
+        CHECK_FALSE(in1.append(*wrapped));
+    }
+    // The top-level sequence can hold anything.
+    Clip again = inst1;
+    again.id = f.project.allocateId();
+    CHECK(f.tl.append(again));
+}
+
+TEST_CASE("compound: instances share the definition; Reference New Parent Clip makes one independent") {
+    Fixture f;
+    ObjectId cc = 0;
+    REQUIRE(f.tl.createCompound({f.B, f.C}, "BC", &cc));
+    REQUIRE(f.tl.duplicateAfter(cc));
+    REQUIRE(f.primaryCount() == 3);
+    const ObjectId second = f.seq.primary[2].id;
+    const ObjectId def = f.seq.primary[1].compoundId;
+    CHECK(f.seq.primary[2].compoundId == def);  // a duplicate is another instance
+    REQUIRE(f.tl.referenceNewParentClip(second));
+    const ObjectId def2 = clipIn(f.seq, second)->compoundId;
+    CHECK(def2 != def);
+    REQUIRE(f.project.compounds.count(def2));
+    const Sequence& a = f.project.compounds.at(def);
+    const Sequence& b = f.project.compounds.at(def2);
+    REQUIRE(a.primary.size() == b.primary.size());
+    for (size_t i = 0; i < a.primary.size(); ++i) {
+        CHECK(a.primary[i].duration == b.primary[i].duration);
+        CHECK(a.primary[i].id != b.primary[i].id);  // fresh ids in the copy
+    }
+    // Editing the original definition leaves the copy alone.
+    Timeline in = innerTimeline(f, def);
+    REQUIRE(in.blade(F(10)));
+    CHECK(f.project.compounds.at(def).primary.size() == 3);
+    CHECK(f.project.compounds.at(def2).primary.size() == 2);
+    CHECK_FALSE(f.tl.referenceNewParentClip(f.A));
+}
+
+TEST_CASE("compound: instances follow their contents' length; undo restores") {
+    Fixture f;
+    ObjectId cc = 0;
+    EditHistory h;
+    Sequence before = f.seq;
+    REQUIRE(f.tl.createCompound({f.B, f.C}, "BC", &cc));
+    h.push(before, "New Compound Clip");
+    const ObjectId def = clipIn(f.seq, cc)->compoundId;
+    std::map<ObjectId, Ticks> known;
+    Project& p = f.project;
+    p.sequences.push_back(f.seq);  // the instance lives in a project sequence for syncing
+    CHECK_FALSE(syncCompoundInstances(p, known));  // first call records durations
+    {
+        Timeline in = innerTimeline(f, def);
+        REQUIRE(in.remove({f.C}));  // contents shrink to 50 frames
+    }
+    CHECK(syncCompoundInstances(p, known));
+    const Clip* inst = clipIn(p.sequences[0], cc);
+    REQUIRE(inst);
+    CHECK(inst->duration == F(50));
+    CHECK(sequenceDuration(p.sequences[0]) == F(150));
+    // Growing again: the instance follows because its end was at the contents' end.
+    {
+        Timeline in = innerTimeline(f, def);
+        REQUIRE(in.append(in.makeMediaClip(p.assets[f.assetId], F(0), F(40))));
+    }
+    CHECK(syncCompoundInstances(p, known));
+    CHECK(clipIn(p.sequences[0], cc)->duration == F(90));
+    // Undo of the parent edit brings the original clips back.
+    REQUIRE(h.undo(f.seq));
+    CHECK(f.primaryCount() == 3);
+    CHECK(f.seq.primary[1].id == f.B);
+    // An unused definition is removed by pruning (e.g. after loading).
+    p.sequences.clear();
+    p.sequences.push_back(f.seq);
+    pruneUnusedCompounds(p);
+    CHECK(p.compounds.empty());
 }

@@ -119,6 +119,7 @@ private:
     QDoubleSpinBox* fadeIn_;
     QDoubleSpinBox* fadeOut_;
     QComboBox* speed_;
+    QComboBox* blend_;
     // Transition
     QComboBox* transType_;
     QDoubleSpinBox* transDur_;

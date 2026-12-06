@@ -87,6 +87,9 @@ private:
     void switchSequence(int index);
     void deleteSequence();
     void showAiPanel();
+    // Compound clips: Alt+G, and the timeline toolbar's back button / path.
+    void newCompoundClip();
+    void updateBreadcrumb();
 
     Document* doc_;
     PlaybackEngine* playback_;
@@ -101,6 +104,11 @@ private:
     ModelManager* models_ = nullptr;
     QTabWidget* leftTabs_ = nullptr;
     QComboBox* sequenceCombo_ = nullptr;
+    QToolButton* compoundBack_ = nullptr;
+    QLabel* breadcrumb_ = nullptr;
+    QAction* compoundBackAct_ = nullptr;
+    QAction* breadcrumbAct_ = nullptr;
+    std::vector<Ticks> navPlayheads_;  // parent playheads while compound clips are open
     QMenu* sequencesMenu_ = nullptr;
     QAction* scopesAct_ = nullptr;
     MediaCache* cache_;

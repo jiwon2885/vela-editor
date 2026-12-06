@@ -18,4 +18,40 @@ double evalKeyframes(const std::vector<Keyframe>& keys, Ticks t, double base) {
     return a.v + (b.v - a.v) * u;
 }
 
+const char* blendModeName(BlendMode m) {
+    switch (m) {
+        case BlendMode::Normal: return "normal";
+        case BlendMode::Multiply: return "multiply";
+        case BlendMode::Screen: return "screen";
+        case BlendMode::Overlay: return "overlay";
+        case BlendMode::Add: return "add";
+        case BlendMode::Darken: return "darken";
+        case BlendMode::Lighten: return "lighten";
+        case BlendMode::Difference: return "difference";
+        case BlendMode::SoftLight: return "soft-light";
+    }
+    return "normal";
+}
+
+const char* blendModeLabel(BlendMode m) {
+    switch (m) {
+        case BlendMode::Normal: return "Normal";
+        case BlendMode::Multiply: return "Multiply";
+        case BlendMode::Screen: return "Screen";
+        case BlendMode::Overlay: return "Overlay";
+        case BlendMode::Add: return "Add";
+        case BlendMode::Darken: return "Darken";
+        case BlendMode::Lighten: return "Lighten";
+        case BlendMode::Difference: return "Difference";
+        case BlendMode::SoftLight: return "Soft Light";
+    }
+    return "Normal";
+}
+
+BlendMode blendModeFromName(const std::string& s) {
+    for (BlendMode m : kBlendModes)
+        if (s == blendModeName(m)) return m;
+    return BlendMode::Normal;
+}
+
 }  // namespace vela

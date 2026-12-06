@@ -46,7 +46,8 @@ Status: Pending · In Progress · Testing · Blocked · Completed (see HARNESS.m
 | T2-UI | Inspector (keyframes, effects, titles, speed, transitions), effects browser, scopes panel | In Progress | UI agent working |
 | T2-FCPXML | FCPXML 1.10 export / 1.8-1.15 import | Testing | test_fcpxml (spec example, round trip) local precheck. **FCP compatibility unverified** (needs real FCP). Remaining: app menu, CI run |
 | T2-SRT | SRT import/export, captions as title clips | Testing | test_srt local precheck. Remaining: app menu |
-| T2-COMPOUND | Compound clips, multicam | Pending | |
+| T2-COMPOUND | Compound clips (multicam split out below); blend modes; shape masks | Testing | Local Windows build (MSVC /W4, no new warnings) and 186/186 ctest (3 opt-in skips): core `compound:` cases in test_timeline (creation, break apart incl. trimmed window, trim/slip limits, connected compounds, recursion guard, shared definitions, Reference New Parent Clip, length sync, undo, pruning), test_projectio (format 3 round trip, cycle rejected), test_fcpxml (ref-clip round trip, tcStart import), test_media (compound frames pixel-identical to contents, nested/trimmed/two instances, mask on compound, multiply blend, compound audio = contents within 1e-6, two instances), test_effects (`[blend]`, `[mask]`), test_gui (Alt+G, double-click open/back, edit inside with undo propagates to two instances, break apart, blend combo, mask). `dev.ps1 smoke` passes. Remaining: CI run (Windows + macOS), manual L5 check on a real display, FCP import of exported ref-clips unverified (no FCP) |
+| T2-MULTICAM | Multicam clips | Pending | FCPXML `mc-clip` still imported as gaps with a warning |
 | T2-PROXY | Proxy media, background render, render queue | Pending | |
 | T2-AUDIOFX | EQ, noise reduction, meters, limiter | Pending | |
 | T2-PREFS | Shortcut editor, workspaces, presets | Pending | |

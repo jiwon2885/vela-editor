@@ -145,7 +145,7 @@ std::vector<ObjectId> effectTargets(const Document& doc) {
     for (const auto& pc : layoutSequence(doc.sequence())) {
         if (!doc.selection().count(pc.clip->id)) continue;
         const Clip& c = *pc.clip;
-        if (c.isTitle()) {
+        if (c.isTitle() || c.isCompound()) {
             out.push_back(c.id);
         } else if (c.kind == ClipKind::Media) {
             const Asset* a = doc.project().findAsset(c.assetId);
@@ -158,7 +158,12 @@ std::vector<ObjectId> effectTargets(const Document& doc) {
 std::vector<ObjectId> audioEffectTargets(const Document& doc) {
     std::vector<ObjectId> out;
     for (const auto& pc : layoutSequence(doc.sequence())) {
-        if (!doc.selection().count(pc.clip->id) || pc.clip->kind != ClipKind::Media) continue;
+        if (!doc.selection().count(pc.clip->id)) continue;
+        if (pc.clip->isCompound()) {
+            out.push_back(pc.clip->id);
+            continue;
+        }
+        if (pc.clip->kind != ClipKind::Media) continue;
         const Asset* a = doc.project().findAsset(pc.clip->assetId);
         if (a && a->info.hasAudio) out.push_back(pc.clip->id);
     }

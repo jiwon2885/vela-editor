@@ -300,6 +300,7 @@ void TimelineWidget::paintEvent(QPaintEvent*) {
         QColor fill = theme::clipVideo();
         if (c.isGap()) fill = theme::clipGap();
         else if (c.isTitle()) fill = theme::clipTitle();
+        else if (c.isCompound()) fill = theme::clipCompound();
         else if (a && (!a->info.hasVideo || !c.settings.videoEnabled)) fill = theme::clipAudio();
         if (a && !a->online) fill = theme::clipOffline();
         if (!c.settings.enabled) fill = fill.darker(170);
@@ -323,6 +324,7 @@ void TimelineWidget::paintEvent(QPaintEvent*) {
         if (r.width() > 24) {
             p.setPen(c.isGap() ? theme::textDim() : theme::clipText());
             QString name = c.isGap() ? tr("Gap") : QString::fromStdString(c.name);
+            if (c.isCompound()) name = QStringLiteral("\u29C9 ") + name;  // two joined squares: a compound clip
             if (a && !a->online) name += tr(" (offline)");
             QRectF textRect = body.adjusted(6, 3, -6, -3);
             // Header line: name on the left, duration on the right (when there is room), so
@@ -610,7 +612,18 @@ void TimelineWidget::mouseReleaseEvent(QMouseEvent*) {
     update();
 }
 
-void TimelineWidget::mouseDoubleClickEvent(QMouseEvent* e) { mousePressEvent(e); }
+void TimelineWidget::mouseDoubleClickEvent(QMouseEvent* e) {
+    if (e->button() == Qt::LeftButton && tool_ == EditTool::Select && e->position().y() >= kRulerH) {
+        if (auto hit = hitTest(e->position()); hit && hit->placed.clip->isCompound()) {
+            drag_ = Drag::None;
+            pendingDrag_ = Drag::None;
+            if (doc_->inGesture()) doc_->cancelGesture();
+            emit compoundOpenRequested(qint64(hit->id));
+            return;
+        }
+    }
+    mousePressEvent(e);
+}
 
 void TimelineWidget::leaveEvent(QEvent*) {
     hoverX_ = -1;

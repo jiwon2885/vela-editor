@@ -90,13 +90,43 @@ slower than whisper.cpp's native builds (measured: tiny model, 11 s of speech in
   A connected clip has `lane ≠ 0` and an `offset` **in the parent's local time**.
   Therefore `timelineStart(child) = timelineStart(parent) + child.offset − parent.start`.
   The child is pinned to a media frame of its parent; this is the FCPXML model, so export/import maps 1:1.
-- **Kinds:** `Media`, `Gap`, `Storyline` (a connected storyline with its own magnetic `spine`).
+- **Kinds:** `Media`, `Gap`, `Storyline` (a connected storyline with its own magnetic `spine`), `Title`,
+  `Compound`.
+- **Compound clips (fcp-behavior.md §3.2):** definitions are project-level and shared:
+  `Project::compounds` maps an id to a `Sequence` (id = key, name = the compound's name, its own format,
+  primary storyline and markers). A `ClipKind::Compound` clip refers to one by `compoundId`; its `start` /
+  `duration` are in compound time (local 0 = the compound's first frame), exactly like media time, so it
+  trims, slips, splits, connects and carries connected clips like a media clip. Its "media limits" are
+  `[0, compoundDuration(def))` (the contents' extent, connected clips included), computed by `Timeline`
+  itself when it is given the project's `CompoundMap`. Operations (`Timeline`): `createCompound` (a
+  contiguous primary range moves inside unchanged with its connected clips; or connected clips, kept at
+  their positions and lanes above a gap inside, the compound connected on the nearest lane),
+  `breakApartCompound` (the clip's visible window of a fresh-id copy of the contents replaces it at the same
+  position; connected clips of items outside the window survive if they overlap it; the definition is kept),
+  `breakApart` (storyline or compound, one command), `referenceNewParentClip` (instance gets a copied
+  definition with fresh ids). **Recursion guard:** append/insert/overwrite/connect into a definition refuse
+  any clip tree that reaches that definition (`compoundContains`, also through other compounds; nesting
+  deeper than `kMaxCompoundDepth` = 16 counts as a cycle); project files with a cycle are rejected.
+  **Shared edits:** editing a definition changes every instance. `syncCompoundInstances` (run by
+  `Document::touch` after every change, including undo) makes instances whose end was at the old contents'
+  end follow the new end and clamps instances past a shorter end (FCP: the parent grows/shrinks with its
+  contents). Definitions are only added by edits (never removed), so per-sequence snapshot undo stays
+  correct; unused ones are pruned when a project is loaded.
+- **Navigation:** `Document` keeps a stack of opened compounds; `Document::sequence()` is the innermost one
+  (the timeline, Inspector and all edits work on it), and `Snapshot::compoundId` makes playback, scopes, AI
+  analysis and export use it too. Undo histories are keyed by the edited sequence's id, so a compound's
+  contents have their own history. Double-click (or Clip > Open Compound Clip) opens; the timeline toolbar's
+  Back button / breadcrumb or Ctrl+[ returns.
+- **Blend modes:** `ClipSettings::blendMode` (Normal, Multiply, Screen, Overlay, Add, Darken, Lighten,
+  Difference, Soft Light), stored by stable name (`"soft-light"`), absent = normal.
 - **Edits:** `Timeline` methods are atomic, and on failure the sequence is unchanged. `Document::edit` wraps
   each call with an undo snapshot. Drag gestures re-apply the operation to the gesture's base state on
   every mouse move, so a drag commits as one undo step.
 - **Undo:** snapshot-based (`EditHistory`, depth 200). Simple and exact. Memory is O(depth × sequence size).
   Revisit with command diffs if projects grow beyond ~10k clips.
-- **Project file:** JSON with `format: "vela.project"` and `version`. Saves are atomic
+- **Project file:** JSON with `format: "vela.project"` and `version` (2; 3 only when the project has
+  compound definitions, stored in a top-level `compounds` array in the sequence format, so projects without
+  them stay readable by version-2 builds; both load). Saves are atomic
   (temp file + fsync + rename/MoveFileEx). Asset paths are stored absolute and relative to the project.
   Loading falls back to the relative path, so a project folder moved together with its media still works.
 
@@ -110,8 +140,24 @@ slower than whisper.cpp's native builds (measured: tiny model, 11 s of speech in
 - **Audio:** `AudioDecoder` resamples to 48 kHz stereo float. Sample positions come from frame pts after
   every seek, so placement is sample-accurate (tested).
 - **Render:** `FrameRenderer` resolves the layout at t, then draws clips in lane order (lowest first) with
-  transform and opacity. Each instance owns a bounded LRU pool of decoders keyed by asset and position.
+  transform, opacity and blend mode. Each instance owns a bounded LRU pool of decoders keyed by asset and position.
   `AudioMixer` does the same for audio.
+- **Compositing:** straight (non-premultiplied) alpha throughout. Over an opaque backdrop in Normal mode the
+  integer lerp of earlier versions is used unchanged (bit-identical); otherwise the exact W3C "source over"
+  with the backdrop's alpha: Cs' = (1 − αb)·Cs + αb·B(Cb, Cs), αo = αs + αb(1 − αs),
+  Co = (αs·Cs' + αb(1 − αs)·Cb) / αo, with the separable blend functions B of the W3C Compositing spec
+  (Soft Light: the W3C formula). Both the 1:1 path and the scaled/rotated (bilinear) path use it.
+- **Compound clips:** `drawClip` renders the definition's storyline at the clip's local time into a
+  transparent canvas at the clip's decode size (`renderInto`, recursive, depth ≤ `kMaxCompoundDepth`), then
+  applies the clip's own effects (e.g. masks) and transform/opacity/blend like any picture. An unchanged
+  compound over black is pixel-identical to its contents (tested). `AudioMixer::mixSequence` mixes a
+  sequence without the master bus; a compound clip's source audio is the mix of its contents at its local
+  time (recursive), followed by the clip's own audio effects, volume, fades and crossfades. Effect state is
+  keyed per instance path (top-level clips keep their clip id), and scratch buffers are per nesting level.
+- **Shape masks:** video effects `mask-rect` / `mask-ellipse` (Effects.cpp; centre, size, rotation, feather,
+  invert, all animatable) multiply the clip's alpha by a coverage computed from a signed distance to the
+  shape (exact for rectangles, first-order for ellipses) with a linear ramp of `feather × frame height`
+  pixels centred on the edge (≥ 1 px).
 - **Playback:** a video worker renders ahead into a bounded queue (8 frames). An audio worker mixes into a
   ring buffer (~250 ms). `QAudioSink` pulls from that buffer, and the device's processed time is the master
   clock. A 4 ms UI timer presents the newest due frame and drops late frames (counted). Scrubbing is

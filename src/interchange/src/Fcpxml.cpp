@@ -148,6 +148,34 @@ private:
         return rid;
     }
 
+    // A compound clip definition as <media><sequence><spine>, written once per definition
+    // (nested compounds are written on demand; the model has no cycles).
+    std::string mediaId(ObjectId compoundId) {
+        if (auto it = media_.find(compoundId); it != media_.end()) return it->second;
+        const Sequence* def = proj_.findCompound(compoundId);
+        std::string rid = "r" + std::to_string(nextId_++);
+        media_[compoundId] = rid;
+        auto m = resources_.append_child("media");
+        m.append_attribute("id") = rid.c_str();
+        m.append_attribute("name") = def ? def->name.c_str() : "missing";
+        const VideoFormat f = def ? def->format : seq_.format;
+        auto sq = m.append_child("sequence");
+        sq.append_attribute("format") = formatId(f.width, f.height, f.frameRate).c_str();
+        sq.append_attribute("duration") = fcpTime(def ? compoundDuration(*def) : 0).c_str();
+        sq.append_attribute("tcStart") = "0s";
+        sq.append_attribute("tcFormat") = "NDF";
+        const int ch = def ? def->audioChannels : seq_.audioChannels;
+        const int rate = def ? def->audioSampleRate : seq_.audioSampleRate;
+        sq.append_attribute("audioLayout") = ch == 1 ? "mono" : "stereo";
+        sq.append_attribute("audioRate") = rate == 44100 ? "44.1k" : "48k";
+        auto spine = sq.append_child("spine");
+        if (def) {
+            writeSpine(spine, def->primary, 0, /*primary=*/false);
+            if (!def->markers.empty()) warnOnce("Markers inside compound clips are not exported.");
+        }
+        return rid;
+    }
+
     std::string titleEffect() {
         if (!titleEffect_.empty()) return titleEffect_;
         titleEffect_ = "r" + std::to_string(nextId_++);
@@ -216,6 +244,11 @@ private:
             n = parent.append_child("title");
             n.append_attribute("ref") = titleEffect().c_str();
             n.append_attribute("name") = c.name.c_str();
+        } else if (c.isCompound()) {
+            const std::string ref = mediaId(c.compoundId);  // resources first: may recurse
+            n = parent.append_child("ref-clip");
+            n.append_attribute("ref") = ref.c_str();
+            n.append_attribute("name") = c.name.c_str();
         } else {
             n = parent.append_child("asset-clip");
             n.append_attribute("ref") = assetId(c.assetId).c_str();
@@ -237,7 +270,7 @@ private:
         n.append_attribute("duration") = fcpTime(dur).c_str();
         const auto& s = c.settings;
         if (!s.enabled) n.append_attribute("enabled") = "0";
-        if (c.kind == ClipKind::Media) {
+        if (c.kind == ClipKind::Media || c.isCompound()) {
             if (!s.videoEnabled && s.audioEnabled) n.append_attribute("srcEnable") = "audio";
             if (s.videoEnabled && !s.audioEnabled) n.append_attribute("srcEnable") = "video";
         }
@@ -252,6 +285,8 @@ private:
             t.append_attribute("rotation") = num(s.rotationDeg).c_str();
         }
         if (s.opacity != 1.0) n.append_child("adjust-blend").append_attribute("amount") = num(s.opacity).c_str();
+        if (s.blendMode != BlendMode::Normal)
+            warnOnce("Blend modes are not exported (the FCPXML DTD does not define adjust-blend mode values); clips use Normal.");
         if (s.volumeDb != 0.0) n.append_child("adjust-volume").append_attribute("amount") = (num(s.volumeDb) + "dB").c_str();
         if (!s.keyframes.empty()) warnOnce("Keyframe animation is not exported yet (static values only).");
         if (!c.effects.empty()) warnOnce("Vela effects have no FCP equivalent and are not exported.");
@@ -314,6 +349,7 @@ private:
     std::string seqFormat_, titleEffect_;
     std::map<std::string, std::string> formats_;
     std::map<ObjectId, std::string> assets_;
+    std::map<ObjectId, std::string> media_;  // compound definition -> <media> id
     std::vector<PrimaryNode> primaryNodes_;
     std::set<std::string> warned_;
     int nextId_ = 1;
@@ -339,6 +375,8 @@ public:
             if (name == "format") readFormat(n);
             else if (name == "asset") readAsset(n);
             else if (name == "effect") effects_[n.attribute("id").as_string()] = n.attribute("name").as_string();
+            else if (name == "media" && n.child("sequence")) mediaNodes_[n.attribute("id").as_string()] = n;  // compound clips
+            else if (name == "media") warn("Multicam clips (<media><multicam>) are not supported");
             else warn("Resource <" + name + "> is not supported");
         }
         pugi::xml_node project = root.find_node([](pugi::xml_node n) { return std::string(n.name()) == "project"; });
@@ -482,6 +520,7 @@ private:
     // Parses one story element into `c` (lane/offset for anchored ones). False if skipped.
     bool readItem(pugi::xml_node n, Clip& c) {
         std::string name = n.name();
+        Ticks childShift = 0;  // local-time origin of a ref-clip's compound (tcStart)
         c.id = proj_.allocateId();
         c.name = n.attribute("name").as_string();
         c.lane = n.attribute("lane").as_int(0);
@@ -548,8 +587,27 @@ private:
                     return true;
                 }
             return false;
-        } else if (name == "ref-clip" || name == "mc-clip") {
-            warn("Compound and multicam clips are not supported yet; imported as gaps to keep timing");
+        } else if (name == "ref-clip") {
+            const std::string ref = n.attribute("ref").as_string();
+            const ObjectId cid = compoundFor(ref);
+            if (!cid) {
+                warn("Compound clip '" + c.name + "' refers to an unknown or unreadable <media>; imported as a gap");
+                c.kind = ClipKind::Gap;
+                c.name = "Gap";
+            } else {
+                c.kind = ClipKind::Compound;
+                c.compoundId = cid;
+                if (c.name.empty()) c.name = proj_.compounds[cid].name;
+                // ref-clip local time is the compound sequence's time (from its tcStart);
+                // Vela's compound time starts at 0.
+                childShift = mediaTcStart_[ref];
+                c.start -= childShift;
+                std::string en = n.attribute("srcEnable").as_string("all");
+                if (en == "audio") c.settings.videoEnabled = false;
+                if (en == "video") c.settings.audioEnabled = false;
+            }
+        } else if (name == "mc-clip") {
+            warn("Multicam clips are not supported yet; imported as gaps to keep timing");
             c.kind = ClipKind::Gap;
             c.name = "Gap";
         } else if (name == "marker" || name == "chapter-marker" || name == "keyword" || name == "rating" ||
@@ -565,11 +623,14 @@ private:
         for (auto k : n.children()) {
             std::string kn = k.name();
             if (kn == "marker" || kn == "chapter-marker") {
-                Ticks t = time(k, "start");
+                Ticks t = time(k, "start") - childShift;
                 markers_.push_back({c.id, t, k.attribute("value").as_string()});
             } else if (k.attribute("lane").as_int(0) != 0) {
                 Clip child;
-                if (readItem(k, child)) c.anchored.push_back(std::move(child));
+                if (readItem(k, child)) {
+                    child.offset -= childShift;
+                    c.anchored.push_back(std::move(child));
+                }
             } else if (kn == "timeMap") {
                 warn("Speed changes (timeMap) are not imported yet; clips play at 100 %");
             } else if (kn.rfind("filter-", 0) == 0) {
@@ -577,6 +638,36 @@ private:
             }
         }
         return true;
+    }
+
+    // Builds (once) the compound definition of a <media><sequence> resource.
+    ObjectId compoundFor(const std::string& ref) {
+        if (auto it = compoundIds_.find(ref); it != compoundIds_.end()) return it->second;
+        auto mn = mediaNodes_.find(ref);
+        if (mn == mediaNodes_.end()) return 0;
+        if (inProgress_.count(ref)) {
+            warn("A compound clip contains itself; the inner reference was imported as a gap");
+            return 0;
+        }
+        inProgress_.insert(ref);
+        auto sq = mn->second.child("sequence");
+        Sequence def;
+        def.id = proj_.allocateId();
+        def.name = mn->second.attribute("name").as_string("Compound Clip");
+        def.format = seq_ ? seq_->format : VideoFormat{};
+        if (auto it = formats_.find(sq.attribute("format").as_string()); it != formats_.end()) def.format = it->second;
+        std::string ar = sq.attribute("audioRate").as_string("48k");
+        def.audioSampleRate = ar == "44.1k" ? 44100 : ar == "96k" ? 96000 : 48000;
+        def.audioChannels = std::string(sq.attribute("audioLayout").as_string("stereo")) == "mono" ? 1 : 2;
+        Ticks tc = 0;
+        parseFcpTime(sq.attribute("tcStart").as_string("0s"), tc);
+        readSpine(sq.child("spine"), def.primary, tc);
+        inProgress_.erase(ref);
+        const ObjectId id = def.id;
+        mediaTcStart_[ref] = tc;
+        proj_.compounds[id] = std::move(def);
+        compoundIds_[ref] = id;
+        return id;
     }
 
     bool hasAudioChild(pugi::xml_node n) {
@@ -628,7 +719,10 @@ private:
             s.rotationDeg = t.attribute("rotation").as_double(0);
             if (t.child("param")) warn("Animated transforms are imported as their static values");
         }
-        if (auto b = n.child("adjust-blend")) s.opacity = b.attribute("amount").as_double(1.0);
+        if (auto b = n.child("adjust-blend")) {
+            s.opacity = b.attribute("amount").as_double(1.0);
+            if (b.attribute("mode")) warn("Blend modes (adjust-blend mode) are not imported; clips use Normal");
+        }
         if (auto v = n.child("adjust-volume")) {
             std::string amount = v.attribute("amount").as_string("0dB");
             double db = std::atof(amount.c_str());
@@ -643,6 +737,10 @@ private:
     std::map<std::string, ObjectId> assets_;
     std::map<std::string, Ticks> assetStart_;
     std::map<std::string, std::string> effects_;
+    std::map<std::string, pugi::xml_node> mediaNodes_;  // <media> with a <sequence> (compound clips)
+    std::map<std::string, ObjectId> compoundIds_;
+    std::map<std::string, Ticks> mediaTcStart_;
+    std::set<std::string> inProgress_;
     std::vector<std::tuple<ObjectId, Ticks, std::string>> markers_;
     std::set<std::string> warned_;
 };
