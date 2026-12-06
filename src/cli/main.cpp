@@ -6,6 +6,8 @@
 #include "vela/media/Render.h"
 #include "vela/media/TestMedia.h"
 
+#include "TitleRenderer.h"
+
 #include <nlohmann/json.hpp>
 
 #include <cstdio>
@@ -264,6 +266,10 @@ int run(std::vector<std::string> args) {
     if (args.empty()) return usage();
     initMediaLibrary();
     std::string cmd = args[0];
+    if (cmd == "export" || cmd == "render-frame") {  // title clips need a text rasterizer
+        ensureGuiApplication();
+        installTitleRasterizer();
+    }
     std::vector<std::string> rest(args.begin() + 1, args.end());
     try {
         if (cmd == "version") {

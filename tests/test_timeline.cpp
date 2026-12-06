@@ -2,7 +2,10 @@
 // docs/research/fcp-behavior.md §12 (T-numbers refer to that table).
 #include "vela/core/Timeline.h"
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+
+using Catch::Approx;
 
 using namespace vela;
 
@@ -373,6 +376,73 @@ TEST_CASE("detach audio creates an audio-only connected clip for split edits") {
         }
     CHECK(audioClips == 1);
     CHECK_FALSE(f.tl.detachAudio(f.B));  // nothing left to detach
+}
+
+TEST_CASE("retiming keeps the media range and ripples the timeline") {
+    Fixture f;
+    const Clip& b0 = *f.tl.find(f.B)->clip;
+    TimeRange media = b0.mediaSpan();  // 60..110 frames
+    REQUIRE(f.tl.setSpeed(f.B, Rational(1, 2)));  // 50 %: twice as long
+    CHECK(f.at(f.B) == std::pair<int64_t, int64_t>{100, 100});
+    CHECK(f.pos(f.C) == 200);
+    const Clip& b1 = *f.tl.find(f.B)->clip;
+    CHECK(b1.mediaSpan() == media);
+    CHECK(b1.mediaTime(b1.start + F(20)) == media.start + F(10));
+    REQUIRE(f.tl.setSpeed(f.B, Rational(2, 1)));  // 200 %
+    CHECK(f.at(f.B).second == 25);
+    REQUIRE(f.tl.setSpeed(f.B, Rational(-1, 1)));  // reverse at 100 %
+    const Clip& b2 = *f.tl.find(f.B)->clip;
+    CHECK(f.at(f.B).second == 50);
+    CHECK(b2.mediaTime(b2.start) == media.end());
+    CHECK(b2.mediaTime(b2.end()) == media.start);
+    REQUIRE(f.tl.setSpeed(f.B, Rational(0, 1)));  // freeze frame keeps the duration
+    const Clip& b3 = *f.tl.find(f.B)->clip;
+    CHECK(b3.mediaTime(b3.start) == b3.mediaTime(b3.end()));
+    CHECK(f.tl.validate().empty());
+    // 20x keeps C's 80-frame media range in 4 timeline frames; beyond 2000 % is refused.
+    REQUIRE(f.tl.setSpeed(f.B, Rational(1, 1)));
+    REQUIRE(f.tl.setSpeed(f.C, Rational(20, 1)));
+    CHECK(f.at(f.C).second == 4);
+    CHECK_FALSE(f.tl.setSpeed(f.C, Rational(21, 1)));
+    // Extending a sped-up clip consumes media 20x faster and hits the media end.
+    CHECK_FALSE(f.tl.rippleTrimEnd(f.C, F(50)));
+}
+
+TEST_CASE("transitions need handles on both sides") {
+    Fixture f;
+    REQUIRE(f.tl.setTransition(f.A, F(30)));  // A and B have 60-frame handles
+    CHECK(f.tl.find(f.A)->clip->transitionOut == F(30));
+    CHECK(f.totalFrames() == 230);  // positions unchanged (T18)
+    CHECK_FALSE(f.tl.setTransition(f.C, F(30)));  // nothing after C
+    Clip d = f.tl.makeMediaClip(f.project.assets[f.assetId], F(0), F(40));  // no head handle
+    REQUIRE(f.tl.append(d));
+    CHECK_FALSE(f.tl.setTransition(f.C, F(30)));
+    REQUIRE(f.tl.setTransition(f.A, 0));
+    CHECK(f.tl.find(f.A)->clip->transitionOut == 0);
+}
+
+TEST_CASE("keyframes interpolate linearly, hold and ease") {
+    std::vector<Keyframe> k{{F(0), 0.0, Interp::Linear}, {F(10), 1.0, Interp::Hold}, {F(20), 0.0, Interp::Ease}, {F(30), 1.0}};
+    CHECK(evalKeyframes(k, -F(5), 9) == 0.0);
+    CHECK(evalKeyframes(k, F(5), 9) == Approx(0.5));
+    CHECK(evalKeyframes(k, F(15), 9) == 1.0);           // hold
+    CHECK(evalKeyframes(k, F(25), 9) == Approx(0.5));   // smoothstep midpoint
+    CHECK(evalKeyframes(k, F(22), 9) < 0.2);            // ease-in is slower than linear
+    CHECK(evalKeyframes(k, F(99), 9) == 1.0);
+    CHECK(evalKeyframes({}, F(5), 9) == 9.0);
+}
+
+TEST_CASE("titles are unbounded generator clips") {
+    Fixture f;
+    Clip t = f.tl.makeTitle("Hello", F(90));
+    ObjectId T = t.id;
+    REQUIRE(f.tl.connect(t, F(10), 1));
+    REQUIRE(f.tl.rippleTrimEnd(T, F(500)));  // generators have no media limit
+    TitleSettings s;
+    s.text = "Changed";
+    REQUIRE(f.tl.setTitle(T, s));
+    CHECK(f.tl.find(T)->clip->title.text == "Changed");
+    CHECK(f.tl.validate().empty());
 }
 
 TEST_CASE("Blade tool on a connected clip splits it in place") {

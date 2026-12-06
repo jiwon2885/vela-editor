@@ -73,6 +73,7 @@ jobs:
         run: |
           $bin = "build/windows-release/bin"
           windeployqt --no-translations --no-opengl-sw "$bin/Vela.exe"
+          Copy-Item "$env:QT_ROOT_DIR/plugins/platforms/qoffscreen.dll" "$bin/platforms/" -Force
           & "$bin/vela-cli.exe" version
           & "$bin/vela-cli.exe" encoders
           & "$bin/vela-cli.exe" gen-test "$env:RUNNER_TEMP/t.mp4" --frames 60

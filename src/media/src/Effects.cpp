@@ -1,0 +1,989 @@
+// Video effects (CPU, RGBA8, straight alpha), video scopes and .cube LUT loading.
+// See Effects.h for the contract.
+//
+// Conventions:
+//  * Pixels are sRGB-encoded 8-bit; all maths is done in float/double. Operations that
+//    are per-channel (color, color-wheels) are baked into 256-entry tables per frame so
+//    the per-pixel cost is a few table lookups.
+//  * Parameters are evaluated at clip-local time `t` and clamped to their spec range.
+//  * Every effect leaves alpha untouched unless it is a keying/transform effect.
+//  * Nothing is O(radius) per pixel: blurs are separable running-sum box filters.
+#include "vela/media/Effects.h"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <charconv>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <unordered_map>
+
+namespace vela {
+namespace {
+
+namespace fs = std::filesystem;
+
+constexpr double kLumaR = 0.2126, kLumaG = 0.7152, kLumaB = 0.0722;  // Rec.709
+
+// ---- Small helpers ---------------------------------------------------------------
+
+inline uint8_t toByte(double v255) {
+    const double x = v255 + 0.5;
+    if (!(x > 0.0)) return 0;  // also catches NaN
+    if (x >= 255.0) return 255;
+    return static_cast<uint8_t>(x);
+}
+inline uint8_t toByte(float v255) {
+    const float x = v255 + 0.5f;
+    if (!(x > 0.f)) return 0;
+    if (x >= 255.f) return 255;
+    return static_cast<uint8_t>(x);
+}
+
+inline double clampD(double v, double lo, double hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+inline float smoothstep(float e0, float e1, float x) {
+    if (e1 <= e0) return x < e0 ? 0.f : 1.f;
+    float u = (x - e0) / (e1 - e0);
+    u = u < 0.f ? 0.f : (u > 1.f ? 1.f : u);
+    return u * u * (3.f - 2.f * u);
+}
+
+double srgbToLinear(double v) {
+    if (v <= 0.04045) return v / 12.92;
+    return std::pow((v + 0.055) / 1.055, 2.4);
+}
+double linearToSrgb(double v) {
+    if (v <= 0.0031308) return v * 12.92;
+    return 1.055 * std::pow(v, 1.0 / 2.4) - 0.055;
+}
+
+fs::path utf8ToPath(const std::string& s) {
+    return fs::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
+
+size_t pixelCount(const Image& img) { return size_t(img.width) * size_t(img.height); }
+
+// ---- Registry --------------------------------------------------------------------
+
+const std::vector<EffectSpec>& registry() {
+    static const std::vector<EffectSpec> specs = [] {
+        std::vector<EffectSpec> s;
+        s.push_back({"color", "Color Adjust", "Color",
+                     {{"exposure", "Exposure", -3, 3, 0},
+                      {"contrast", "Contrast", -1, 1, 0},
+                      {"saturation", "Saturation", 0, 2, 1},
+                      {"temperature", "Temperature", -1, 1, 0},
+                      {"tint", "Tint", -1, 1, 0},
+                      {"brightness", "Brightness", -1, 1, 0}},
+                     false});
+        s.push_back({"color-wheels", "Color Wheels", "Color",
+                     {{"lift_r", "Lift Red", -1, 1, 0},
+                      {"lift_g", "Lift Green", -1, 1, 0},
+                      {"lift_b", "Lift Blue", -1, 1, 0},
+                      {"gamma_r", "Gamma Red", -1, 1, 0},
+                      {"gamma_g", "Gamma Green", -1, 1, 0},
+                      {"gamma_b", "Gamma Blue", -1, 1, 0},
+                      {"gain_r", "Gain Red", -1, 1, 0},
+                      {"gain_g", "Gain Green", -1, 1, 0},
+                      {"gain_b", "Gain Blue", -1, 1, 0}},
+                     false});
+        s.push_back({"lut", "LUT", "Color", {{"intensity", "Intensity", 0, 1, 1}}, true});
+        s.push_back({"blur", "Gaussian Blur", "Blur", {{"radius", "Radius", 0, 100, 10}}, false});
+        s.push_back({"sharpen", "Sharpen", "Blur", {{"amount", "Amount", 0, 2, 0.5}}, false});
+        s.push_back({"chroma-key", "Chroma Key", "Keying",
+                     {{"key_hue", "Key Hue", 0, 360, 120},
+                      {"tolerance", "Tolerance", 0, 1, 0.25},
+                      {"softness", "Softness", 0, 1, 0.1},
+                      {"spill", "Spill Suppression", 0, 1, 0.5}},
+                     false});
+        s.push_back({"crop", "Crop", "Transform",
+                     {{"left", "Left", 0, 0.5, 0},
+                      {"right", "Right", 0, 0.5, 0},
+                      {"top", "Top", 0, 0.5, 0},
+                      {"bottom", "Bottom", 0, 0.5, 0}},
+                     false});
+        s.push_back({"flip", "Flip", "Transform",
+                     {{"horizontal", "Horizontal", 0, 1, 1}, {"vertical", "Vertical", 0, 1, 0}},
+                     false});
+        s.push_back({"vignette", "Vignette", "Stylize",
+                     {{"amount", "Amount", 0, 1, 0.5}, {"size", "Size", 0, 1, 0.5}},
+                     false});
+        s.push_back({"black-white", "Black & White", "Stylize", {{"amount", "Amount", 0, 1, 1}}, false});
+        return s;
+    }();
+    return specs;
+}
+
+// Evaluates parameters of one effect instance at time t, clamped to the spec range.
+class Params {
+public:
+    Params(const Effect& e, const EffectSpec& s, Ticks t) : e_(e), s_(s), t_(t) {}
+    double operator()(const char* name) const {
+        for (const auto& p : s_.params) {
+            if (p.name == name) {
+                const double v = e_.param(p.name, t_, p.def);
+                if (!std::isfinite(v)) return p.def;
+                return clampD(v, p.min, p.max);
+            }
+        }
+        return 0.0;
+    }
+
+private:
+    const Effect& e_;
+    const EffectSpec& s_;
+    Ticks t_;
+};
+
+// Applies three per-channel byte tables to RGB (alpha untouched).
+void applyTables(Image& img, const uint8_t* tr, const uint8_t* tg, const uint8_t* tb) {
+    uint8_t* p = img.pixels.data();
+    const size_t n = pixelCount(img);
+    for (size_t i = 0; i < n; ++i, p += 4) {
+        p[0] = tr[p[0]];
+        p[1] = tg[p[1]];
+        p[2] = tb[p[2]];
+    }
+}
+
+// ---- Color -----------------------------------------------------------------------
+// Pipeline per channel: sRGB -> linear, * 2^exposure * white-balance gain, -> sRGB,
+// contrast around 0.5, + brightness offset; then (cross-channel) saturation around
+// Rec.709 luma. Temperature +1 = warmer (more red, less blue); tint +1 = magenta
+// (less green), -1 = green, matching common NLE / grading conventions.
+void applyColor(Image& img, const Params& p) {
+    const double ev = p("exposure"), con = p("contrast"), sat = p("saturation");
+    const double temp = p("temperature"), tint = p("tint"), bri = p("brightness");
+    if (ev == 0 && con == 0 && sat == 1 && temp == 0 && tint == 0 && bri == 0) return;
+
+    const double gains[3] = {std::exp2(ev + 0.3 * temp + 0.15 * tint), std::exp2(ev - 0.3 * tint),
+                             std::exp2(ev - 0.3 * temp + 0.15 * tint)};
+    std::array<std::array<float, 256>, 3> tab{};
+    for (int c = 0; c < 3; ++c) {
+        for (int i = 0; i < 256; ++i) {
+            double v = i / 255.0;
+            if (gains[c] != 1.0) v = linearToSrgb(srgbToLinear(v) * gains[c]);
+            v = (v - 0.5) * (1.0 + con) + 0.5;
+            v += 0.5 * bri;
+            tab[size_t(c)][size_t(i)] = static_cast<float>(v * 255.0);
+        }
+    }
+    if (sat == 1.0) {
+        std::array<std::array<uint8_t, 256>, 3> bt{};
+        for (size_t c = 0; c < 3; ++c)
+            for (size_t i = 0; i < 256; ++i) bt[c][i] = toByte(tab[c][i]);
+        applyTables(img, bt[0].data(), bt[1].data(), bt[2].data());
+        return;
+    }
+    // out_c = y + (v_c - y) * sat = v_c * sat + y * (1 - sat), with y the Rec.709 luma of
+    // the adjusted values; both terms come from per-channel tables.
+    std::array<std::array<float, 256>, 3> scaled{};
+    std::array<std::array<float, 256>, 3> luma{};
+    const double w[3] = {kLumaR, kLumaG, kLumaB};
+    for (size_t c = 0; c < 3; ++c)
+        for (size_t i = 0; i < 256; ++i) {
+            scaled[c][i] = static_cast<float>(tab[c][i] * sat);
+            luma[c][i] = static_cast<float>(tab[c][i] * w[c] * (1.0 - sat));
+        }
+    uint8_t* px = img.pixels.data();
+    const size_t n = pixelCount(img);
+    for (size_t i = 0; i < n; ++i, px += 4) {
+        const uint8_t r = px[0], g = px[1], b = px[2];
+        const float y = luma[0][r] + luma[1][g] + luma[2][b];
+        px[0] = toByte(scaled[0][r] + y);
+        px[1] = toByte(scaled[1][g] + y);
+        px[2] = toByte(scaled[2][b] + y);
+    }
+}
+
+// ---- Color wheels ------------------------------------------------------------------
+// Per channel (sRGB-encoded, x in 0..1):
+//   v = gain' * (x + lift' * (1 - x));   v = max(v, 0) ^ (1 / gamma')
+// with lift' = 0.5 * lift, gain' = 1 + gain, gamma' = 2^gamma (gamma +1 brightens mids).
+void applyColorWheels(Image& img, const Params& p) {
+    const double lift[3] = {p("lift_r"), p("lift_g"), p("lift_b")};
+    const double gamma[3] = {p("gamma_r"), p("gamma_g"), p("gamma_b")};
+    const double gain[3] = {p("gain_r"), p("gain_g"), p("gain_b")};
+    bool identity = true;
+    for (int c = 0; c < 3; ++c) identity = identity && lift[c] == 0 && gamma[c] == 0 && gain[c] == 0;
+    if (identity) return;
+
+    std::array<std::array<uint8_t, 256>, 3> tab{};
+    for (int c = 0; c < 3; ++c) {
+        const double L = 0.5 * lift[c], G = 1.0 + gain[c], invGamma = std::exp2(-gamma[c]);
+        for (int i = 0; i < 256; ++i) {
+            const double x = i / 255.0;
+            double v = G * (x + L * (1.0 - x));
+            v = std::pow(std::max(v, 0.0), invGamma);
+            tab[size_t(c)][size_t(i)] = toByte(v * 255.0);
+        }
+    }
+    applyTables(img, tab[0].data(), tab[1].data(), tab[2].data());
+}
+
+// ---- LUT -------------------------------------------------------------------------
+// Parsed LUTs are cached by path; an entry is revalidated against the file's size and
+// modification time (one stat per application), so editing a LUT on disk is picked up
+// but nothing is parsed per frame. Broken files are cached as failures too.
+struct LutCacheEntry {
+    fs::file_time_type mtime{};
+    uintmax_t size = 0;
+    std::shared_ptr<const Lut3D> lut;  // null = failed to load
+};
+
+std::shared_ptr<const Lut3D> cachedLut(const std::string& path) {
+    if (path.empty()) return nullptr;
+    std::error_code ec;
+    const fs::path fp = utf8ToPath(path);
+    const auto mtime = fs::last_write_time(fp, ec);
+    if (ec) return nullptr;
+    const auto size = fs::file_size(fp, ec);
+    if (ec) return nullptr;
+
+    static std::mutex mutex;
+    static std::unordered_map<std::string, LutCacheEntry> cache;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = cache.find(path);
+    if (it != cache.end() && it->second.mtime == mtime && it->second.size == size) return it->second.lut;
+    LutCacheEntry entry;
+    entry.mtime = mtime;
+    entry.size = size;
+    auto lut = std::make_shared<Lut3D>();
+    if (loadCubeLut(path, *lut)) entry.lut = std::move(lut);
+    cache[path] = entry;
+    return entry.lut;
+}
+
+void applyLut(Image& img, const Effect& e, const Params& p) {
+    const double k = p("intensity");
+    if (k <= 0.0) return;
+    const auto lutPtr = cachedLut(e.data);
+    if (!lutPtr) return;
+    const Lut3D& lut = *lutPtr;
+    const int N = lut.size;
+    if (N < 2 || lut.rgb.size() != size_t(N) * size_t(N) * size_t(N) * 3) return;
+
+    // Per-channel lattice index and fraction for every 8-bit input value.
+    // idx holds the channel's lattice offset into `rgb` (already multiplied by its stride).
+    std::array<std::array<size_t, 256>, 3> idx{};
+    std::array<std::array<float, 256>, 3> frac{};
+    const size_t strides[3] = {3, size_t(N) * 3, size_t(N) * size_t(N) * 3};
+    for (int c = 0; c < 3; ++c) {
+        const double lo = lut.domainMin[c], hi = lut.domainMax[c];
+        const double span = hi - lo;
+        for (int i = 0; i < 256; ++i) {
+            double u = span > 0 ? (i / 255.0 - lo) / span : 0.0;
+            u = clampD(u, 0.0, 1.0) * (N - 1);
+            int i0 = static_cast<int>(u);
+            if (i0 > N - 2) i0 = N - 2;
+            idx[size_t(c)][size_t(i)] = size_t(i0) * strides[c];
+            frac[size_t(c)][size_t(i)] = static_cast<float>(u - i0);
+        }
+    }
+    const float* L = lut.rgb.data();
+    const size_t sR = strides[0], sG = strides[1], sB = strides[2];
+    const float kk = static_cast<float>(k);
+    uint8_t* px = img.pixels.data();
+    const size_t n = pixelCount(img);
+    for (size_t i = 0; i < n; ++i, px += 4) {
+        const float fr = frac[0][px[0]], fg = frac[1][px[1]], fb = frac[2][px[2]];
+        const float* b000 = L + idx[0][px[0]] + idx[1][px[1]] + idx[2][px[2]];
+        const float* b100 = b000 + sR;
+        const float* b010 = b000 + sG;
+        const float* b110 = b010 + sR;
+        const float* b001 = b000 + sB;
+        const float* b101 = b001 + sR;
+        const float* b011 = b001 + sG;
+        const float* b111 = b011 + sR;
+        for (int c = 0; c < 3; ++c) {
+            const float c00 = b000[c] + (b100[c] - b000[c]) * fr;
+            const float c10 = b010[c] + (b110[c] - b010[c]) * fr;
+            const float c01 = b001[c] + (b101[c] - b001[c]) * fr;
+            const float c11 = b011[c] + (b111[c] - b011[c]) * fr;
+            const float c0 = c00 + (c10 - c00) * fg;
+            const float c1 = c01 + (c11 - c01) * fg;
+            const float v = (c0 + (c1 - c0) * fb) * 255.f;
+            const float src = px[c];
+            px[c] = toByte(src + (v - src) * kk);
+        }
+    }
+}
+
+// ---- Blur --------------------------------------------------------------------------
+// Interleaved float planes with `nc` channels. Box filters use running sums with
+// clamp-to-edge, so the cost per pixel is constant regardless of radius.
+void boxBlurH(const float* src, float* dst, int w, int h, int nc, int r) {
+    const double inv = 1.0 / (2.0 * r + 1.0);
+    for (int y = 0; y < h; ++y) {
+        const float* s = src + size_t(y) * size_t(w) * size_t(nc);
+        float* d = dst + size_t(y) * size_t(w) * size_t(nc);
+        double acc[4] = {0, 0, 0, 0};
+        for (int k = -r; k <= r; ++k) {
+            const int xi = std::clamp(k, 0, w - 1);
+            for (int c = 0; c < nc; ++c) acc[c] += s[size_t(xi) * size_t(nc) + size_t(c)];
+        }
+        for (int x = 0; x < w; ++x) {
+            const size_t add = size_t(std::min(x + r + 1, w - 1)) * size_t(nc);
+            const size_t sub = size_t(std::max(x - r, 0)) * size_t(nc);
+            for (int c = 0; c < nc; ++c) {
+                d[size_t(x) * size_t(nc) + size_t(c)] = static_cast<float>(acc[c] * inv);
+                acc[c] += double(s[add + size_t(c)]) - double(s[sub + size_t(c)]);
+            }
+        }
+    }
+}
+
+void boxBlurV(const float* src, float* dst, int w, int h, int nc, int r) {
+    const double inv = 1.0 / (2.0 * r + 1.0);
+    const size_t rowLen = size_t(w) * size_t(nc);
+    std::vector<double> acc(rowLen, 0.0);
+    for (int k = -r; k <= r; ++k) {
+        const float* s = src + size_t(std::clamp(k, 0, h - 1)) * rowLen;
+        for (size_t i = 0; i < rowLen; ++i) acc[i] += s[i];
+    }
+    for (int y = 0; y < h; ++y) {
+        float* d = dst + size_t(y) * rowLen;
+        const float* add = src + size_t(std::min(y + r + 1, h - 1)) * rowLen;
+        const float* sub = src + size_t(std::max(y - r, 0)) * rowLen;
+        for (size_t i = 0; i < rowLen; ++i) {
+            d[i] = static_cast<float>(acc[i] * inv);
+            acc[i] += double(add[i]) - double(sub[i]);
+        }
+    }
+}
+
+// Radii of three successive box filters approximating a Gaussian of `sigma`
+// (W. Jarosz / I. Kutskir "boxes for gauss").
+std::array<int, 3> boxRadiiForSigma(double sigma) {
+    constexpr int n = 3;
+    const double s2 = sigma * sigma;
+    const double wIdeal = std::sqrt(12.0 * s2 / n + 1.0);
+    int wl = static_cast<int>(std::floor(wIdeal));
+    if (wl % 2 == 0) --wl;
+    const int wu = wl + 2;
+    const double mIdeal = (12.0 * s2 - n * wl * wl - 4.0 * n * wl - 3.0 * n) / (-4.0 * wl - 4.0);
+    const long m = std::lround(mIdeal);
+    std::array<int, 3> r{};
+    for (int i = 0; i < n; ++i) r[size_t(i)] = ((i < m ? wl : wu) - 1) / 2;
+    return r;
+}
+
+// Blurs `buf` (w*h*nc floats) in place with three box passes; `tmp` is scratch.
+void tripleBoxBlur(std::vector<float>& buf, std::vector<float>& tmp, int w, int h, int nc,
+                   const std::array<int, 3>& radii) {
+    tmp.resize(buf.size());
+    for (int r : radii) {
+        if (r <= 0) continue;
+        boxBlurH(buf.data(), tmp.data(), w, h, nc, r);
+        boxBlurV(tmp.data(), buf.data(), w, h, nc, r);
+    }
+}
+
+void applyBlur(Image& img, const Params& p) {
+    const double radius = p("radius") * img.height / 1080.0;
+    const double sigma = radius * 0.5;
+    const auto radii = boxRadiiForSigma(sigma);
+    if (radii[0] <= 0 && radii[1] <= 0 && radii[2] <= 0) return;
+
+    const int w = img.width, h = img.height;
+    const size_t n = pixelCount(img);
+    const bool alpha = img.hasAlpha;
+    const size_t nc = alpha ? 4 : 3;  // alpha is constant 255 otherwise
+    std::vector<float> buf(n * nc), tmp;
+    const uint8_t* s = img.pixels.data();
+    // Straight alpha: blur premultiplied colour so transparent pixels do not bleed in.
+    for (size_t i = 0; i < n; ++i) {
+        const float a = alpha ? s[i * 4 + 3] / 255.f : 1.f;
+        float* b = &buf[i * nc];
+        b[0] = s[i * 4 + 0] * a;
+        b[1] = s[i * 4 + 1] * a;
+        b[2] = s[i * 4 + 2] * a;
+        if (alpha) b[3] = s[i * 4 + 3];
+    }
+    tripleBoxBlur(buf, tmp, w, h, static_cast<int>(nc), radii);
+    uint8_t* d = img.pixels.data();
+    for (size_t i = 0; i < n; ++i) {
+        const float* b = &buf[i * nc];
+        float scale = 1.f;
+        if (alpha) {
+            scale = b[3] > 0.001f ? 255.f / b[3] : 0.f;
+            d[i * 4 + 3] = toByte(b[3]);
+        }
+        d[i * 4 + 0] = toByte(b[0] * scale);
+        d[i * 4 + 1] = toByte(b[1] * scale);
+        d[i * 4 + 2] = toByte(b[2] * scale);
+    }
+}
+
+// Unsharp mask: out = src + amount * (src - blur(src)) on RGB, with a small Gaussian
+// (sigma ~0.7 px at 1080 lines). Up to ~1600 lines this is an exact 3x3 binomial
+// kernel in integer arithmetic; larger frames use the scaled triple box blur.
+void applySharpen(Image& img, const Params& p) {
+    const double amount = p("amount");
+    if (amount <= 0.0) return;
+    const int w = img.width, h = img.height;
+    const size_t n = pixelCount(img);
+    const float k = static_cast<float>(amount);
+    const auto radii = boxRadiiForSigma(0.7071 * h / 1080.0);
+    if (radii[0] <= 0 && radii[1] <= 0 && radii[2] <= 0) {
+        const std::vector<uint8_t> src = img.pixels;  // unmodified neighbours
+        const size_t stride = size_t(w) * 4;
+        std::vector<int> col(size_t(w) * 3);
+        for (int y = 0; y < h; ++y) {
+            const uint8_t* a = src.data() + size_t(std::max(y - 1, 0)) * stride;
+            const uint8_t* b = src.data() + size_t(y) * stride;
+            const uint8_t* c = src.data() + size_t(std::min(y + 1, h - 1)) * stride;
+            for (size_t x = 0; x < size_t(w); ++x)
+                for (size_t ch = 0; ch < 3; ++ch)
+                    col[x * 3 + ch] = a[x * 4 + ch] + 2 * b[x * 4 + ch] + c[x * 4 + ch];
+            uint8_t* d = img.row(y);
+            for (int x = 0; x < w; ++x) {
+                const size_t xl = size_t(std::max(x - 1, 0)) * 3, xc = size_t(x) * 3,
+                             xr = size_t(std::min(x + 1, w - 1)) * 3;
+                for (size_t ch = 0; ch < 3; ++ch) {
+                    const float blur = float(col[xl + ch] + 2 * col[xc + ch] + col[xr + ch]) * (1.f / 16.f);
+                    const float v = b[size_t(x) * 4 + ch];
+                    d[size_t(x) * 4 + ch] = toByte(v + (v - blur) * k);
+                }
+            }
+        }
+        return;
+    }
+    std::vector<float> buf(n * 3), tmp;
+    const uint8_t* s = img.pixels.data();
+    for (size_t i = 0; i < n; ++i)
+        for (size_t c = 0; c < 3; ++c) buf[i * 3 + c] = s[i * 4 + c];
+    tripleBoxBlur(buf, tmp, w, h, 3, radii);
+    uint8_t* d = img.pixels.data();
+    for (size_t i = 0; i < n; ++i)
+        for (size_t c = 0; c < 3; ++c) {
+            const float v = d[i * 4 + c];
+            d[i * 4 + c] = toByte(v + (v - buf[i * 3 + c]) * k);
+        }
+}
+
+// ---- Chroma key --------------------------------------------------------------------
+// Distance of a pixel from the key: hue distance (0..1, 1 = opposite hue) combined with
+// a lack of saturation (grey/white/dark pixels are never keyed). Alpha ramps from 0 at
+// `tolerance` to 1 at `tolerance + softness`. Spill suppression removes a fraction of
+// the pixel's chroma component along the key direction (in the Rec.709 CbCr plane),
+// preserving luma.
+void applyChromaKey(Image& img, const Params& p) {
+    const float keyHue = static_cast<float>(p("key_hue"));
+    const float tol = static_cast<float>(p("tolerance"));
+    const float soft = static_cast<float>(p("softness"));
+    const double spill = p("spill");
+
+    // Key direction in CbCr from the fully saturated key colour.
+    double kr, kg, kb;
+    {
+        const double hh = std::fmod(keyHue, 360.0) / 60.0;
+        const double x = 1.0 - std::abs(std::fmod(hh, 2.0) - 1.0);
+        switch (static_cast<int>(hh)) {
+            case 0: kr = 1; kg = x; kb = 0; break;
+            case 1: kr = x; kg = 1; kb = 0; break;
+            case 2: kr = 0; kg = 1; kb = x; break;
+            case 3: kr = 0; kg = x; kb = 1; break;
+            case 4: kr = x; kg = 0; kb = 1; break;
+            default: kr = 1; kg = 0; kb = x; break;
+        }
+    }
+    const double ky = kLumaR * kr + kLumaG * kg + kLumaB * kb;
+    double ux = (kb - ky) / 1.8556, uy = (kr - ky) / 1.5748;
+    const double ul = std::sqrt(ux * ux + uy * uy);
+    ux /= ul;
+    uy /= ul;
+
+    const float fux = static_cast<float>(ux), fuy = static_cast<float>(uy);
+    const float fspill = static_cast<float>(spill);
+    const float wr = float(kLumaR), wg = float(kLumaG), wb = float(kLumaB);
+    const float softEnd = tol + soft;
+    uint8_t* px = img.pixels.data();
+    const size_t n = pixelCount(img);
+    const bool hadAlpha = img.hasAlpha;
+    constexpr float inv255 = 1.f / 255.f;
+    for (size_t i = 0; i < n; ++i, px += 4) {
+        const float r = px[0] * inv255, g = px[1] * inv255, b = px[2] * inv255;
+        const float mx = std::max(r, std::max(g, b)), mn = std::min(r, std::min(g, b));
+        const float chroma = mx - mn;
+        float hueDist = 1.f;
+        if (chroma > 1e-6f) {
+            const float ic = 60.f / chroma;
+            float hue;
+            if (mx == r) {
+                hue = (g - b) * ic;
+                if (hue < 0.f) hue += 360.f;
+            } else if (mx == g) {
+                hue = (b - r) * ic + 120.f;
+            } else {
+                hue = (r - g) * ic + 240.f;
+            }
+            float d = std::abs(hue - keyHue);  // both in [0, 360]
+            if (d > 180.f) d = 360.f - d;
+            hueDist = d * (1.f / 180.f);
+        }
+        const float sat = std::min(1.f, chroma / std::max(mx, 0.2f));
+        const float a1 = 2.f * hueDist, a2 = 0.5f * (1.f - sat);
+        const float dist = std::sqrt(a1 * a1 + a2 * a2);
+        const float alpha = smoothstep(tol, softEnd, dist);
+
+        if (fspill > 0.f && chroma > 1e-6f) {
+            const float y = wr * r + wg * g + wb * b;
+            float cb = (b - y) * (1.f / 1.8556f), cr = (r - y) * (1.f / 1.5748f);
+            const float proj = cb * fux + cr * fuy;
+            if (proj > 0.f) {
+                cb -= fspill * proj * fux;
+                cr -= fspill * proj * fuy;
+                const float nr = y + 1.5748f * cr, nb = y + 1.8556f * cb;
+                const float ng = (y - wr * nr - wb * nb) / wg;
+                px[0] = toByte(nr * 255.f);
+                px[1] = toByte(ng * 255.f);
+                px[2] = toByte(nb * 255.f);
+            }
+        }
+        const float oldA = hadAlpha ? px[3] : 255.f;
+        px[3] = toByte(alpha * oldA);
+    }
+    img.hasAlpha = true;
+}
+
+// ---- Crop / flip -------------------------------------------------------------------
+void applyCrop(Image& img, const Params& p) {
+    const double l = p("left"), r = p("right"), t = p("top"), b = p("bottom");
+    if (l == 0 && r == 0 && t == 0 && b == 0) return;
+    const int w = img.width, h = img.height;
+    const int x0 = static_cast<int>(std::lround(l * w)), x1 = w - static_cast<int>(std::lround(r * w));
+    const int y0 = static_cast<int>(std::lround(t * h)), y1 = h - static_cast<int>(std::lround(b * h));
+    for (int y = 0; y < h; ++y) {
+        uint8_t* row = img.row(y);
+        if (y < y0 || y >= y1 || x0 >= x1) {
+            std::memset(row, 0, size_t(w) * 4);
+            continue;
+        }
+        if (x0 > 0) std::memset(row, 0, size_t(x0) * 4);
+        if (x1 < w) std::memset(row + size_t(x1) * 4, 0, size_t(w - x1) * 4);
+    }
+    img.hasAlpha = true;
+}
+
+void applyFlip(Image& img, const Params& p) {
+    const bool hz = p("horizontal") >= 0.5, vt = p("vertical") >= 0.5;
+    const int w = img.width, h = img.height;
+    if (hz) {
+        for (int y = 0; y < h; ++y) {
+            uint32_t* row = reinterpret_cast<uint32_t*>(img.row(y));
+            std::reverse(row, row + w);
+        }
+    }
+    if (vt) {
+        std::vector<uint8_t> tmp(size_t(w) * 4);
+        for (int y = 0; y < h / 2; ++y) {
+            uint8_t* a = img.row(y);
+            uint8_t* b = img.row(h - 1 - y);
+            std::memcpy(tmp.data(), a, tmp.size());
+            std::memcpy(a, b, tmp.size());
+            std::memcpy(b, tmp.data(), tmp.size());
+        }
+    }
+}
+
+// ---- Stylize -----------------------------------------------------------------------
+// Radial darkening; r is the elliptical distance from the centre normalised so the
+// corners are at 1. Darkening starts at 0.9*size and is complete 0.6 further out.
+void applyVignette(Image& img, const Params& p) {
+    const double amount = p("amount"), size = p("size");
+    if (amount <= 0.0) return;
+    const int w = img.width, h = img.height;
+    const float start = static_cast<float>(0.9 * size), end = start + 0.6f;
+    std::vector<float> dx2(static_cast<size_t>(w));
+    for (int x = 0; x < w; ++x) {
+        const float d = ((x + 0.5f) - w * 0.5f) / (w * 0.5f);
+        dx2[size_t(x)] = d * d * 0.5f;
+    }
+    const float amt = static_cast<float>(amount);
+    for (int y = 0; y < h; ++y) {
+        const float dy = ((y + 0.5f) - h * 0.5f) / (h * 0.5f);
+        const float dy2 = dy * dy * 0.5f;
+        uint8_t* row = img.row(y);
+        for (int x = 0; x < w; ++x) {
+            const float r = std::sqrt(dx2[size_t(x)] + dy2);
+            const float gain = 1.f - amt * smoothstep(start, end, r);
+            if (gain >= 1.f) continue;
+            uint8_t* q = row + size_t(x) * 4;
+            q[0] = toByte(q[0] * gain);
+            q[1] = toByte(q[1] * gain);
+            q[2] = toByte(q[2] * gain);
+        }
+    }
+}
+
+void applyBlackWhite(Image& img, const Params& p) {
+    const double amount = p("amount");
+    if (amount <= 0.0) return;
+    std::array<float, 256> wr{}, wg{}, wb{};
+    for (size_t i = 0; i < 256; ++i) {
+        wr[i] = static_cast<float>(kLumaR * double(i));
+        wg[i] = static_cast<float>(kLumaG * double(i));
+        wb[i] = static_cast<float>(kLumaB * double(i));
+    }
+    const float k = static_cast<float>(amount);
+    uint8_t* px = img.pixels.data();
+    const size_t n = pixelCount(img);
+    for (size_t i = 0; i < n; ++i, px += 4) {
+        const float y = wr[px[0]] + wg[px[1]] + wb[px[2]];
+        if (k >= 1.f) {
+            px[0] = px[1] = px[2] = toByte(y);
+        } else {
+            for (int c = 0; c < 3; ++c) px[c] = toByte(px[c] + (y - px[c]) * k);
+        }
+    }
+}
+
+// ---- Scopes helpers ----------------------------------------------------------------
+constexpr uint8_t kScopeBg = 16;
+
+Image scopeCanvas(int w, int h) {
+    Image out(w, h);
+    for (size_t i = 0; i < out.pixels.size(); i += 4) {
+        out.pixels[i] = out.pixels[i + 1] = out.pixels[i + 2] = kScopeBg;
+        out.pixels[i + 3] = 255;
+    }
+    return out;
+}
+
+void addPixel(Image& img, int x, int y, int r, int g, int b) {
+    if (x < 0 || y < 0 || x >= img.width || y >= img.height) return;
+    uint8_t* q = img.row(y) + size_t(x) * 4;
+    q[0] = uint8_t(std::min(255, q[0] + r));
+    q[1] = uint8_t(std::min(255, q[1] + g));
+    q[2] = uint8_t(std::min(255, q[2] + b));
+}
+
+void hLine(Image& img, int y, int v) {
+    for (int x = 0; x < img.width; ++x) addPixel(img, x, y, v, v, v);
+}
+
+// Sampling step so that at most ~256k source pixels are visited.
+int sampleStep(const Image& src) {
+    const double n = double(src.width) * double(src.height);
+    return std::max(1, static_cast<int>(std::ceil(std::sqrt(n / 262144.0))));
+}
+
+// Turns accumulated counts (3 channels per output pixel) into additive colour.
+void resolveAccumulation(Image& out, const std::vector<float>& acc, float k, const float tint[3]) {
+    const size_t n = pixelCount(out);
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t c = 0; c < 3; ++c) {
+            const float cnt = acc[i * 3 + c];
+            if (cnt <= 0.f) continue;
+            const float v = (1.f - std::exp(-k * cnt)) * float(255 - kScopeBg) * tint[c];
+            const int add = static_cast<int>(v + 0.5f);
+            out.pixels[i * 4 + c] = uint8_t(std::min(255, out.pixels[i * 4 + c] + add));
+        }
+    }
+}
+
+Image histogramScope(const Image& src, int w, int h) {
+    Image out = scopeCanvas(w, h);
+    std::array<std::array<double, 256>, 3> bins{};
+    const int step = sampleStep(src);
+    for (int y = 0; y < src.height; y += step) {
+        const uint8_t* row = src.row(y);
+        for (int x = 0; x < src.width; x += step) {
+            const uint8_t* q = row + size_t(x) * 4;
+            bins[0][q[0]] += 1;
+            bins[1][q[1]] += 1;
+            bins[2][q[2]] += 1;
+        }
+    }
+    // Normalise to the tallest interior bin so clipped extremes do not flatten the rest.
+    double peak = 0, peakAll = 0;
+    for (size_t c = 0; c < 3; ++c)
+        for (size_t i = 0; i < 256; ++i) {
+            peakAll = std::max(peakAll, bins[c][i]);
+            if (i > 0 && i < 255) peak = std::max(peak, bins[c][i]);
+        }
+    if (peak <= 0) peak = peakAll;
+    if (peak <= 0) return out;
+    const int lit = 200;
+    for (int x = 0; x < w; ++x) {
+        const size_t bin = std::min<size_t>(255, size_t(x) * 256 / size_t(w));
+        for (int c = 0; c < 3; ++c) {
+            const double frac = std::min(1.0, bins[size_t(c)][bin] / peak);
+            const int barH = static_cast<int>(std::lround(frac * h));
+            for (int y = h - barH; y < h; ++y)
+                addPixel(out, x, y, c == 0 ? lit : 0, c == 1 ? lit : 0, c == 2 ? lit : 0);
+        }
+    }
+    return out;
+}
+
+// Waveform (single luma trace) or RGB parade (three channel traces side by side).
+Image waveformScope(const Image& src, int w, int h, bool parade) {
+    Image out = scopeCanvas(w, h);
+    for (int i = 0; i <= 4; ++i) hLine(out, static_cast<int>(std::lround((h - 1) * (1.0 - i / 4.0))), 24);
+    const int panels = parade ? 3 : 1;
+    const int pw = std::max(1, w / panels);
+    std::vector<float> acc(pixelCount(out) * 3, 0.f);
+    const int step = sampleStep(src);
+    double samples = 0;
+    for (int y = 0; y < src.height; y += step) {
+        const uint8_t* row = src.row(y);
+        for (int x = 0; x < src.width; x += step) {
+            const uint8_t* q = row + size_t(x) * 4;
+            const int col = static_cast<int>(int64_t(x) * pw / src.width);
+            samples += 1;
+            if (!parade) {
+                const double yv = (kLumaR * q[0] + kLumaG * q[1] + kLumaB * q[2]) / 255.0;
+                const int oy = (h - 1) - static_cast<int>(std::lround(yv * (h - 1)));
+                const size_t o = (size_t(oy) * size_t(w) + size_t(col)) * 3;
+                acc[o] += 1;
+                acc[o + 1] += 1;
+                acc[o + 2] += 1;
+            } else {
+                for (int c = 0; c < 3; ++c) {
+                    const int ox = c * pw + col;
+                    if (ox >= w) continue;
+                    const int oy = (h - 1) - (q[c] * (h - 1) + 127) / 255;
+                    acc[(size_t(oy) * size_t(w) + size_t(ox)) * 3 + size_t(c)] += 1;
+                }
+            }
+        }
+    }
+    const double perColumn = std::max(1.0, samples / pw);
+    const float k = static_cast<float>(0.25 * h / perColumn);
+    const float tintLuma[3] = {0.75f, 1.f, 0.75f};
+    const float tintRgb[3] = {1.f, 1.f, 1.f};
+    resolveAccumulation(out, acc, k, parade ? tintRgb : tintLuma);
+    return out;
+}
+
+Image vectorscope(const Image& src, int w, int h) {
+    Image out = scopeCanvas(w, h);
+    const double S = std::min(w, h);
+    const double cx = (w - 1) * 0.5, cy = (h - 1) * 0.5;
+    const double R = 0.45 * S;  // radius of the graticule circle = chroma magnitude 0.5
+    // Graticule: circle, cross-hair and 75 % primary/secondary targets.
+    const int circleSteps = std::max(64, static_cast<int>(R * 8));
+    for (int i = 0; i < circleSteps; ++i) {
+        const double a = 2.0 * 3.14159265358979323846 * i / circleSteps;
+        addPixel(out, static_cast<int>(std::lround(cx + R * std::cos(a))),
+                 static_cast<int>(std::lround(cy + R * std::sin(a))), 60, 60, 60);
+    }
+    for (int i = static_cast<int>(cx - R); i <= static_cast<int>(cx + R); ++i)
+        addPixel(out, i, static_cast<int>(std::lround(cy)), 20, 20, 20);
+    for (int i = static_cast<int>(cy - R); i <= static_cast<int>(cy + R); ++i)
+        if (i != static_cast<int>(std::lround(cy))) addPixel(out, static_cast<int>(std::lround(cx)), i, 20, 20, 20);
+    const double targets[6][3] = {{.75, 0, 0}, {.75, .75, 0}, {0, .75, 0}, {0, .75, .75}, {0, 0, .75}, {.75, 0, .75}};
+    for (const auto& t : targets) {
+        const double y = kLumaR * t[0] + kLumaG * t[1] + kLumaB * t[2];
+        const double cb = (t[2] - y) / 1.8556, cr = (t[0] - y) / 1.5748;
+        const int tx = static_cast<int>(std::lround(cx + cb * 2.0 * R));
+        const int ty = static_cast<int>(std::lround(cy - cr * 2.0 * R));
+        const int r8 = static_cast<int>(t[0] * 120), g8 = static_cast<int>(t[1] * 120), b8 = static_cast<int>(t[2] * 120);
+        for (int d = -3; d <= 3; ++d) {
+            addPixel(out, tx + d, ty - 3, r8, g8, b8);
+            addPixel(out, tx + d, ty + 3, r8, g8, b8);
+            if (d > -3 && d < 3) {
+                addPixel(out, tx - 3, ty + d, r8, g8, b8);
+                addPixel(out, tx + 3, ty + d, r8, g8, b8);
+            }
+        }
+    }
+
+    std::vector<float> acc(pixelCount(out) * 3, 0.f);
+    const int step = sampleStep(src);
+    double samples = 0;
+    for (int y = 0; y < src.height; y += step) {
+        const uint8_t* row = src.row(y);
+        for (int x = 0; x < src.width; x += step) {
+            const uint8_t* q = row + size_t(x) * 4;
+            const double r = q[0] / 255.0, g = q[1] / 255.0, b = q[2] / 255.0;
+            const double yy = kLumaR * r + kLumaG * g + kLumaB * b;
+            const double cb = (b - yy) / 1.8556, cr = (r - yy) / 1.5748;
+            const int ox = static_cast<int>(std::lround(cx + cb * 2.0 * R));
+            const int oy = static_cast<int>(std::lround(cy - cr * 2.0 * R));
+            samples += 1;
+            if (ox < 0 || oy < 0 || ox >= w || oy >= h) continue;
+            const size_t o = (size_t(oy) * size_t(w) + size_t(ox)) * 3;
+            acc[o] += 1;
+            acc[o + 1] += 1;
+            acc[o + 2] += 1;
+        }
+    }
+    const double discArea = std::max(1.0, 3.14159265358979323846 * R * R);
+    const double avg = std::max(1e-6, samples / discArea);
+    const float tint[3] = {0.75f, 1.f, 0.75f};
+    resolveAccumulation(out, acc, static_cast<float>(0.5 / avg), tint);
+    return out;
+}
+
+// ---- .cube parsing helpers -----------------------------------------------------------
+std::string trim(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
+
+std::vector<std::string> splitWs(const std::string& s) {
+    std::vector<std::string> out;
+    std::istringstream is(s);
+    std::string tok;
+    while (is >> tok) out.push_back(tok);
+    return out;
+}
+
+bool parseFloat(const std::string& tok, float& v) {
+    const char* b = tok.data();
+    const char* e = b + tok.size();
+    if (b != e && *b == '+') ++b;  // from_chars does not accept a leading '+'
+    auto res = std::from_chars(b, e, v);
+    return res.ec == std::errc() && res.ptr == e && std::isfinite(v);
+}
+
+}  // namespace
+
+// =====================================================================================
+// Public API
+// =====================================================================================
+
+const std::vector<EffectSpec>& videoEffects() { return registry(); }
+
+const EffectSpec* findEffect(const std::string& type) {
+    for (const auto& s : registry())
+        if (s.type == type) return &s;
+    return nullptr;
+}
+
+Effect makeEffect(const std::string& type) {
+    Effect e;
+    e.type = type;
+    if (const EffectSpec* s = findEffect(type)) {
+        for (const auto& p : s->params) e.params[p.name].value = p.def;
+    }
+    return e;
+}
+
+void applyEffect(const Effect& e, Image& img, Ticks t) {
+    if (!e.enabled || img.empty()) return;
+    if (img.pixels.size() < pixelCount(img) * 4) return;
+    const EffectSpec* spec = findEffect(e.type);
+    if (!spec) return;
+    const Params p(e, *spec, t);
+    const std::string& ty = e.type;
+    if (ty == "color") applyColor(img, p);
+    else if (ty == "color-wheels") applyColorWheels(img, p);
+    else if (ty == "lut") applyLut(img, e, p);
+    else if (ty == "blur") applyBlur(img, p);
+    else if (ty == "sharpen") applySharpen(img, p);
+    else if (ty == "chroma-key") applyChromaKey(img, p);
+    else if (ty == "crop") applyCrop(img, p);
+    else if (ty == "flip") applyFlip(img, p);
+    else if (ty == "vignette") applyVignette(img, p);
+    else if (ty == "black-white") applyBlackWhite(img, p);
+}
+
+void applyEffects(const std::vector<Effect>& effects, Image& img, Ticks t) {
+    for (const auto& e : effects) applyEffect(e, img, t);
+}
+
+Image renderScope(const Image& src, ScopeType type, int w, int h) {
+    if (w <= 0 || h <= 0) return Image();
+    if (src.empty() || src.pixels.size() < pixelCount(src) * 4) return scopeCanvas(w, h);
+    switch (type) {
+        case ScopeType::Histogram: return histogramScope(src, w, h);
+        case ScopeType::Waveform: return waveformScope(src, w, h, false);
+        case ScopeType::RGBParade: return waveformScope(src, w, h, true);
+        case ScopeType::Vectorscope: return vectorscope(src, w, h);
+    }
+    return scopeCanvas(w, h);
+}
+
+bool loadCubeLut(const std::string& utf8Path, Lut3D& out, std::string* error) {
+    auto fail = [&](const std::string& msg) {
+        if (error) *error = utf8Path + ": " + msg;
+        return false;
+    };
+    std::ifstream in(utf8ToPath(utf8Path), std::ios::binary);
+    if (!in) return fail("cannot open LUT file");
+
+    Lut3D lut;
+    std::vector<float> data;
+    std::string line;
+    int lineNo = 0;
+    while (std::getline(in, line)) {
+        ++lineNo;
+        if (lineNo == 1 && line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+            static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF)
+            line.erase(0, 3);  // UTF-8 BOM
+        if (const size_t hash = line.find('#'); hash != std::string::npos) line.erase(hash);
+        line = trim(line);
+        if (line.empty()) continue;
+        const std::string where = "line " + std::to_string(lineNo) + ": ";
+        const unsigned char first = static_cast<unsigned char>(line[0]);
+        if (std::isalpha(first) || first == '_') {
+            const auto toks = splitWs(line);
+            const std::string& kw = toks[0];
+            if (kw == "TITLE") continue;
+            if (kw == "LUT_1D_SIZE") return fail(where + "1D LUTs (LUT_1D_SIZE) are not supported");
+            if (kw == "LUT_3D_SIZE") {
+                if (!data.empty()) return fail(where + "LUT_3D_SIZE after table data");
+                if (toks.size() != 2) return fail(where + "LUT_3D_SIZE expects one integer");
+                int n = 0;
+                auto res = std::from_chars(toks[1].data(), toks[1].data() + toks[1].size(), n);
+                if (res.ec != std::errc() || res.ptr != toks[1].data() + toks[1].size())
+                    return fail(where + "invalid LUT_3D_SIZE '" + toks[1] + "'");
+                if (n < 2 || n > 256) return fail(where + "LUT_3D_SIZE must be between 2 and 256");
+                lut.size = n;
+                continue;
+            }
+            if (kw == "DOMAIN_MIN" || kw == "DOMAIN_MAX") {
+                if (toks.size() != 4) return fail(where + kw + " expects three numbers");
+                float* dst = kw == "DOMAIN_MIN" ? lut.domainMin : lut.domainMax;
+                for (size_t i = 0; i < 3; ++i)
+                    if (!parseFloat(toks[i + 1], dst[i])) return fail(where + "invalid number '" + toks[i + 1] + "'");
+                continue;
+            }
+            if (kw == "LUT_3D_INPUT_RANGE") {  // Resolve extension: min max for all channels
+                float lo = 0, hi = 1;
+                if (toks.size() != 3 || !parseFloat(toks[1], lo) || !parseFloat(toks[2], hi))
+                    return fail(where + "LUT_3D_INPUT_RANGE expects two numbers");
+                for (int i = 0; i < 3; ++i) {
+                    lut.domainMin[i] = lo;
+                    lut.domainMax[i] = hi;
+                }
+                continue;
+            }
+            continue;  // other keywords (e.g. LUT_IN_VIDEO_RANGE) are ignored
+        }
+        // Data line: exactly three numbers.
+        if (lut.size == 0) return fail(where + "table data before LUT_3D_SIZE");
+        const auto toks = splitWs(line);
+        if (toks.size() != 3) return fail(where + "expected 3 numbers, found " + std::to_string(toks.size()));
+        for (const auto& tok : toks) {
+            float v = 0;
+            if (!parseFloat(tok, v)) return fail(where + "invalid number '" + tok + "'");
+            data.push_back(v);
+        }
+    }
+    if (lut.size == 0) return fail("missing LUT_3D_SIZE");
+    const size_t expected = size_t(lut.size) * size_t(lut.size) * size_t(lut.size);
+    if (data.size() / 3 != expected)
+        return fail("expected " + std::to_string(expected) + " table entries for LUT_3D_SIZE " +
+                    std::to_string(lut.size) + ", found " + std::to_string(data.size() / 3));
+    for (int i = 0; i < 3; ++i)
+        if (!(lut.domainMax[i] > lut.domainMin[i])) return fail("DOMAIN_MAX must be greater than DOMAIN_MIN");
+    lut.rgb = std::move(data);
+    out = std::move(lut);
+    if (error) error->clear();
+    return true;
+}
+
+}  // namespace vela

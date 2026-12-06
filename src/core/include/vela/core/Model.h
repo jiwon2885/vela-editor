@@ -52,7 +52,64 @@ struct Asset {
     TimeRange marked{0, 0};    // browser In/Out in source time (duration 0 = whole clip)
 };
 
-enum class ClipKind { Media, Gap, Storyline };
+enum class ClipKind { Media, Gap, Storyline, Title };
+
+// ---- Animation --------------------------------------------------------------------
+// Keyframe times are in the clip's *local* time (the same base as Clip::start), so
+// trimming a clip never moves its animation relative to the picture.
+enum class Interp { Linear, Hold, Ease };
+struct Keyframe {
+    Ticks t = 0;
+    double v = 0;
+    Interp interp = Interp::Linear;  // interpolation towards the NEXT keyframe
+    bool operator==(const Keyframe&) const = default;
+};
+// Value of a keyframed parameter at local time t; `base` when there are no keyframes.
+double evalKeyframes(const std::vector<Keyframe>& keys, Ticks t, double base);
+
+// Animatable clip properties (keys of ClipSettings::keyframes).
+namespace prop {
+inline constexpr const char* kOpacity = "opacity";
+inline constexpr const char* kScale = "scale";
+inline constexpr const char* kPositionX = "positionX";
+inline constexpr const char* kPositionY = "positionY";
+inline constexpr const char* kRotation = "rotation";
+inline constexpr const char* kVolumeDb = "volumeDb";
+}  // namespace prop
+
+// A video/audio effect instance: `type` names a registered effect (see media/Effects.h);
+// parameters are animatable scalars.
+struct EffectParam {
+    double value = 0;
+    std::vector<Keyframe> keys;
+    double at(Ticks t) const { return evalKeyframes(keys, t, value); }
+    bool operator==(const EffectParam&) const = default;
+};
+struct Effect {
+    std::string type;
+    bool enabled = true;
+    std::map<std::string, EffectParam> params;
+    std::string data;  // non-numeric payload (e.g. LUT file path)
+    double param(const std::string& name, Ticks t, double fallback) const {
+        auto it = params.find(name);
+        return it == params.end() ? fallback : it->second.at(t);
+    }
+    bool operator==(const Effect&) const = default;
+};
+
+struct TitleSettings {
+    std::string text = "Title";
+    std::string font = "";       // family; empty = default sans-serif
+    double size = 0.08;          // font size relative to frame height
+    uint32_t color = 0xFFFFFFFF; // ARGB
+    double outline = 0;          // outline width relative to font size (0..0.3)
+    uint32_t outlineColor = 0xFF000000;
+    bool shadow = true;
+    bool bold = true;
+    int align = 1;               // 0 left, 1 centre, 2 right
+    double x = 0.0, y = -0.35;   // anchor in normalised frame units (centre = 0,0; +y up)
+    bool operator==(const TitleSettings&) const = default;
+};
 
 struct ClipSettings {
     bool enabled = true;
@@ -65,6 +122,15 @@ struct ClipSettings {
     double positionX = 0.0;
     double positionY = 0.0;
     double rotationDeg = 0.0;
+    // Audio fades at the clip edges (equal-power), in ticks.
+    Ticks fadeIn = 0;
+    Ticks fadeOut = 0;
+    // Keyframes for the properties above (prop::k*); absent = constant value.
+    std::map<std::string, std::vector<Keyframe>> keyframes;
+    double animated(const char* name, double base, Ticks localT) const {
+        auto it = keyframes.find(name);
+        return it == keyframes.end() ? base : evalKeyframes(it->second, localT, base);
+    }
     bool operator==(const ClipSettings&) const = default;
 };
 
@@ -80,12 +146,36 @@ struct Clip {
     Ticks duration = 0;
 
     ClipSettings settings;
+    std::vector<Effect> effects;   // applied in order (video effects; audio effects later)
+    TitleSettings title;           // ClipKind::Title only
+    // Transition on the edit point AFTER this clip (to the next clip in its storyline),
+    // centred on the cut; uses handle media from both clips. 0 = cut.
+    Ticks transitionOut = 0;
+    std::string transitionType = "cross-dissolve";
+    // Retiming: media time = mediaAnchor + (local - retimeAnchor) * speed.
+    // speed 1 = normal, 1/2 = 50 %, 0 = freeze frame, negative = reverse.
+    // Identity (no retime) is speed 1 with mediaAnchor == retimeAnchor.
+    Rational speed{1, 1};
+    Ticks retimeAnchor = 0;
+    Ticks mediaAnchor = 0;
     std::vector<Clip> anchored;  // connected clips/storylines (lane != 0)
     std::vector<Clip> spine;     // ClipKind::Storyline only: magnetic items (lane 0)
 
     bool isGap() const { return kind == ClipKind::Gap; }
     bool isStoryline() const { return kind == ClipKind::Storyline; }
+    bool isTitle() const { return kind == ClipKind::Title; }
+    bool isRetimed() const { return speed.num != speed.den || mediaAnchor != retimeAnchor; }
     Ticks end() const { return start + duration; }  // local end
+    // Source media time shown at local time t (honours speed/reverse/freeze).
+    Ticks mediaTime(Ticks local) const {
+        if (speed.num == speed.den) return mediaAnchor + (local - retimeAnchor);
+        return mediaAnchor + mulDivRound(local - retimeAnchor, speed.num, speed.den);
+    }
+    // Media range consumed by local range [start, end) (min/max over the mapping).
+    TimeRange mediaSpan() const {
+        Ticks a = mediaTime(start), b = mediaTime(end());
+        return a <= b ? TimeRange{a, b - a} : TimeRange{b, a - b};
+    }
     bool operator==(const Clip&) const = default;
 };
 
@@ -115,7 +205,7 @@ struct Sequence {
 };
 
 struct Project {
-    static constexpr int kFormatVersion = 1;
+    static constexpr int kFormatVersion = 2;  // 2: effects, keyframes, titles, transitions, retime
     std::string name = "Untitled Project";
     std::map<ObjectId, Asset> assets;
     std::vector<Sequence> sequences;

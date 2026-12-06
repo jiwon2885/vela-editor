@@ -105,6 +105,16 @@ public:
     EditResult overwriteToPrimary(ObjectId connectedId);
     // Splits a clip's audio into its own connected clip below (enables J/L split edits).
     EditResult detachAudio(ObjectId id);
+
+    // ---- retiming, transitions, effects, titles (Phase 2) -------------------------
+    // Constant speed (1 = 100 %, 1/2 = 50 %, 0 = freeze, -1 = reverse). Keeps the clip's
+    // media range; the timeline duration scales (ripple).
+    EditResult setSpeed(ObjectId id, Rational speed);
+    // Transition of duration d on the edit after `leftId` (0 removes it). Needs handles.
+    EditResult setTransition(ObjectId leftId, Ticks d, const std::string& type = "cross-dissolve");
+    EditResult setEffects(ObjectId id, std::vector<Effect> effects);
+    EditResult setTitle(ObjectId id, const TitleSettings& t);
+    Clip makeTitle(const std::string& text, Ticks duration);
     EditResult duplicateAfter(ObjectId id);              // copy placed right after original
 
     // ---- markers ---------------------------------------------------------------
@@ -133,6 +143,7 @@ private:
     void attachAt(Clip child, Ticks t, bool avoidCollisions);
     int freeLane(Ticks absStart, Ticks dur, int desiredLane, ObjectId ignoreId) const;
     MediaLimits limitsOf(const Clip& c) const;
+    bool fitsMedia(const Clip& c) const;  // media span (incl. retiming) within the source
     void collectAbsolute(const Clip& c, Ticks absStart, std::vector<std::pair<Clip, Ticks>>& out) const;
 
     Sequence& seq_;

@@ -32,6 +32,7 @@ find_package(FFMPEG REQUIRED)  # vcpkg-provided FindFFMPEG wrapper (LGPL build, 
 
 add_subdirectory(src/core)
 add_subdirectory(src/media)
+add_subdirectory(src/qtext)
 add_subdirectory(src/cli)
 
 if(VELA_BUILD_APP)

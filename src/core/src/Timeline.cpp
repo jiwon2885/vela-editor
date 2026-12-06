@@ -176,6 +176,7 @@ std::pair<Clip, Clip> Timeline::splitClip(const Clip& c, Ticks localT) {
     right.anchored.clear();
     right.id = nextId_++;
     left.duration = localT - c.start;
+    left.transitionOut = 0;  // the outgoing transition stays on the last piece
     right.start = localT;
     right.duration = c.end() - localT;
     for (const auto& a : c.anchored) {
@@ -503,7 +504,11 @@ EditResult Timeline::rippleTrimStart(ObjectId id, Ticks delta) {
     Ticks ns = c.start + delta;
     Ticks nd = c.duration - delta;
     if (nd < frameDuration()) return EditResult::fail("Clip would become shorter than one frame");
-    if (ns < lim.minStart) return EditResult::fail("Reached the start of the media");
+    Clip probe = c;
+    probe.start = ns;
+    probe.duration = nd;
+    if (!fitsMedia(probe)) return EditResult::fail("Reached the start of the media");
+    (void)lim;
     c.start = ns;
     c.duration = nd;
     if (!loc->inSpine) c.offset += delta;  // connected clip: its first frame moves in time
@@ -520,7 +525,10 @@ EditResult Timeline::rippleTrimEnd(ObjectId id, Ticks delta) {
     auto lim = limitsOf(c);
     Ticks nd = c.duration + delta;
     if (nd < frameDuration()) return EditResult::fail("Clip would become shorter than one frame");
-    if (c.start + nd > lim.maxEnd) return EditResult::fail("Reached the end of the media");
+    Clip probe = c;
+    probe.duration = nd;
+    if (!fitsMedia(probe)) return EditResult::fail("Reached the end of the media");
+    (void)lim;
     c.duration = nd;
     normalizePrimary();
     return {};
@@ -536,11 +544,14 @@ EditResult Timeline::roll(ObjectId leftId, Ticks delta) {
     Clip& r = v[loc->index + 1];
     if (l.duration + delta < frameDuration() || r.duration - delta < frameDuration())
         return EditResult::fail("Clip would become shorter than one frame");
-    if (l.end() + delta > limitsOf(l).maxEnd) return EditResult::fail("Reached the end of the outgoing media");
-    if (r.start + delta < limitsOf(r).minStart) return EditResult::fail("Reached the start of the incoming media");
-    l.duration += delta;
-    r.start += delta;
-    r.duration -= delta;
+    Clip pl = l, pr = r;
+    pl.duration += delta;
+    pr.start += delta;
+    pr.duration -= delta;
+    if (!fitsMedia(pl)) return EditResult::fail("Reached the end of the outgoing media");
+    if (!fitsMedia(pr)) return EditResult::fail("Reached the start of the incoming media");
+    l = std::move(pl);
+    r = std::move(pr);
     return {};
 }
 
@@ -550,12 +561,14 @@ EditResult Timeline::slip(ObjectId id, Ticks delta) {
     if (!loc) return EditResult::fail("Clip not found");
     Clip& c = (*loc->container)[loc->index];
     if (c.kind != ClipKind::Media) return EditResult::fail("Only media clips can be slipped");
-    auto lim = limitsOf(c);
-    if (c.start + delta < lim.minStart || c.end() + delta > lim.maxEnd)
-        return EditResult::fail("Not enough media to slip");
     // Position and duration are unchanged. Clips connected to this one are pinned to its
     // media frames (FCPXML model), so their offsets stay and they follow the slipped media.
-    c.start += delta;
+    // Retimed clips slip by moving the media anchor (the local time base stays put).
+    Clip probe = c;
+    if (c.isRetimed()) probe.mediaAnchor += delta;
+    else probe.start += delta;
+    if (!fitsMedia(probe)) return EditResult::fail("Not enough media to slip");
+    c = std::move(probe);
     return {};
 }
 
@@ -569,11 +582,14 @@ EditResult Timeline::slide(ObjectId id, Ticks delta) {
     Clip& r = v[loc->index + 1];
     if (l.duration + delta < frameDuration() || r.duration - delta < frameDuration())
         return EditResult::fail("Neighbouring clip would become shorter than one frame");
-    if (l.end() + delta > limitsOf(l).maxEnd) return EditResult::fail("Not enough media in the previous clip");
-    if (r.start + delta < limitsOf(r).minStart) return EditResult::fail("Not enough media in the next clip");
-    l.duration += delta;
-    r.start += delta;
-    r.duration -= delta;
+    Clip pl = l, pr = r;
+    pl.duration += delta;
+    pr.start += delta;
+    pr.duration -= delta;
+    if (!fitsMedia(pl)) return EditResult::fail("Not enough media in the previous clip");
+    if (!fitsMedia(pr)) return EditResult::fail("Not enough media in the next clip");
+    l = std::move(pl);
+    r = std::move(pr);
     return {};
 }
 
@@ -744,6 +760,90 @@ EditResult Timeline::detachAudio(ObjectId id) {
     return {};
 }
 
+bool Timeline::fitsMedia(const Clip& c) const {
+    if (c.kind != ClipKind::Media) return true;
+    auto lim = limitsOf(c);
+    TimeRange m = c.mediaSpan();
+    return m.start >= lim.minStart && m.end() <= lim.maxEnd;
+}
+
+EditResult Timeline::setSpeed(ObjectId id, Rational speed) {
+    auto loc = locate(id);
+    if (!loc) return EditResult::fail("Clip not found");
+    Clip& c = (*loc->container)[loc->index];
+    if (c.kind != ClipKind::Media) return EditResult::fail("Only media clips can be retimed");
+    speed = speed.reduced();
+    if (std::abs(speed.toDouble()) > 20.0) return EditResult::fail("Speed is limited to 2000 %");
+    const TimeRange media = c.mediaSpan();
+    const bool wasFrozen = c.speed.num == 0;
+    Clip probe = c;
+    probe.speed = speed;
+    probe.retimeAnchor = c.start;
+    if (speed.num == 0) {
+        probe.mediaAnchor = c.mediaTime(c.start);  // hold the current first frame
+    } else {
+        // Keep the same media range: duration scales by |old speed| / |new speed|.
+        Ticks span = wasFrozen ? c.duration : media.duration;
+        Ticks newDur = mulDivRound(span, std::abs(speed.den), std::abs(speed.num));
+        probe.duration = std::max(frameDuration(), seq_.format.frameRate.roundToFrame(newDur));
+        probe.mediaAnchor = speed.num > 0 ? media.start : media.end();
+    }
+    if (!fitsMedia(probe)) return EditResult::fail("Not enough media for this speed");
+    c = std::move(probe);
+    normalizePrimary();
+    return {};
+}
+
+EditResult Timeline::setTransition(ObjectId leftId, Ticks d, const std::string& type) {
+    d = seq_.format.frameRate.roundToFrame(d);
+    auto loc = locate(leftId);
+    if (!loc || !loc->inSpine) return EditResult::fail("Transitions go on edit points in a storyline");
+    auto& v = *loc->container;
+    if (loc->index + 1 >= v.size()) return EditResult::fail("No clip after this edit point");
+    Clip& l = v[loc->index];
+    const Clip& r = v[loc->index + 1];
+    if (d <= 0) {
+        l.transitionOut = 0;
+        return {};
+    }
+    if (d > std::min(l.duration, r.duration)) return EditResult::fail("Transition is longer than the clips");
+    // Centred on the cut: half the duration comes from media beyond each edit (handles).
+    const Ticks half = d / 2;
+    Clip pl = l, pr = r;
+    pl.duration += half;
+    pr.start -= d - half;
+    pr.duration += d - half;
+    if (!fitsMedia(pl) || !fitsMedia(pr)) return EditResult::fail("Not enough media handles for this transition");
+    l.transitionOut = d;
+    l.transitionType = type;
+    return {};
+}
+
+EditResult Timeline::setEffects(ObjectId id, std::vector<Effect> effects) {
+    Clip* c = clipById(id);
+    if (!c || c->isGap() || c->isStoryline()) return EditResult::fail("Select a clip");
+    c->effects = std::move(effects);
+    return {};
+}
+
+EditResult Timeline::setTitle(ObjectId id, const TitleSettings& t) {
+    Clip* c = clipById(id);
+    if (!c || !c->isTitle()) return EditResult::fail("Not a title");
+    c->title = t;
+    c->name = t.text.substr(0, 40);
+    return {};
+}
+
+Clip Timeline::makeTitle(const std::string& text, Ticks duration) {
+    Clip c;
+    c.id = nextId_++;
+    c.kind = ClipKind::Title;
+    c.title.text = text;
+    c.name = text;
+    c.duration = std::max(frameDuration(), seq_.format.frameRate.roundToFrame(duration));
+    return c;
+}
+
 EditResult Timeline::duplicateAfter(ObjectId id) {
     auto placed = find(id);
     auto loc = locate(id);
@@ -796,11 +896,7 @@ std::string Timeline::validate() const {
             if (!spine && c.lane == 0) err += "connected clip without lane " + std::to_string(c.id) + "; ";
             if (c.isStoryline() && c.duration != storylineDuration(c))
                 err += "storyline duration mismatch " + std::to_string(c.id) + "; ";
-            if (c.kind == ClipKind::Media) {
-                auto lim = limitsOf(c);
-                if (c.start < lim.minStart || c.end() > lim.maxEnd)
-                    err += "clip exceeds media " + std::to_string(c.id) + "; ";
-            }
+            if (c.kind == ClipKind::Media && !fitsMedia(c)) err += "clip exceeds media " + std::to_string(c.id) + "; ";
             walk(c.anchored, false);
             walk(c.spine, true);
         }

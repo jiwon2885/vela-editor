@@ -124,6 +124,38 @@ ExportDialog::ExportDialog(SnapshotPtr snapshot, QString defaultPath, QWidget* p
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     connect(browseBtn, &QPushButton::clicked, this, &ExportDialog::browse);
     connect(codec_, &QComboBox::currentIndexChanged, this, &ExportDialog::updateCodecState);
+
+    // Presets set the fields below; any field can still be changed afterwards.
+    struct Preset {
+        QString name;
+        VideoCodec codec;
+        QSize size;  // (0,0) = sequence size
+        int mbps;    // 0 = automatic
+        int audio;   // AAC bitrate, 0 = no audio
+    };
+    static const std::vector<Preset> presets = {
+        {tr("Web 1080p (H.264)"), VideoCodec::H264, QSize(1920, 1080), 12, 192000},
+        {tr("Web 720p (H.264)"), VideoCodec::H264, QSize(1280, 720), 6, 192000},
+        {tr("High quality 4K (HEVC)"), VideoCodec::HEVC, QSize(3840, 2160), 40, 320000},
+        {tr("Master (ProRes 422 HQ)"), VideoCodec::ProRes422HQ, QSize(0, 0), 0, 320000},
+        {tr("Sequence settings (H.264)"), VideoCodec::H264, QSize(0, 0), 0, 192000},
+    };
+    auto* preset = new QComboBox;
+    preset->addItem(tr("Custom"));
+    for (const auto& p : presets) preset->addItem(p.name);
+    form->insertRow(0, tr("Preset"), preset);
+    connect(preset, &QComboBox::currentIndexChanged, this, [this, preset](int i) {
+        if (i <= 0) return;
+        const Preset& p = presets[size_t(i - 1)];
+        int ci = codec_->findData(int(p.codec));
+        if (ci >= 0 && !codec_->itemText(ci).endsWith(tr(" — unavailable"))) codec_->setCurrentIndex(ci);
+        int si = size_->findData(p.size);
+        size_->setCurrentIndex(si >= 0 ? si : 0);  // same as sequence size => "Sequence"
+        bitrate_->setValue(p.mbps);
+        int ai = audio_->findData(p.audio);
+        if (ai >= 0) audio_->setCurrentIndex(ai);
+        preset->setToolTip(codec_->itemText(codec_->currentIndex()));
+    });
     updateCodecState();
 }
 

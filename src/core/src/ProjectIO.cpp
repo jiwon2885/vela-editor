@@ -41,6 +41,7 @@ const char* kindName(ClipKind k) {
         case ClipKind::Media: return "media";
         case ClipKind::Gap: return "gap";
         case ClipKind::Storyline: return "storyline";
+        case ClipKind::Title: return "title";
     }
     return "media";
 }
@@ -48,11 +49,24 @@ const char* kindName(ClipKind k) {
 ClipKind kindFromName(const std::string& s) {
     if (s == "gap") return ClipKind::Gap;
     if (s == "storyline") return ClipKind::Storyline;
+    if (s == "title") return ClipKind::Title;
     return ClipKind::Media;
 }
 
 json rationalJson(const Rational& r) { return json::array({r.num, r.den}); }
 Rational rationalFrom(const json& j) { return {j.at(0).get<int64_t>(), j.at(1).get<int64_t>()}; }
+
+json keyframesJson(const std::vector<Keyframe>& keys) {
+    json a = json::array();
+    for (const auto& k : keys) a.push_back({k.t, k.v, int(k.interp)});
+    return a;
+}
+
+std::vector<Keyframe> keyframesFrom(const json& a) {
+    std::vector<Keyframe> keys;
+    for (const auto& k : a) keys.push_back({k.at(0).get<Ticks>(), k.at(1).get<double>(), Interp(k.at(2).get<int>())});
+    return keys;
+}
 
 json clipJson(const Clip& c) {
     json j;
@@ -70,8 +84,40 @@ json clipJson(const Clip& c) {
     if (!(s == ClipSettings{})) {
         j["settings"] = {{"enabled", s.enabled},       {"video", s.videoEnabled}, {"audio", s.audioEnabled},
                          {"volumeDb", s.volumeDb},     {"opacity", s.opacity},    {"scale", s.scale},
-                         {"positionX", s.positionX},   {"positionY", s.positionY}, {"rotation", s.rotationDeg}};
+                         {"positionX", s.positionX},   {"positionY", s.positionY}, {"rotation", s.rotationDeg},
+                         {"fadeIn", s.fadeIn},         {"fadeOut", s.fadeOut}};
+        if (!s.keyframes.empty()) {
+            json k = json::object();
+            for (const auto& [name, keys] : s.keyframes) k[name] = keyframesJson(keys);
+            j["settings"]["keyframes"] = std::move(k);
+        }
     }
+    if (!c.effects.empty()) {
+        json fx = json::array();
+        for (const auto& e : c.effects) {
+            json je{{"type", e.type}, {"enabled", e.enabled}};
+            if (!e.data.empty()) je["data"] = e.data;
+            json params = json::object();
+            for (const auto& [name, p] : e.params) {
+                json jp{{"value", p.value}};
+                if (!p.keys.empty()) jp["keys"] = keyframesJson(p.keys);
+                params[name] = std::move(jp);
+            }
+            je["params"] = std::move(params);
+            fx.push_back(std::move(je));
+        }
+        j["effects"] = std::move(fx);
+    }
+    if (c.kind == ClipKind::Title) {
+        const auto& t = c.title;
+        j["title"] = {{"text", t.text},     {"font", t.font},       {"size", t.size},
+                      {"color", t.color},   {"outline", t.outline}, {"outlineColor", t.outlineColor},
+                      {"shadow", t.shadow}, {"bold", t.bold},       {"align", t.align},
+                      {"x", t.x},           {"y", t.y}};
+    }
+    if (c.transitionOut > 0) j["transition"] = {{"duration", c.transitionOut}, {"type", c.transitionType}};
+    if (c.isRetimed())
+        j["retime"] = {{"speed", rationalJson(c.speed)}, {"anchor", c.retimeAnchor}, {"mediaAnchor", c.mediaAnchor}};
     if (!c.anchored.empty()) {
         json a = json::array();
         for (const auto& x : c.anchored) a.push_back(clipJson(x));
@@ -107,6 +153,49 @@ Clip clipFrom(const json& j) {
         o.positionX = s.value("positionX", 0.0);
         o.positionY = s.value("positionY", 0.0);
         o.rotationDeg = s.value("rotation", 0.0);
+        o.fadeIn = s.value("fadeIn", Ticks(0));
+        o.fadeOut = s.value("fadeOut", Ticks(0));
+        if (s.contains("keyframes"))
+            for (const auto& [name, keys] : s["keyframes"].items()) o.keyframes[name] = keyframesFrom(keys);
+    }
+    if (j.contains("effects"))
+        for (const auto& je : j["effects"]) {
+            Effect e;
+            e.type = je.value("type", "");
+            e.enabled = je.value("enabled", true);
+            e.data = je.value("data", "");
+            if (je.contains("params"))
+                for (const auto& [name, jp] : je["params"].items()) {
+                    EffectParam p;
+                    p.value = jp.value("value", 0.0);
+                    if (jp.contains("keys")) p.keys = keyframesFrom(jp["keys"]);
+                    e.params[name] = std::move(p);
+                }
+            c.effects.push_back(std::move(e));
+        }
+    if (j.contains("title")) {
+        const auto& jt = j["title"];
+        auto& t = c.title;
+        t.text = jt.value("text", t.text);
+        t.font = jt.value("font", t.font);
+        t.size = jt.value("size", t.size);
+        t.color = jt.value("color", t.color);
+        t.outline = jt.value("outline", t.outline);
+        t.outlineColor = jt.value("outlineColor", t.outlineColor);
+        t.shadow = jt.value("shadow", t.shadow);
+        t.bold = jt.value("bold", t.bold);
+        t.align = jt.value("align", t.align);
+        t.x = jt.value("x", t.x);
+        t.y = jt.value("y", t.y);
+    }
+    if (j.contains("transition")) {
+        c.transitionOut = j["transition"].value("duration", Ticks(0));
+        c.transitionType = j["transition"].value("type", std::string("cross-dissolve"));
+    }
+    if (j.contains("retime")) {
+        c.speed = rationalFrom(j["retime"].at("speed"));
+        c.retimeAnchor = j["retime"].value("anchor", Ticks(0));
+        c.mediaAnchor = j["retime"].value("mediaAnchor", Ticks(0));
     }
     if (j.contains("anchored"))
         for (const auto& x : j["anchored"]) c.anchored.push_back(clipFrom(x));

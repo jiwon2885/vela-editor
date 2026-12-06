@@ -1,5 +1,6 @@
 #include "MainWindow.h"
 #include "Theme.h"
+#include "TitleRenderer.h"
 
 #include "vela/media/Media.h"
 
@@ -14,6 +15,7 @@ int main(int argc, char** argv) {
     QApplication::setOrganizationName("Vela");
     QApplication::setApplicationVersion(VELA_VERSION);
     vela::initMediaLibrary();
+    vela::installTitleRasterizer();
     vela::theme::apply(app);
 
     QCommandLineParser parser;

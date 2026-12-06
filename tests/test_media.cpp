@@ -7,6 +7,8 @@
 #include "vela/media/Render.h"
 #include "vela/media/TestMedia.h"
 
+#include "TitleRenderer.h"
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <cmath>
@@ -26,7 +28,10 @@ namespace {
 
 fs::path workDir() {
     static fs::path d = [] {
-        auto p = fs::temp_directory_path() / u8"vela-media-테스트";
+        // Per-process directory: ctest may run test cases in parallel processes.
+        auto p = fs::temp_directory_path() /
+                 (u8"vela-media-테스트-" + std::u8string(reinterpret_cast<const char8_t*>(
+                                                std::to_string(std::random_device{}()).c_str())));
         fs::remove_all(p);
         fs::create_directories(p);
         return p;
@@ -336,6 +341,180 @@ TEST_CASE("MPEG-4 at 119.88 fps fails with a clear message (B-018)") {
     std::string err;
     CHECK_FALSE(w.open(pathToUtf8(workDir() / "hfr.mp4"), p, &err));
     CHECK(err.find("cannot represent") != std::string::npos);
+}
+
+TEST_CASE("every available codec exports frame-exact output (T1-EXPORT)") {
+    Project proj;
+    auto a = importAsset(proj, makeClip("codecs-src.mp4", 30, 12));
+    Sequence seq;
+    seq.format = {320, 180, FrameRate(30, 1)};
+    Timeline tl(seq, proj.nextId);
+    tl.append(tl.makeMediaClip(a, 0, a.info.duration));
+    struct Case {
+        VideoCodec codec;
+        const char* ext;
+        const char* codecName;
+    };
+    for (const Case& c : {Case{VideoCodec::H264, "mp4", "h264"}, Case{VideoCodec::HEVC, "mp4", "hevc"},
+                          Case{VideoCodec::ProRes422, "mov", "prores"}, Case{VideoCodec::ProRes422HQ, "mov", "prores"},
+                          Case{VideoCodec::MPEG4, "mp4", "mpeg4"}}) {
+        auto encs = availableEncoders(c.codec, 320, 180);
+        INFO(videoCodecName(c.codec));
+        if (encs.empty()) {
+            WARN(std::string("not available on this machine: ") + videoCodecName(c.codec));
+            continue;
+        }
+        ExportSettings s;
+        s.path = pathToUtf8(workDir() / (std::string("codec-") + std::to_string(int(c.codec)) + "." + c.ext));
+        s.codec = c.codec;
+        auto res = exportSequence(proj, seq, s);
+        INFO(res.error);
+        REQUIRE(res.ok);
+        auto info = probeMedia(s.path);
+        REQUIRE(info.ok);
+        CHECK(info.info.videoCodec == c.codecName);
+        CHECK(info.info.hasAudio);
+        auto codes = decodeCodes(s.path);
+        REQUIRE(codes.size() == 30);
+        int correct = 0;
+        for (int i = 0; i < 30; ++i) correct += codes[size_t(i)] == i;
+        CHECK(correct == 30);
+    }
+}
+
+namespace {
+
+struct EditFixture {
+    Project proj;
+    Sequence seq;
+    Asset a, b;
+    FrameRenderer fr;
+    FrameRate r{30, 1};
+    EditFixture() {
+        a = importAsset(proj, makeClip("p2-a.mp4", 150, 20));
+        b = importAsset(proj, makeClip("p2-b.mp4", 150, 21));
+        seq.id = proj.allocateId();
+        seq.format = {320, 180, r};
+    }
+    Timeline tl() {
+        return Timeline(seq, proj.nextId, [this](const Clip& c) {
+            return MediaLimits{0, proj.findAsset(c.assetId)->info.duration};
+        });
+    }
+    ImagePtr at(int64_t frame) { return fr.render(proj, seq, r.frameToTicks(frame), 320, 180); }
+    int code(int64_t frame) { return readFrameCode(*at(frame)); }
+};
+
+}  // namespace
+
+TEST_CASE("retimed clips render the right source frames (speed, reverse, freeze)") {
+    EditFixture f;
+    auto tl = f.tl();
+    Clip c = tl.makeMediaClip(f.a, f.r.frameToTicks(30), f.r.frameToTicks(40));  // source 30..70
+    ObjectId id = c.id;
+    REQUIRE(tl.append(c));
+    REQUIRE(tl.setSpeed(id, Rational(2, 1)));  // 200 %: 20 frames
+    CHECK(tl.duration() == f.r.frameToTicks(20));
+    CHECK(f.code(0) == 30);
+    CHECK(f.code(5) == 40);
+    CHECK(f.code(19) == 68);
+    REQUIRE(tl.setSpeed(id, Rational(1, 2)));  // 50 %: 80 frames, every source frame twice
+    CHECK(f.code(10) == 35);
+    CHECK(f.code(11) == 35);
+    REQUIRE(tl.setSpeed(id, Rational(-1, 1)));  // reverse
+    CHECK(f.code(1) == 69);
+    CHECK(f.code(39) == 31);
+    REQUIRE(tl.setSpeed(id, Rational(0, 1)));  // freeze on the first shown frame
+    int frozen = f.code(0);
+    CHECK(f.code(20) == frozen);
+}
+
+TEST_CASE("cross dissolve mixes both clips; dip to black passes through black") {
+    EditFixture f;
+    auto tl = f.tl();
+    Clip ca = tl.makeMediaClip(f.a, f.r.frameToTicks(30), f.r.frameToTicks(60));
+    Clip cb = tl.makeMediaClip(f.b, f.r.frameToTicks(30), f.r.frameToTicks(60));
+    ObjectId A = ca.id;
+    REQUIRE(tl.append(ca));
+    REQUIRE(tl.append(cb));
+    REQUIRE(tl.setTransition(A, f.r.frameToTicks(20)));  // 50..70 around the cut at 60
+    CHECK(f.code(45) == 75);   // before the transition: A only
+    CHECK(f.code(75) == 45);   // after: B only (B source 30 + 15)
+    auto mid = f.at(60);       // halfway: average of A (src 90) and B (src 30)
+    Image ia = makePatternFrame(TestPattern{320, 180, f.r, 150, 30, true, 48000, 2, VideoCodec::MPEG4, AudioCodec::AAC, 20}, 90);
+    Image ib = makePatternFrame(TestPattern{320, 180, f.r, 150, 30, true, 48000, 2, VideoCodec::MPEG4, AudioCodec::AAC, 21}, 30);
+    double m[3], pa[3], pb[3];
+    meanColor(*mid, 0, 60, 320, 40, m);
+    meanColor(ia, 0, 60, 320, 40, pa);
+    meanColor(ib, 0, 60, 320, 40, pb);
+    for (int ch = 0; ch < 3; ++ch) CHECK(std::abs(m[ch] - (pa[ch] + pb[ch]) / 2) < 12);
+    REQUIRE(tl.setTransition(A, f.r.frameToTicks(20), "dip-to-black"));
+    double dark[3];
+    meanColor(*f.at(60), 0, 0, 320, 180, dark);
+    CHECK(dark[0] + dark[1] + dark[2] < 15);
+}
+
+TEST_CASE("keyframed opacity and 180 degree rotation") {
+    EditFixture f;
+    auto tl = f.tl();
+    Clip c = tl.makeMediaClip(f.a, 0, f.r.frameToTicks(60));
+    c.settings.keyframes[prop::kOpacity] = {{0, 0.0}, {f.r.frameToTicks(30), 1.0}};
+    ObjectId id = c.id;
+    REQUIRE(tl.append(c));
+    double rgb[3];
+    meanColor(*f.at(0), 0, 0, 320, 180, rgb);
+    CHECK(rgb[0] + rgb[1] + rgb[2] < 3);  // fully transparent over black
+    CHECK(f.code(40) == 40);              // fully opaque after the last keyframe
+    ClipSettings s = tl.find(id)->clip->settings;
+    s.keyframes.clear();
+    s.rotationDeg = 180;
+    REQUIRE(tl.setClipSettings(id, s));
+    CHECK(readFrameCode(rotateClockwise(*f.at(12), 180)) == 12);
+}
+
+TEST_CASE("title clips render text over video") {
+    ensureGuiApplication();
+    installTitleRasterizer();
+    EditFixture f;
+    auto tl = f.tl();
+    REQUIRE(tl.append(tl.makeMediaClip(f.a, 0, f.r.frameToTicks(60))));
+    Clip t = tl.makeTitle("VELA", f.r.frameToTicks(30));
+    t.title.y = 0;  // centre
+    t.title.size = 0.3;
+    t.title.color = 0xFFFFFF00;  // yellow
+    t.title.shadow = false;
+    REQUIRE(tl.connect(t, 0, 1));
+    auto img = f.at(5);
+    int yellow = 0;
+    for (int y = 0; y < img->height; ++y)
+        for (int x = 0; x < img->width; ++x) {
+            const uint8_t* p = img->row(y) + x * 4;
+            yellow += (p[0] > 200 && p[1] > 200 && p[2] < 60);
+        }
+    CHECK(yellow > 300);
+    CHECK(f.code(45) == 45);  // after the title ends, the video is untouched
+}
+
+TEST_CASE("audio fade-in starts silent and volume keyframes apply") {
+    Project proj;
+    auto a = importAsset(proj, makeClip("fade.mov", 60, 22, FrameRate(30, 1), VideoCodec::FFV1));
+    Sequence seq;
+    seq.format = {320, 180, FrameRate(30, 1)};
+    Timeline tl(seq, proj.nextId);
+    Clip c = tl.makeMediaClip(a, FrameRate(30, 1).frameToTicks(1), FrameRate(30, 1).frameToTicks(50));  // avoid burst at 0
+    c.settings.fadeIn = kTicksPerSecond / 2;
+    REQUIRE(tl.append(c));
+    AudioMixer mix(48000, 2);
+    std::vector<float> buf(2 * 36000);
+    mix.mix(proj, seq, 0, 36000, buf.data());
+    float early = 0, mid = 0, late = 0;
+    for (int i = 0; i < 480; ++i) early = std::max(early, std::abs(buf[size_t(i) * 2]));         // first 10 ms
+    for (int i = 11000; i < 13000; ++i) mid = std::max(mid, std::abs(buf[size_t(i) * 2]));      // ~0.25 s: half way
+    for (int i = 26000; i < 28000; ++i) late = std::max(late, std::abs(buf[size_t(i) * 2]));    // after the 0.5 s fade
+    CHECK(early < 0.01f);
+    CHECK(mid > early);
+    CHECK(mid < late);
+    CHECK(late > 0.04f);  // the 0.05 tone at full level (burst at 1 s is outside the window)
 }
 
 TEST_CASE("H.264 export via platform encoder (skipped when none is available)") {

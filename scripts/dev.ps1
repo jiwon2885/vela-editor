@@ -78,6 +78,8 @@ function Invoke-Build {
     $bin = Join-Path $binDir 'bin'
     if (Test-Path "$bin\Vela.exe") {
         & "$QtDir\bin\windeployqt.exe" --no-translations --no-compiler-runtime --no-opengl-sw "$bin\Vela.exe" | Out-Null
+        # Headless tools/tests (CLI titles, offscreen GUI tests) need the offscreen platform.
+        Copy-Item "$QtDir\plugins\platforms\qoffscreen.dll" "$bin\platforms\" -Force
     }
     Copy-Item "$BuildRoot\vcpkg_installed\$Triplet\bin\*.dll" $bin -Force
 }
