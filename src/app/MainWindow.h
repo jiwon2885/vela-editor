@@ -18,6 +18,8 @@ class TimelineWidget;
 class MediaBrowser;
 class Inspector;
 class MediaCache;
+class EffectsBrowser;
+class ScopesWidget;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -45,6 +47,10 @@ private:
     bool saveAs();
     void importMedia();
     void exportMovie();
+    void importFcpxml();
+    void exportFcpxml();
+    void importSrt();
+    void exportSrt();
     void sequenceSettings();
     void autosave();
     void checkRecovery();
@@ -65,6 +71,12 @@ private:
     void showTimeline();
     void markIn(bool in);
     void markClipRange();
+    // Clip commands for effects, transitions, retiming, titles and fades.
+    void addCrossDissolve();
+    void retimeSelection(Rational speed, const QString& label);
+    void addTitle();
+    void fadeAudio();
+    std::vector<ObjectId> commandTargets() const;  // selection, else the clip under the playhead
 
     Document* doc_;
     PlaybackEngine* playback_;
@@ -72,6 +84,9 @@ private:
     TimelineWidget* timeline_;
     MediaBrowser* browser_;
     Inspector* inspector_;
+    EffectsBrowser* effects_ = nullptr;
+    ScopesWidget* scopes_ = nullptr;
+    QAction* scopesAct_ = nullptr;
     MediaCache* cache_;
     QSplitter* vsplit_ = nullptr;
     QSplitter* hsplit_ = nullptr;

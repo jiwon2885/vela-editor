@@ -1,13 +1,18 @@
 #include "MainWindow.h"
 
+#include "EffectsBrowser.h"
 #include "ExportDialog.h"
 #include "Inspector.h"
 #include "MediaBrowser.h"
 #include "MediaCache.h"
 #include "Playback.h"
+#include "ScopesWidget.h"
 #include "Theme.h"
 #include "TimelineWidget.h"
 #include "ViewerWidget.h"
+
+#include "vela/interchange/Fcpxml.h"
+#include "vela/interchange/Srt.h"
 
 #include <QActionGroup>
 #include <QApplication>
@@ -28,6 +33,7 @@
 #include <QSplitter>
 #include <QStandardPaths>
 #include <QStatusBar>
+#include <QTabWidget>
 #include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
@@ -60,9 +66,13 @@ MainWindow::MainWindow() {
     });
     connect(doc_, &Document::fileStateChanged, this, &MainWindow::updateTitle);
     connect(doc_, &Document::selectionChanged, this, &MainWindow::updateActions);
-    connect(playback_, &PlaybackEngine::frameReady, this, [this](const QImage& img, qint64) { viewer_->setFrame(img); });
+    connect(playback_, &PlaybackEngine::frameReady, this, [this](const QImage& img, qint64) {
+        viewer_->setFrame(img);
+        scopes_->setFrame(img);
+    });
     connect(playback_, &PlaybackEngine::positionChanged, this, [this](qint64 t) {
         timeline_->setPlayhead(t);
+        if (!sourceAsset_) inspector_->setPlayhead(t);  // source mode: t is source time
         updateTimecode(t);
     });
     connect(playback_, &PlaybackEngine::playingChanged, this, [this](bool playing) {
@@ -113,6 +123,9 @@ MainWindow::~MainWindow() {
 void MainWindow::buildUi() {
     browser_ = new MediaBrowser(doc_);
     inspector_ = new Inspector(doc_);
+    effects_ = new EffectsBrowser(doc_, [this] { return sourceAsset_ ? timelinePos_ : editTime(); });
+    scopes_ = new ScopesWidget;
+    scopes_->hide();  // View > Video Scopes
     viewer_ = new ViewerWidget;
     timeline_ = new TimelineWidget(doc_);
     cache_ = new MediaCache(this);
@@ -161,9 +174,20 @@ void MainWindow::buildUi() {
     tl->addWidget(durationLabel_);
     vl->addWidget(transport);
 
+    // Left: media browser and effects browser as tabs. Centre: optional scopes + viewer.
+    auto* leftTabs = new QTabWidget;
+    leftTabs->setObjectName("browserTabs");
+    leftTabs->setDocumentMode(true);
+    leftTabs->addTab(browser_, tr("Media"));
+    leftTabs->addTab(effects_, tr("Effects"));
+    auto* centre = new QSplitter(Qt::Horizontal);
+    centre->addWidget(scopes_);
+    centre->addWidget(viewerPanel);
+    centre->setStretchFactor(0, 2);
+    centre->setStretchFactor(1, 5);
     hsplit_ = new QSplitter(Qt::Horizontal);
-    hsplit_->addWidget(browser_);
-    hsplit_->addWidget(viewerPanel);
+    hsplit_->addWidget(leftTabs);
+    hsplit_->addWidget(centre);
     hsplit_->addWidget(inspector_);
     hsplit_->setStretchFactor(0, 2);
     hsplit_->setStretchFactor(1, 5);
@@ -195,6 +219,9 @@ void MainWindow::buildUi() {
 
     connect(browser_, &MediaBrowser::importRequested, this, &MainWindow::importMedia);
     connect(browser_, &MediaBrowser::assetActivated, this, &MainWindow::showSource);
+    auto showStatus = [this](const QString& m) { statusBar()->showMessage(m, 4000); };
+    connect(inspector_, &Inspector::statusMessage, this, showStatus);
+    connect(effects_, &EffectsBrowser::statusMessage, this, showStatus);
     statusBar()->showMessage(tr("Ready"));
 }
 
@@ -218,6 +245,11 @@ void MainWindow::buildActions() {
     add(file, tr("&Import Media…"), QKeySequence("Ctrl+I"), [this] { importMedia(); });
     add(file, tr("&Export…"), QKeySequence("Ctrl+E"), [this] { exportMovie(); });
     file->addSeparator();
+    add(file, tr("Import FCPXML…"), QKeySequence(), [this] { importFcpxml(); });
+    add(file, tr("Export FCPXML…"), QKeySequence(), [this] { exportFcpxml(); });
+    add(file, tr("Import Captions (SRT)…"), QKeySequence(), [this] { importSrt(); });
+    add(file, tr("Export Captions (SRT)…"), QKeySequence(), [this] { exportSrt(); });
+    file->addSeparator();
     add(file, tr("Sequence Settings…"), QKeySequence(), [this] { sequenceSettings(); });
     file->addSeparator();
     add(file, tr("&Quit"), QKeySequence::Quit, [this] { close(); });
@@ -233,6 +265,8 @@ void MainWindow::buildActions() {
     add(edit, tr("Duplicate"), QKeySequence(), [this] {
         for (ObjectId id : std::vector<ObjectId>(doc_->selection().begin(), doc_->selection().end())) report(doc_->edit(tr("Duplicate"), [id](Timeline& t) { return t.duplicateAfter(id); }));
     });
+    edit->addSeparator();
+    add(edit, tr("Add Title"), QKeySequence("Ctrl+Shift+T"), [this] { addTitle(); });
     edit->addSeparator();
     add(edit, tr("Select &All"), QKeySequence::SelectAll, [this] {
         std::set<ObjectId> ids;
@@ -286,6 +320,15 @@ void MainWindow::buildActions() {
             report(doc_->edit(tr("Detach Audio"), [id](Timeline& t) { return t.detachAudio(id); }));
     });
     clip->addSeparator();
+    add(clip, tr("Add Cross Dissolve"), QKeySequence("Ctrl+T"), [this] { addCrossDissolve(); });
+    add(clip, tr("Fade Audio In/Out"), QKeySequence(), [this] { fadeAudio(); });
+    QMenu* retime = clip->addMenu(tr("Retime"));
+    add(retime, tr("Normal Speed (100%)"), QKeySequence("Shift+N"), [this] { retimeSelection({1, 1}, tr("Normal Speed")); });
+    add(retime, tr("Slow 50%"), QKeySequence(), [this] { retimeSelection({1, 2}, tr("Slow 50%")); });
+    add(retime, tr("Fast 200%"), QKeySequence(), [this] { retimeSelection({2, 1}, tr("Fast 200%")); });
+    add(retime, tr("Reverse Clip"), QKeySequence(), [this] { retimeSelection({-1, 1}, tr("Reverse Clip")); });
+    add(retime, tr("Freeze Frame"), QKeySequence(), [this] { retimeSelection({0, 1}, tr("Freeze Frame")); });
+    clip->addSeparator();
     add(clip, tr("Trim Start to Playhead"), QKeySequence("Alt+["), [this] { trimToPlayhead(true); });
     add(clip, tr("Trim End to Playhead"), QKeySequence("Alt+]"), [this] { trimToPlayhead(false); });
     add(clip, tr("Nudge Left"), QKeySequence(Qt::Key_Comma), [this] { nudge(-1); });
@@ -337,6 +380,10 @@ void MainWindow::buildActions() {
     skimAct->setCheckable(true);
     skimAct->setChecked(true);
     connect(skimAct, &QAction::toggled, timeline_, &TimelineWidget::setSkimming);
+    view->addSeparator();
+    scopesAct_ = add(view, tr("Video Scopes"), QKeySequence("Ctrl+7"), [this] { scopes_->setVisible(scopesAct_->isChecked()); });
+    scopesAct_->setCheckable(true);
+    scopesAct_->setChecked(false);
 
     QMenu* tools = menuBar()->addMenu(tr("&Tools"));
     auto* group = new QActionGroup(this);
@@ -516,6 +563,81 @@ void MainWindow::exportMovie() {
     bool ok = ExportDialog::runExport(doc_->snapshot(), dlg.settings(), this, &msg);
     if (ok) statusBar()->showMessage(msg, 8000);
     else QMessageBox::warning(this, tr("Export"), msg);
+}
+
+void MainWindow::importFcpxml() {
+    if (!maybeSave()) return;
+    QString f = QFileDialog::getOpenFileName(this, tr("Import FCPXML"), QSettings().value("lastDir").toString(),
+                                             tr("FCPXML (*.fcpxml *.fcpxmld Info.fcpxml)"));
+    if (f.isEmpty()) return;
+    playback_->pause();
+    Project p;
+    auto r = importFcpxmlFile(f.toStdString(), p);
+    if (!r.ok) {
+        QMessageBox::critical(this, tr("Import FCPXML"), QString::fromStdString(r.error));
+        return;
+    }
+    // Media info in FCPXML is partial: refresh it from the files that exist.
+    for (auto& [id, asset] : p.assets)
+        if (asset.online)
+            if (auto pr = probeMedia(asset.path); pr.ok) asset.info = pr.info;
+    cache_->clear();
+    doc_->replaceProject(std::move(p));
+    playback_->seek(0);
+    timeline_->zoomToFit();
+    QStringList notes;
+    for (const auto& w : r.warnings) notes << QString::fromStdString(w);
+    int offline = 0;
+    for (const auto& [id, a] : doc_->project().assets) offline += a.online ? 0 : 1;
+    if (offline) notes << tr("%1 media file(s) were not found; relink them from the browser.").arg(offline);
+    if (!notes.isEmpty()) QMessageBox::information(this, tr("Import FCPXML"), notes.join("\n"));
+}
+
+void MainWindow::exportFcpxml() {
+    QString base = doc_->filePath().isEmpty() ? QDir::homePath() + "/Untitled"
+                                              : QFileInfo(doc_->filePath()).absolutePath() + "/" +
+                                                    QFileInfo(doc_->filePath()).completeBaseName();
+    QString f = QFileDialog::getSaveFileName(this, tr("Export FCPXML"), base + ".fcpxml", tr("FCPXML (*.fcpxml)"));
+    if (f.isEmpty()) return;
+    auto r = exportFcpxmlFile(doc_->project(), doc_->sequence(), f.toStdString());
+    if (!r.ok) {
+        QMessageBox::critical(this, tr("Export FCPXML"), QString::fromStdString(r.error));
+        return;
+    }
+    QStringList notes{tr("FCPXML 1.10 written. Compatibility with Final Cut Pro has not been verified yet.")};
+    for (const auto& w : r.warnings) notes << QString::fromStdString(w);
+    QMessageBox::information(this, tr("Export FCPXML"), notes.join("\n"));
+}
+
+void MainWindow::importSrt() {
+    QString f = QFileDialog::getOpenFileName(this, tr("Import Captions"), QSettings().value("lastDir").toString(),
+                                             tr("SubRip subtitles (*.srt)"));
+    if (f.isEmpty()) return;
+    std::vector<Cue> cues;
+    std::string err;
+    if (!readSrtFile(f.toStdString(), cues, &err)) {
+        QMessageBox::warning(this, tr("Import Captions"), QString::fromStdString(err));
+        return;
+    }
+    // Captions go on their own lane above everything else.
+    int lane = 1;
+    for (const auto& pc : layoutSequence(doc_->sequence())) lane = std::max(lane, pc.lane + 1);
+    report(doc_->edit(tr("Import Captions"), [&](Timeline& t) { return addCaptions(t, cues, lane, defaultCaptionStyle()); }));
+    statusBar()->showMessage(tr("Imported %1 captions").arg(cues.size()), 4000);
+}
+
+void MainWindow::exportSrt() {
+    auto cues = captionsFromSequence(doc_->sequence());
+    if (cues.empty()) {
+        QMessageBox::information(this, tr("Export Captions"), tr("The timeline has no caption clips."));
+        return;
+    }
+    QString f = QFileDialog::getSaveFileName(this, tr("Export Captions"), QDir::homePath() + "/captions.srt",
+                                             tr("SubRip subtitles (*.srt)"));
+    if (f.isEmpty()) return;
+    std::string err;
+    if (!writeSrtFile(f.toStdString(), cues, &err)) QMessageBox::warning(this, tr("Export Captions"), QString::fromStdString(err));
+    else statusBar()->showMessage(tr("Exported %1 captions").arg(cues.size()), 4000);
 }
 
 void MainWindow::sequenceSettings() {
@@ -816,6 +938,62 @@ void MainWindow::stepFrames(int frames) {
     const FrameRate r = doc_->sequence().format.frameRate;
     int64_t f = r.ticksToFrame(playback_->position()) + frames;
     playback_->seek(r.frameToTicks(std::max<int64_t>(0, f)));
+}
+
+std::vector<ObjectId> MainWindow::commandTargets() const {
+    if (!doc_->selection().empty()) return {doc_->selection().begin(), doc_->selection().end()};
+    if (ObjectId id = clipUnderPlayhead()) return {id};
+    return {};
+}
+
+void MainWindow::addCrossDissolve() {
+    ObjectId left = transitionTarget(*doc_, editTime());
+    QString note;
+    EditResult r = applyTransition(*doc_, left, kTicksPerSecond, "cross-dissolve", &note);
+    if (!r) report(r);
+    else statusBar()->showMessage(note.isEmpty() ? tr("Added Cross Dissolve") : note, 4000);
+}
+
+void MainWindow::retimeSelection(Rational speed, const QString& label) {
+    std::vector<ObjectId> ids;
+    for (ObjectId id : commandTargets()) {
+        auto pc = doc_->timeline().find(id);
+        if (pc && pc->clip->kind == ClipKind::Media) ids.push_back(id);
+    }
+    if (ids.empty()) return statusBar()->showMessage(tr("Select a media clip to retime"), 3000);
+    report(doc_->edit(label, [&](Timeline& tl) -> EditResult {
+        for (ObjectId id : ids)
+            if (auto r = tl.setSpeed(id, speed); !r) return r;
+        return {};
+    }));
+}
+
+void MainWindow::addTitle() {
+    if (sourceAsset_) showTimeline();
+    report(addTitleClip(*doc_, editTime(), titlePresets().front().second));
+}
+
+void MainWindow::fadeAudio() {
+    std::vector<ObjectId> ids;
+    for (ObjectId id : commandTargets()) {
+        auto pc = doc_->timeline().find(id);
+        if (!pc || pc->clip->kind != ClipKind::Media) continue;
+        const Asset* a = doc_->project().findAsset(pc->clip->assetId);
+        if (a && a->info.hasAudio && pc->clip->settings.audioEnabled) ids.push_back(id);
+    }
+    if (ids.empty()) return statusBar()->showMessage(tr("Select a clip with audio"), 3000);
+    const FrameRate rate = doc_->sequence().format.frameRate;
+    report(doc_->edit(tr("Fade Audio"), [&](Timeline& tl) -> EditResult {
+        for (ObjectId id : ids) {
+            auto pc = tl.find(id);
+            if (!pc) continue;
+            ClipSettings s = pc->clip->settings;
+            const Ticks f = std::min(rate.roundToFrame(kTicksPerSecond / 2), pc->clip->duration / 2);
+            s.fadeIn = s.fadeOut = f;
+            if (auto r = tl.setClipSettings(id, s); !r) return r;
+        }
+        return {};
+    }));
 }
 
 void MainWindow::jumpEdit(int dir) {

@@ -46,6 +46,8 @@ public:
     bool save(QString* error);
     bool saveAs(const QString& path, QString* error);
     bool saveAutosave(const QString& path, QString* error) const;
+    // Replaces the document with an imported project (unsaved, no file path).
+    void replaceProject(Project p);
     // After loading an autosave: point at the original file (may be empty) and mark unsaved.
     void adoptRecovered(const QString& originalPath);
 

@@ -111,6 +111,21 @@ bool Document::saveAutosave(const QString& path, QString* error) const {
     return r.ok;
 }
 
+void Document::replaceProject(Project p) {
+    ++projectEpoch_;
+    project_ = std::move(p);
+    ensureSequence();
+    history_.clear();
+    selection_.clear();
+    range_ = {0, 0};
+    gesture_.reset();
+    filePath_.clear();
+    dirty_ = true;
+    touch(false);
+    emit assetsChanged();
+    emit selectionChanged();
+    emit fileStateChanged();
+}
 void Document::adoptRecovered(const QString& originalPath) {
     filePath_ = originalPath;
     dirty_ = true;

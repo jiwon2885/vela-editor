@@ -1,0 +1,339 @@
+#include "EffectsBrowser.h"
+
+#include "vela/media/Effects.h"
+
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QLabel>
+#include <QPushButton>
+#include <QTabWidget>
+#include <QTreeWidget>
+#include <QTreeWidgetItemIterator>
+#include <QVBoxLayout>
+
+#include <cstdlib>
+#include <map>
+
+namespace vela {
+
+// ---------------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------------
+
+const std::vector<std::pair<std::string, QString>>& transitionTypes() {
+    static const std::vector<std::pair<std::string, QString>> types = {
+        {"cross-dissolve", QObject::tr("Cross Dissolve")},
+        {"dip-to-black", QObject::tr("Dip to Black")},
+        {"wipe", QObject::tr("Wipe")},
+    };
+    return types;
+}
+
+QString transitionName(const std::string& type) {
+    for (const auto& [id, name] : transitionTypes())
+        if (id == type) return name;
+    return QString::fromStdString(type);
+}
+
+ObjectId transitionTarget(const Document& doc, Ticks playhead) {
+    const auto& prim = doc.sequence().primary;
+    if (prim.size() < 2) return 0;
+    if (doc.selection().size() == 1) {
+        ObjectId id = *doc.selection().begin();
+        for (size_t i = 0; i + 1 < prim.size(); ++i)
+            if (prim[i].id == id) return id;
+    }
+    ObjectId best = 0;
+    Ticks bestDist = INT64_MAX;
+    Ticks pos = 0;
+    for (size_t i = 0; i + 1 < prim.size(); ++i) {
+        pos += prim[i].duration;
+        Ticks dist = std::llabs(pos - playhead);
+        if (dist < bestDist) {
+            bestDist = dist;
+            best = prim[i].id;
+        }
+    }
+    return best;
+}
+
+EditResult applyTransition(Document& doc, ObjectId leftId, Ticks d, const std::string& type, QString* note) {
+    if (!leftId) return EditResult::fail("Select a clip in the primary storyline that is followed by another clip");
+    Ticks used = d;
+    EditResult r = doc.edit(d > 0 ? QObject::tr("Add Transition") : QObject::tr("Remove Transition"),
+                            [&](Timeline& tl) -> EditResult {
+                                EditResult first = tl.setTransition(leftId, d, type);
+                                if (first || d <= 0) return first;
+                                // Too long for the handles/clips: find the longest duration that fits.
+                                const Ticks fd = tl.frameDuration();
+                                int64_t lo = 2, hi = d / fd - 1, best = -1;
+                                while (lo <= hi) {
+                                    int64_t mid = (lo + hi) / 2;
+                                    if (tl.setTransition(leftId, mid * fd, type)) {
+                                        best = mid;
+                                        lo = mid + 1;
+                                    } else {
+                                        hi = mid - 1;
+                                    }
+                                }
+                                if (best < 0) return first;
+                                used = best * fd;
+                                return tl.setTransition(leftId, used, type);
+                            });
+    if (note) {
+        note->clear();
+        if (r && used != d) {
+            const FrameRate rate = doc.sequence().format.frameRate;
+            *note = QObject::tr("Transition shortened to %1 frames (not enough media handles)")
+                        .arg(rate.ticksToNearestFrame(used));
+        }
+    }
+    return r;
+}
+
+const std::vector<std::pair<QString, TitleSettings>>& titlePresets() {
+    static const std::vector<std::pair<QString, TitleSettings>> presets = [] {
+        std::vector<std::pair<QString, TitleSettings>> v;
+        TitleSettings basic;
+        basic.text = "Title";
+        basic.y = 0;
+        basic.size = 0.1;
+        v.push_back({QObject::tr("Basic Title"), basic});
+        TitleSettings lower;
+        lower.text = "Name\nDescription";
+        lower.size = 0.055;
+        lower.align = 0;
+        lower.x = -0.42;
+        lower.y = -0.32;
+        v.push_back({QObject::tr("Lower Third"), lower});
+        TitleSettings big;
+        big.text = "TITLE";
+        big.size = 0.16;
+        big.y = 0;
+        big.outline = 0.06;
+        v.push_back({QObject::tr("Large Title (outlined)"), big});
+        TitleSettings caption;
+        caption.text = "Caption";
+        caption.size = 0.05;
+        caption.bold = false;
+        caption.y = -0.4;
+        v.push_back({QObject::tr("Caption"), caption});
+        return v;
+    }();
+    return presets;
+}
+
+EditResult addTitleClip(Document& doc, Ticks at, const TitleSettings& t, ObjectId* newId) {
+    ObjectId id = 0;
+    EditResult r = doc.edit(QObject::tr("Add Title"), [&](Timeline& tl) -> EditResult {
+        Clip c = tl.makeTitle(t.text, 4 * kTicksPerSecond);
+        c.title = t;
+        id = c.id;
+        if (tl.duration() == 0 || at >= tl.duration()) return tl.append(std::move(c));
+        return tl.connect(std::move(c), at, 1);
+    });
+    if (r) {
+        doc.setSelection({id});
+        if (newId) *newId = id;
+    }
+    return r;
+}
+
+std::vector<ObjectId> effectTargets(const Document& doc) {
+    std::vector<ObjectId> out;
+    for (const auto& pc : layoutSequence(doc.sequence())) {
+        if (!doc.selection().count(pc.clip->id)) continue;
+        const Clip& c = *pc.clip;
+        if (c.isTitle()) {
+            out.push_back(c.id);
+        } else if (c.kind == ClipKind::Media) {
+            const Asset* a = doc.project().findAsset(c.assetId);
+            if (a && a->info.hasVideo) out.push_back(c.id);
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------------
+// EffectsBrowser
+// ---------------------------------------------------------------------------------
+
+namespace {
+constexpr int kIdRole = Qt::UserRole + 1;
+
+QTreeWidget* makeTree(const QString& name) {
+    auto* t = new QTreeWidget;
+    t->setObjectName(name);
+    t->setHeaderHidden(true);
+    t->setColumnCount(1);
+    t->setRootIsDecorated(false);
+    t->setSelectionMode(QAbstractItemView::SingleSelection);
+    return t;
+}
+}  // namespace
+
+EffectsBrowser::EffectsBrowser(Document* doc, std::function<Ticks()> playhead, QWidget* parent)
+    : QWidget(parent), doc_(doc), playhead_(std::move(playhead)) {
+    setObjectName("effectsBrowser");
+    auto* lay = new QVBoxLayout(this);
+    lay->setContentsMargins(0, 0, 0, 0);
+    lay->setSpacing(4);
+    tabs_ = new QTabWidget;
+    tabs_->setDocumentMode(true);
+
+    effects_ = makeTree("effectsList");
+    effects_->setRootIsDecorated(true);
+    std::map<std::string, QTreeWidgetItem*> categories;
+    for (const auto& spec : videoEffects()) {
+        QTreeWidgetItem*& cat = categories[spec.category];
+        if (!cat) {
+            cat = new QTreeWidgetItem(effects_, {QString::fromStdString(spec.category)});
+            cat->setFlags(Qt::ItemIsEnabled);
+            QFont f = cat->font(0);
+            f.setBold(true);
+            cat->setFont(0, f);
+        }
+        auto* it = new QTreeWidgetItem(cat, {QString::fromStdString(spec.name)});
+        it->setData(0, kIdRole, QString::fromStdString(spec.type));
+        it->setToolTip(0, spec.needsData ? tr("%1 — choose a .cube file in the Inspector after applying").arg(QString::fromStdString(spec.name))
+                                          : QString::fromStdString(spec.name));
+    }
+    effects_->expandAll();
+    tabs_->addTab(effects_, tr("Effects"));
+
+    transitions_ = makeTree("transitionsList");
+    for (const auto& [type, name] : transitionTypes()) {
+        auto* it = new QTreeWidgetItem(transitions_, {name});
+        it->setData(0, kIdRole, QString::fromStdString(type));
+        it->setToolTip(0, tr("Applies a 1 s %1 to the edit after the selected clip (or the edit nearest the playhead)").arg(name));
+    }
+    tabs_->addTab(transitions_, tr("Transitions"));
+
+    titles_ = makeTree("titlesList");
+    for (size_t i = 0; i < titlePresets().size(); ++i) {
+        auto* it = new QTreeWidgetItem(titles_, {titlePresets()[i].first});
+        it->setData(0, kIdRole, QString::number(i));
+        it->setToolTip(0, tr("Connects a 4 s title at the playhead"));
+    }
+    tabs_->addTab(titles_, tr("Titles"));
+    lay->addWidget(tabs_, 1);
+
+    auto* row = new QHBoxLayout;
+    row->setContentsMargins(6, 0, 6, 6);
+    apply_ = new QPushButton(tr("Apply"));
+    apply_->setObjectName("effectsApply");
+    row->addStretch(1);
+    row->addWidget(apply_);
+    lay->addLayout(row);
+
+    connect(apply_, &QPushButton::clicked, this, [this] { applyCurrent(); });
+    for (QTreeWidget* t : {effects_, transitions_, titles_}) {
+        connect(t, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* it) {
+            if (it && it->data(0, kIdRole).isValid()) applyCurrent();
+        });
+        connect(t, &QTreeWidget::currentItemChanged, this, &EffectsBrowser::updateApply);
+    }
+    connect(tabs_, &QTabWidget::currentChanged, this, &EffectsBrowser::updateApply);
+    connect(doc_, &Document::selectionChanged, this, &EffectsBrowser::updateApply);
+    connect(doc_, &Document::changed, this, &EffectsBrowser::updateApply);
+    updateApply();
+}
+
+QTreeWidget* EffectsBrowser::currentTree() const {
+    switch (tabs_->currentIndex()) {
+        case EffectsPage: return effects_;
+        case TransitionsPage: return transitions_;
+        default: return titles_;
+    }
+}
+
+bool EffectsBrowser::selectItem(Page page, const QString& id) {
+    tabs_->setCurrentIndex(page);
+    QTreeWidget* t = currentTree();
+    for (QTreeWidgetItemIterator it(t); *it; ++it)
+        if ((*it)->data(0, kIdRole).toString() == id) {
+            t->setCurrentItem(*it);
+            return true;
+        }
+    return false;
+}
+
+void EffectsBrowser::updateApply() {
+    QTreeWidgetItem* it = currentTree()->currentItem();
+    bool ok = it && it->data(0, kIdRole).isValid();
+    switch (tabs_->currentIndex()) {
+        case EffectsPage:
+            ok = ok && !effectTargets(*doc_).empty();
+            apply_->setToolTip(tr("Add the effect to the selected clips"));
+            break;
+        case TransitionsPage:
+            ok = ok && doc_->sequence().primary.size() >= 2;
+            apply_->setToolTip(tr("Add the transition to the edit after the selected clip"));
+            break;
+        default:
+            apply_->setToolTip(tr("Add the title at the playhead"));
+            break;
+    }
+    apply_->setEnabled(ok);
+}
+
+bool EffectsBrowser::applyCurrent() {
+    QTreeWidgetItem* it = currentTree()->currentItem();
+    if (!it || !it->data(0, kIdRole).isValid()) return false;
+    const QString id = it->data(0, kIdRole).toString();
+    switch (tabs_->currentIndex()) {
+        case EffectsPage: return applyEffect(id.toStdString());
+        case TransitionsPage: return applyTransitionType(id.toStdString());
+        default: return applyTitle(id.toInt());
+    }
+}
+
+bool EffectsBrowser::applyEffect(const std::string& type) {
+    const EffectSpec* spec = findEffect(type);
+    auto ids = effectTargets(*doc_);
+    if (!spec || ids.empty()) {
+        emit statusMessage(tr("Select one or more video clips or titles first"));
+        return false;
+    }
+    EditResult r = doc_->edit(tr("Add %1").arg(QString::fromStdString(spec->name)), [&](Timeline& tl) -> EditResult {
+        for (ObjectId id : ids) {
+            auto pc = tl.find(id);
+            if (!pc) continue;
+            std::vector<Effect> fx = pc->clip->effects;
+            fx.push_back(makeEffect(type));
+            if (auto e = tl.setEffects(id, std::move(fx)); !e) return e;
+        }
+        return {};
+    });
+    if (!r) {
+        emit statusMessage(QString::fromStdString(r.error));
+        return false;
+    }
+    emit statusMessage(spec->needsData ? tr("Added %1 — choose a .cube file in the Inspector").arg(QString::fromStdString(spec->name))
+                                       : tr("Added %1").arg(QString::fromStdString(spec->name)));
+    return true;
+}
+
+bool EffectsBrowser::applyTransitionType(const std::string& type) {
+    ObjectId left = transitionTarget(*doc_, playhead_ ? playhead_() : 0);
+    QString note;
+    EditResult r = applyTransition(*doc_, left, kTicksPerSecond, type, &note);
+    if (!r) {
+        emit statusMessage(QString::fromStdString(r.error));
+        return false;
+    }
+    emit statusMessage(note.isEmpty() ? tr("Added %1").arg(transitionName(type)) : note);
+    return true;
+}
+
+bool EffectsBrowser::applyTitle(int preset) {
+    if (preset < 0 || preset >= int(titlePresets().size())) return false;
+    EditResult r = addTitleClip(*doc_, playhead_ ? playhead_() : 0, titlePresets()[size_t(preset)].second);
+    if (!r) {
+        emit statusMessage(QString::fromStdString(r.error));
+        return false;
+    }
+    return true;
+}
+
+}  // namespace vela

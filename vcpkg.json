@@ -23,6 +23,7 @@
       "platform": "windows & x64"
     },
     "nlohmann-json",
+    "pugixml",
     "catch2"
   ]
 }

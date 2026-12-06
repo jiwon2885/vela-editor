@@ -1,0 +1,160 @@
+#include "vela/interchange/Srt.h"
+
+#include "vela/core/ProjectIO.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+
+namespace vela {
+
+namespace {
+
+// "00:01:02,345" -> ticks. Hours may exceed 2 digits.
+bool parseStamp(const std::string& s, Ticks& out) {
+    long long h = 0, m = 0, sec = 0, ms = 0;
+    char sep = 0;
+    if (std::sscanf(s.c_str(), "%lld:%lld:%lld%c%lld", &h, &m, &sec, &sep, &ms) != 5) return false;
+    if ((sep != ',' && sep != '.') || m > 59 || sec > 59 || ms > 999 || h < 0) return false;
+    out = (((h * 60 + m) * 60 + sec) * 1000 + ms) * (kTicksPerSecond / 1000);
+    return true;
+}
+
+std::string stamp(Ticks t) {
+    if (t < 0) t = 0;
+    long long ms = (t + kTicksPerSecond / 2000) / (kTicksPerSecond / 1000);  // round to ms
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%02lld:%02lld:%02lld,%03lld", ms / 3600000, (ms / 60000) % 60, (ms / 1000) % 60,
+                  ms % 1000);
+    return buf;
+}
+
+std::string trim(std::string s) {
+    while (!s.empty() && (s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+    return s.substr(i);
+}
+
+}  // namespace
+
+bool parseSrt(const std::string& input, std::vector<Cue>& out, std::string* error) {
+    std::string text = input;
+    if (text.rfind("\xEF\xBB\xBF", 0) == 0) text = text.substr(3);  // BOM
+    std::istringstream in(text);
+    std::string line;
+    std::vector<Cue> cues;
+    Cue cur;
+    bool inCue = false;
+    int lineNo = 0;
+    auto flush = [&] {
+        if (inCue) {
+            while (!cur.text.empty() && cur.text.back() == '\n') cur.text.pop_back();
+            cues.push_back(cur);
+        }
+        inCue = false;
+        cur = {};
+    };
+    while (std::getline(in, line)) {
+        ++lineNo;
+        line = trim(line);
+        if (line.empty()) {
+            flush();
+            continue;
+        }
+        auto arrow = line.find("-->");
+        if (arrow != std::string::npos) {
+            flush();
+            Ticks a = 0, b = 0;
+            // End stamp = first token after the arrow (players may append "X1:... Y1:..." coordinates).
+            std::string endTok = trim(line.substr(arrow + 3));
+            endTok = endTok.substr(0, endTok.find_first_of(" \t"));
+            if (!parseStamp(trim(line.substr(0, arrow)), a) || !parseStamp(endTok, b)) {
+                if (error) *error = "line " + std::to_string(lineNo) + ": invalid time range";
+                return false;
+            }
+            cur.start = a;
+            cur.end = std::max(a, b);
+            inCue = true;
+            continue;
+        }
+        if (!inCue) continue;  // index number (or stray text before the first timing line)
+        if (!cur.text.empty()) cur.text += '\n';
+        cur.text += line;
+    }
+    flush();
+    if (cues.empty() && !trim(text).empty()) {
+        if (error) *error = "no subtitles found";
+        return false;
+    }
+    std::stable_sort(cues.begin(), cues.end(), [](const Cue& x, const Cue& y) { return x.start < y.start; });
+    out = std::move(cues);
+    return true;
+}
+
+std::string writeSrt(const std::vector<Cue>& cues) {
+    std::string s;
+    int n = 1;
+    for (const auto& c : cues) {
+        s += std::to_string(n++) + "\n" + stamp(c.start) + " --> " + stamp(c.end) + "\n" + c.text + "\n\n";
+    }
+    return s;
+}
+
+bool readSrtFile(const std::string& path, std::vector<Cue>& out, std::string* error) {
+    std::ifstream f(pathFromUtf8(path), std::ios::binary);
+    if (!f) {
+        if (error) *error = "cannot open " + path;
+        return false;
+    }
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return parseSrt(ss.str(), out, error);
+}
+
+bool writeSrtFile(const std::string& path, const std::vector<Cue>& cues, std::string* error) {
+    auto r = writeFileAtomic(pathFromUtf8(path), writeSrt(cues));
+    if (!r && error) *error = r.error;
+    return r.ok;
+}
+
+TitleSettings defaultCaptionStyle() {
+    TitleSettings t;
+    t.size = 0.055;
+    t.bold = true;
+    t.outline = 0.08;
+    t.shadow = true;
+    t.y = -0.38;  // lower third
+    return t;
+}
+
+EditResult addCaptions(Timeline& tl, const std::vector<Cue>& cues, int lane, const TitleSettings& style,
+                       std::vector<ObjectId>* created) {
+    const Ticks frame = tl.frameDuration();
+    for (const auto& c : cues) {
+        Ticks dur = std::max(frame, c.end - c.start);
+        Clip title = tl.makeTitle(c.text, dur);
+        title.title = style;
+        title.title.text = c.text;
+        title.name = std::string(kCaptionPrefix) + c.text.substr(0, 40);
+        ObjectId id = title.id;
+        // Captions share one lane: collision avoidance would scatter them, so connect
+        // without moving lanes by placing them sequentially on the requested lane.
+        if (auto r = tl.connect(std::move(title), c.start, lane); !r) return r;
+        if (created) created->push_back(id);
+    }
+    return {};
+}
+
+std::vector<Cue> captionsFromSequence(const Sequence& seq) {
+    std::vector<Cue> cues;
+    const std::string prefix = kCaptionPrefix;
+    for (const auto& pc : layoutSequence(seq))
+        if (pc.clip->isTitle() && pc.clip->name.rfind(prefix, 0) == 0)
+            cues.push_back({pc.range.start, pc.range.end(), pc.clip->title.text});
+    std::sort(cues.begin(), cues.end(), [](const Cue& a, const Cue& b) { return a.start < b.start; });
+    return cues;
+}
+
+}  // namespace vela

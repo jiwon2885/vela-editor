@@ -76,6 +76,7 @@ private:
     int laneHeight(int lane) const;
     int laneAt(int y) const;
     void paintClipContents(QPainter& p, const PlacedClip& pc, const QRectF& body, const Asset& a);
+    void paintClipBadges(QPainter& p, const PlacedClip& pc, const QRectF& body);
     QRectF clipRect(const PlacedClip& pc) const;
     std::optional<Hit> hitTest(QPointF p) const;
     void updateScrollRange();

@@ -1,6 +1,7 @@
 // vela-cli: headless access to the engine for scripting, CI smoke tests and debugging.
 #include "vela/core/ProjectIO.h"
 #include "vela/core/Timeline.h"
+#include "vela/interchange/Fcpxml.h"
 #include "vela/media/Export.h"
 #include "vela/media/Media.h"
 #include "vela/media/Render.h"
@@ -37,7 +38,9 @@ int usage() {
                  "  export <project.vela> <out> [--codec h264|hevc|prores|proreshq|mpeg4|ffv1]\n"
                  "                 [--encoder NAME] [--size WxH] [--bitrate BPS]\n"
                  "  verify <media>                      decode every frame and report embedded frame codes\n"
-                 "  render-frame <project.vela> <frame> <out.ppm> [--size WxH]\n";
+                 "  render-frame <project.vela> <frame> <out.ppm> [--size WxH]\n"
+                 "  export-fcpxml <project.vela> <out.fcpxml>   (FCPXML 1.10; FCP compatibility unverified)\n"
+                 "  import-fcpxml <in.fcpxml|.fcpxmld> <out.vela>\n";
     return 2;
 }
 
@@ -239,6 +242,48 @@ int cmdVerify(const std::string& path) {
     return 0;
 }
 
+void printWarnings(const FcpxmlResult& r) {
+    for (const auto& w : r.warnings) std::cerr << "warning: " << w << "\n";
+}
+
+int cmdExportFcpxml(const std::vector<std::string>& a) {
+    Project proj;
+    auto io = loadProject(pathFromUtf8(a.at(0)), proj);
+    if (!io || proj.sequences.empty()) {
+        std::cerr << "error: " << (io ? "project has no sequence" : io.error) << "\n";
+        return 1;
+    }
+    auto r = exportFcpxmlFile(proj, proj.sequences.front(), a.at(1));
+    printWarnings(r);
+    if (!r.ok) {
+        std::cerr << "error: " << r.error << "\n";
+        return 1;
+    }
+    std::cout << "wrote " << a.at(1) << "\n";
+    return 0;
+}
+
+int cmdImportFcpxml(const std::vector<std::string>& a) {
+    Project proj;
+    auto r = importFcpxmlFile(a.at(0), proj);
+    printWarnings(r);
+    if (!r.ok) {
+        std::cerr << "error: " << r.error << "\n";
+        return 1;
+    }
+    // Refresh media info from the files themselves where they exist.
+    for (auto& [id, asset] : proj.assets)
+        if (asset.online)
+            if (auto pr = probeMedia(asset.path); pr.ok) asset.info = pr.info;
+    auto io = saveProject(proj, pathFromUtf8(a.at(1)));
+    if (!io) {
+        std::cerr << "error: " << io.error << "\n";
+        return 1;
+    }
+    std::cout << "wrote " << a.at(1) << " (" << proj.assets.size() << " assets)\n";
+    return 0;
+}
+
 int cmdRenderFrame(std::vector<std::string> a) {
     Project proj;
     auto io = loadProject(pathFromUtf8(a.at(0)), proj);
@@ -283,6 +328,8 @@ int run(std::vector<std::string> args) {
         if (cmd == "export" && rest.size() >= 2) return cmdExport(rest);
         if (cmd == "verify" && rest.size() == 1) return cmdVerify(rest[0]);
         if (cmd == "render-frame" && rest.size() >= 3) return cmdRenderFrame(rest);
+        if (cmd == "export-fcpxml" && rest.size() == 2) return cmdExportFcpxml(rest);
+        if (cmd == "import-fcpxml" && rest.size() == 2) return cmdImportFcpxml(rest);
     } catch (const std::exception& e) {
         std::cerr << "error: " << e.what() << "\n";
         return 1;

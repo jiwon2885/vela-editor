@@ -4,36 +4,133 @@
 
 #include <QWidget>
 
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
 class QLabel;
 class QDoubleSpinBox;
 class QCheckBox;
+class QComboBox;
+class QFontComboBox;
 class QGroupBox;
+class QPlainTextEdit;
+class QPushButton;
+class QSlider;
+class QToolButton;
+class QVBoxLayout;
 
 namespace vela {
 
 // Shows and edits the selected clip. Only parameters that the renderer and mixer
-// actually apply are exposed.
+// actually apply are exposed. Animatable values show their value at the playhead;
+// the diamond buttons add/remove keyframes at the playhead (clip-local time), and
+// while a property has keyframes, editing it changes/creates the keyframe there.
 class Inspector : public QWidget {
     Q_OBJECT
 public:
     explicit Inspector(Document* doc, QWidget* parent = nullptr);
 
+    // Timeline playhead (sequence time); drives keyframe editing and displayed values.
+    void setPlayhead(Ticks t);
+    Ticks playhead() const { return playhead_; }
+
+signals:
+    void statusMessage(const QString& msg);
+
+protected:
+    bool eventFilter(QObject* obj, QEvent* ev) override;
+
 private:
+    struct PropRow {
+        const char* prop;
+        double ClipSettings::*field;
+        double toUi;  // UI value = model value * toUi
+        QString label;
+        QDoubleSpinBox* spin = nullptr;
+        QToolButton* key = nullptr;
+    };
+    struct ParamRow {
+        size_t effect = 0;
+        std::string name;
+        double min = 0, max = 1;
+        QSlider* slider = nullptr;
+        QDoubleSpinBox* spin = nullptr;
+        QToolButton* key = nullptr;
+    };
+    struct EffectRow {
+        QCheckBox* enabled = nullptr;
+        QLabel* lutLabel = nullptr;
+    };
+
     void refresh();
-    void apply(const QString& label, const std::function<void(ClipSettings&)>& change);
+    void refreshValues(bool fromPlayhead);
+    void rebuildEffects(const Clip& c);
+    QWidget* makePropRow(PropRow& row, double lo, double hi, double step, int decimals, const QString& suffix);
     ObjectId current() const;
+    std::optional<PlacedClip> placed() const;
+    Ticks localTime(const PlacedClip& pc) const;
+    bool playheadInside(const PlacedClip& pc) const;
+    Ticks keyTolerance() const;
+
+    void apply(const QString& label, const std::function<void(ClipSettings&)>& change);
+    void setProp(const PropRow& row, double uiValue);
+    void toggleKey(const PropRow& row);
+    void editEffects(const QString& label, const std::function<void(std::vector<Effect>&)>& change, bool preview = false);
+    void setParam(const ParamRow& row, double v, bool preview);
+    void toggleParamKey(const ParamRow& row);
+    void chooseLut(size_t effect);
+    void editTitle(const QString& label, const std::function<void(TitleSettings&)>& change);
+    void commitTitleText();
+    void pickColor(bool outline);
+    void setSpeed(int index);
+    void setTransitionFromUi(bool add);
 
     Document* doc_;
+    Ticks playhead_ = 0;
     QLabel* title_;
     QLabel* details_;
+    QCheckBox* enabled_;
     QGroupBox* videoBox_;
     QGroupBox* audioBox_;
-    QCheckBox* enabled_;
-    QDoubleSpinBox* opacity_;
-    QDoubleSpinBox* scale_;
-    QDoubleSpinBox* posX_;
-    QDoubleSpinBox* posY_;
-    QDoubleSpinBox* volume_;
+    QGroupBox* speedBox_;
+    QGroupBox* transBox_;
+    QGroupBox* titleBox_;
+    QGroupBox* effectsBox_;
+    std::vector<PropRow> videoRows_;
+    PropRow volumeRow_;
+    QDoubleSpinBox* fadeIn_;
+    QDoubleSpinBox* fadeOut_;
+    QComboBox* speed_;
+    // Transition
+    QComboBox* transType_;
+    QDoubleSpinBox* transDur_;
+    QWidget* transTypeRow_;
+    QWidget* transDurRow_;
+    QPushButton* addTrans_;
+    QPushButton* removeTrans_;
+    // Title
+    QPlainTextEdit* titleText_;
+    QFontComboBox* titleFont_;
+    QDoubleSpinBox* titleSize_;
+    QPushButton* titleColor_;
+    QDoubleSpinBox* titleOutline_;
+    QPushButton* titleOutlineColor_;
+    QCheckBox* titleShadow_;
+    QCheckBox* titleBold_;
+    QComboBox* titleAlign_;
+    QDoubleSpinBox* titleX_;
+    QDoubleSpinBox* titleY_;
+    bool titleDirty_ = false;
+    ObjectId titleClip_ = 0;
+    // Effects
+    QVBoxLayout* effectsLay_;
+    QWidget* effectsList_ = nullptr;
+    QLabel* effectsEmpty_;
+    std::string effectsSignature_;
+    std::vector<ParamRow> paramRows_;
+    std::vector<EffectRow> effectRows_;
     bool updating_ = false;
 };
 

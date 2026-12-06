@@ -299,6 +299,7 @@ void TimelineWidget::paintEvent(QPaintEvent*) {
         const Asset* a = doc_->project().findAsset(c.assetId);
         QColor fill = theme::clipVideo();
         if (c.isGap()) fill = theme::clipGap();
+        else if (c.isTitle()) fill = theme::clipTitle();
         else if (a && (!a->info.hasVideo || !c.settings.videoEnabled)) fill = theme::clipAudio();
         if (a && !a->online) fill = theme::clipOffline();
         if (!c.settings.enabled) fill = fill.darker(170);
@@ -332,6 +333,26 @@ void TimelineWidget::paintEvent(QPaintEvent*) {
                            QString::fromStdString(formatTimecode(c.duration, rate)));
             }
         }
+        if (!c.isGap()) paintClipBadges(p, pc, body);
+    }
+    // Transitions: a translucent bow-tie centred on the edit point after the clip.
+    for (const auto& pc : placed) {
+        const Clip& c = *pc.clip;
+        if (pc.depth != 0 || c.transitionOut <= 0) continue;
+        const Ticks half = c.transitionOut / 2;
+        const QRectF r = clipRect(pc);
+        const double x0 = xOf(pc.range.end() - half), x1 = xOf(pc.range.end() + (c.transitionOut - half));
+        if (x1 < 0 || x0 > width()) continue;
+        QRectF band(x0, r.top() + 1, std::max(4.0, x1 - x0), r.height() - 2);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        QPainterPath tie;
+        tie.addRoundedRect(band, 3, 3);
+        p.fillPath(tie, theme::transitionBand());
+        p.setPen(QPen(theme::transitionLine(), 1.2));
+        p.drawPath(tie);
+        p.drawLine(band.topLeft(), band.bottomRight());
+        p.drawLine(band.bottomLeft(), band.topRight());
+        p.setRenderHint(QPainter::Antialiasing, false);
     }
 
     // Markers
@@ -598,6 +619,62 @@ void TimelineWidget::leaveEvent(QEvent*) {
 void TimelineWidget::setMediaCache(MediaCache* cache) {
     cache_ = cache;
     if (cache_) connect(cache_, &MediaCache::updated, this, qOverload<>(&QWidget::update));
+}
+
+// Speed badge (retimed clips) and keyframe ticks along the bottom edge.
+void TimelineWidget::paintClipBadges(QPainter& p, const PlacedClip& pc, const QRectF& body) {
+    const Clip& c = *pc.clip;
+    if (c.kind == ClipKind::Media && c.isRetimed() && body.width() > 30) {
+        QString label;
+        if (c.speed.num == 0) {
+            label = tr("Freeze");
+        } else {
+            const Rational s = c.speed.reduced();
+            label = QString::number(100.0 * std::abs(s.toDouble()), 'g', 4) + "%";
+            if (s.num < 0) label = QStringLiteral("◀ ") + label;
+        }
+        p.save();
+        QFont f = p.font();
+        f.setPointSizeF(f.pointSizeF() * 0.9);
+        f.setBold(true);
+        p.setFont(f);
+        const QFontMetricsF fm(f);
+        const double bw = fm.horizontalAdvance(label) + 8, bh = fm.height() + 2;
+        QRectF badge(body.right() - bw - 3, body.top() + 3, bw, bh);
+        if (badge.left() > body.left() + 2) {
+            const double sp = std::abs(c.speed.toDouble());
+            QColor bg = c.speed.num == 0 || sp < 1.0 ? theme::speedBadgeSlow() : theme::speedBadgeFast();
+            if (c.speed.num < 0) bg = theme::accent();
+            p.setRenderHint(QPainter::Antialiasing, true);
+            QPainterPath path;
+            path.addRoundedRect(badge, 3, 3);
+            p.fillPath(path, bg);
+            p.setPen(Qt::black);
+            p.drawText(badge, Qt::AlignCenter, label);
+        }
+        p.restore();
+    }
+    // Keyframes of clip properties and effect parameters (clip-local times).
+    std::vector<Ticks> times;
+    for (const auto& [name, keys] : c.settings.keyframes)
+        for (const auto& k : keys) times.push_back(k.t);
+    for (const auto& e : c.effects)
+        for (const auto& [name, param] : e.params)
+            for (const auto& k : param.keys) times.push_back(k.t);
+    if (times.empty() || body.height() < 16) return;
+    std::sort(times.begin(), times.end());
+    times.erase(std::unique(times.begin(), times.end()), times.end());
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(QPen(QColor(0, 0, 0, 160), 1));
+    p.setBrush(theme::keyframeTick());
+    const double y = body.bottom() - 5;
+    for (Ticks t : times) {
+        const double x = xOf(pc.range.start + (t - c.start));
+        if (x < body.left() - 1 || x > body.right() + 1) continue;
+        p.drawPolygon(QPolygonF({QPointF(x, y - 4), QPointF(x + 4, y), QPointF(x, y + 4), QPointF(x - 4, y)}));
+    }
+    p.setBrush(Qt::NoBrush);
+    p.setRenderHint(QPainter::Antialiasing, false);
 }
 
 void TimelineWidget::paintClipContents(QPainter& p, const PlacedClip& pc, const QRectF& body, const Asset& a) {

@@ -20,19 +20,37 @@ Status: Pending · In Progress · Testing · Blocked · Completed (see HARNESS.m
 | T0-11 | Harness docs | — | All 15 documents exist and are consistent | Completed | Files in repo root |
 | T0-12 | Research: FCP behavior, OSS/licensing, REA | — | Reports with sources; decision records | Completed | `docs/research/*`, RESEARCH.md (REA not installed: reasons §4) |
 
-## Phase 1 — Core editor (planned; detailed criteria are written when each task starts)
-| ID | Task | Status |
-|---|---|---|
-| T1-HWDEC | Hardware decode (D3D11VA / VideoToolbox) + fallback + frame cache budget | Pending |
-| T1-JKL | Skimming, reverse/shuttle JKL, playback speed, full-screen viewer | Pending |
-| T1-RANGE | Range selection, source viewer In/Out, 3-point edits, replace edits | Pending |
-| T1-THUMBS | Timeline filmstrip thumbnails + audio waveforms (cached, async) | Pending |
-| T1-AUDIO | Expanded audio / split edits / detach audio / audio lanes | Pending |
-| T1-STORY | Connected storylines, lift/overwrite to primary, multi-clip drag | Pending |
-| T1-RELINK | Relink dialog, project backups, recovery hardening | Pending |
-| T1-ROT | Apply display rotation (phone video) in decode/render | Pending |
-| T1-EXPORT | Verify every codec per platform; presets; MOV/MP4 options | Pending |
-| T1-TESTDATA | VFR, 44.1k, multi-track, long, 4K HEVC, corrupted, stills, rotation test media | Pending |
-| T1-PERF | Baseline measurements (PERFORMANCE.md) | Pending |
+## Phase 1 — Core editor
+"CI" means GitHub Actions on Windows x64 and macOS arm64. "Local" means the Windows dev PC (GTX 1660).
 
-Phases 2–4: see ROADMAP.md. Tasks get added here when a phase starts.
+| ID | Task | Status | Evidence / remaining |
+|---|---|---|---|
+| T1-HWDEC | Hardware decode (D3D11VA / VideoToolbox) + software fallback | Testing | Implemented in VideoDecoder (shared device, get_format fallback, VELA_HWDEC=0). All decode tests pass with it enabled (CI 659715e, local). Remaining: confirm the HW path is actually active on a real GPU (log `usingHardware()`); frame cache budget |
+| T1-JKL | Skimming, J/K/L shuttle (reverse, 2x-32x), edit at skimmer | Testing | Implemented (Playback, TimelineWidget); GUI playback test passes. Remaining: off-1x audio is silent (pitch-corrected scrub audio later); full-screen viewer |
+| T1-RANGE | Range selection (I/O, Range tool), source In/Out, 3-point edits, range delete | Completed | GUI test "source In/Out drives a 3-point edit" (local + CI 659715e); marked ranges persist (test_projectio) |
+| T1-THUMBS | Timeline filmstrips + audio waveforms (async, memory-bounded) | Testing | MediaCache (48 MB LRU, 2 threads). Fixed a Windows loader-lock deadlock (thread_local decoders). Remaining: visual check on a real display |
+| T1-AUDIO | Detach audio / split edits | Completed | Timeline::detachAudio + core test + GUI test (save/reopen with detached audio) |
+| T1-STORY | Connected storylines (create/break apart), lift, overwrite to primary | Completed | Spec tests T21, T27, T28 + Blade All in storylines (B-017) pass on CI |
+| T1-RELINK | Relink offline/moved media | Testing | Document::relinkAsset with compatibility checks; browser context menu. Remaining: GUI test |
+| T1-ROT | Display rotation (phone video) | Completed | test "display rotation metadata is applied" (90/180/270) on CI |
+| T1-EXPORT | Every codec per platform; presets | Completed | test "every available codec exports frame-exact output" (H.264/HEVC/ProRes/MPEG-4 where available). Local: h264_nvenc 1080p 60 fps; macOS CI: VideoToolbox. Presets in the dialog |
+| T1-TESTDATA | VFR, 44.1k, multi-track, long, 4K HEVC, corrupted, stills | Pending | Corrupted/missing covered; others remain |
+| T1-PERF | Baseline measurements | In Progress | Idle RSS 81 MB, local NVENC export 60 fps (PERFORMANCE.md) |
+
+## Phase 2 — Professional features
+| ID | Task | Status | Evidence / remaining |
+|---|---|---|---|
+| T2-MODEL | Keyframes, effects, transitions, retime, titles, fades in model + format v2 | Completed | core tests (retiming, transitions, keyframes, titles) on CI 872fdd9+ |
+| T2-RENDER | Renderer: effect chains, keyframed transform + rotation, dissolve/dip/wipe, retime, titles; mixer: fades, keyframed volume, crossfades, retimed audio | Completed | media tests (speed/reverse/freeze frame codes, dissolve mix, opacity keyframes, 180 rotation, title pixels, fade-in) local + CI |
+| T2-FX | Effects library: color, wheels, LUT (.cube), blur, sharpen, chroma key, crop, flip, vignette, B&W; scopes | Completed | test_effects.cpp (24 cases) |
+| T2-UI | Inspector (keyframes, effects, titles, speed, transitions), effects browser, scopes panel | In Progress | UI agent working |
+| T2-FCPXML | FCPXML 1.10 export / 1.8-1.15 import | Testing | test_fcpxml (spec example, round trip) local precheck. **FCP compatibility unverified** (needs real FCP). Remaining: app menu, CI run |
+| T2-SRT | SRT import/export, captions as title clips | Testing | test_srt local precheck. Remaining: app menu |
+| T2-COMPOUND | Compound clips, multicam | Pending | |
+| T2-PROXY | Proxy media, background render, render queue | Pending | |
+| T2-AUDIOFX | EQ, noise reduction, meters, limiter | Pending | |
+| T2-PREFS | Shortcut editor, workspaces, presets | Pending | |
+
+## Phase 3 — AI (planned)
+Captions (whisper.cpp), silence detection/removal, scene detection, loudness normalization (libebur128),
+highlights/shorts with reframe, filler-word removal, natural-language commands. On-device only.

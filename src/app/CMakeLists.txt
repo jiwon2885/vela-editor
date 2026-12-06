@@ -14,11 +14,13 @@ add_library(vela_ui STATIC
     ExportDialog.cpp ExportDialog.h
     Theme.cpp Theme.h
     MediaCache.cpp MediaCache.h
+    EffectsBrowser.cpp EffectsBrowser.h
+    ScopesWidget.cpp ScopesWidget.h
 )
 set_target_properties(vela_ui PROPERTIES AUTOMOC ON)
 target_include_directories(vela_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(vela_ui PUBLIC VELA_VERSION="${PROJECT_VERSION}")
-target_link_libraries(vela_ui PUBLIC vela_media vela_qtext Qt6::Widgets Qt6::Multimedia)
+target_link_libraries(vela_ui PUBLIC vela_media vela_qtext vela_interchange Qt6::Widgets Qt6::Multimedia)
 
 qt_add_executable(Vela WIN32 MACOSX_BUNDLE main.cpp)
 target_link_libraries(Vela PRIVATE vela_ui)

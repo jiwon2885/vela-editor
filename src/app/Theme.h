@@ -29,5 +29,11 @@ inline QColor skimmer() { return {226, 92, 82}; }
 inline QColor snapGuide() { return {242, 170, 60}; }
 inline QColor marker() { return {86, 160, 230}; }
 inline QColor accent() { return {74, 140, 230}; }
+inline QColor clipTitle() { return {118, 78, 168}; }
+inline QColor transitionBand() { return {236, 236, 242, 70}; }
+inline QColor transitionLine() { return {236, 236, 242, 200}; }
+inline QColor speedBadgeSlow() { return {230, 150, 60}; }
+inline QColor speedBadgeFast() { return {90, 190, 120}; }
+inline QColor keyframeTick() { return {250, 214, 90}; }
 
 }  // namespace vela::theme

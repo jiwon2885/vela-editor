@@ -2,6 +2,9 @@
 // mouse (Qt Test), then check the document, playback and exported files.
 // Automates TEST_PLAN.md §4 (manual scenario) so it runs on every CI build.
 #include "Document.h"
+#include "EffectsBrowser.h"
+#include "Inspector.h"
+#include "ScopesWidget.h"
 #include "MainWindow.h"
 #include "Playback.h"
 #include "TimelineWidget.h"
@@ -10,6 +13,7 @@
 
 #include "vela/core/ProjectIO.h"
 #include "vela/media/Media.h"
+#include "vela/media/Render.h"
 #include "vela/media/TestMedia.h"
 
 #define CATCH_CONFIG_RUNNER
@@ -18,11 +22,21 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDoubleSpinBox>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QSlider>
+#include <QToolButton>
 #include <QListWidget>
 #include <QSignalSpy>
 #include <QTest>
 
+#include <algorithm>
 #include <filesystem>
+#include <map>
+#include <set>
 #include <random>
 
 using namespace vela;
@@ -220,6 +234,332 @@ TEST_CASE("GUI: save, reopen, export and verify the movie") {
     CHECK(r.ticksToNearestFrame(dec.info().duration) == 180);
     CHECK(readFrameCode(*dec.frameAt(r.frameToTicks(10))) == 10);
     CHECK(readFrameCode(*dec.frameAt(r.frameToTicks(100))) == 10);  // second clip, its frame 10
+}
+
+
+namespace {
+
+// Largest |R-G|, |G-B| over the image (0 for a greyscale picture).
+int maxChroma(const Image& img) {
+    int m = 0;
+    for (size_t i = 0; i + 3 < img.pixels.size(); i += 4) {
+        int r = img.pixels[i], gg = img.pixels[i + 1], b = img.pixels[i + 2];
+        m = std::max({m, std::abs(r - gg), std::abs(gg - b)});
+    }
+    return m;
+}
+
+int64_t brightness(const Image& im) {
+    int64_t s = 0;
+    for (size_t i = 0; i + 3 < im.pixels.size(); i += 4) s += im.pixels[i] + im.pixels[i + 1] + im.pixels[i + 2];
+    return s;
+}
+
+ImagePtr renderAt(Gui& g, Ticks t) {
+    FrameRenderer fr;
+    auto snap = g.doc->snapshot();
+    return fr.render(snap->project, snap->sequence(), t, 160, 90);
+}
+
+void appendClip(Gui& g, const QString& path) {
+    g.w.importPaths({path});
+    selectAsset(g.w, int(g.doc->project().assets.size()) - 1);
+    action(g.w, "Append to Storyline")->trigger();
+}
+
+}  // namespace
+
+TEST_CASE("GUI: no two actions share a shortcut") {
+    Gui g;
+    std::map<QString, QString> seen;
+    for (QAction* a : g.w.findChildren<QAction*>()) {
+        for (const QKeySequence& k : a->shortcuts()) {
+            if (k.isEmpty()) continue;
+            QString key = k.toString(QKeySequence::PortableText);
+            auto it = seen.find(key);
+            INFO(key.toStdString() << ": " << a->text().toStdString() << " / "
+                                   << (it == seen.end() ? std::string() : it->second.toStdString()));
+            CHECK(it == seen.end());
+            seen[key] = a->text();
+        }
+    }
+    CHECK(seen.count("Ctrl+T") == 1);
+    CHECK(seen.count("Ctrl+Shift+T") == 1);
+    CHECK(seen.count("Ctrl+7") == 1);
+}
+
+TEST_CASE("GUI: effect from the Effects browser, parameter edited in the Inspector") {
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    REQUIRE(g.seq().primary.size() == 1);
+    const ObjectId id = g.seq().primary[0].id;
+    const Ticks t10 = g.rate().frameToTicks(10);
+    CHECK(maxChroma(*renderAt(g, t10)) > 20);  // the test pattern is colourful
+
+    auto* fx = g.w.findChild<EffectsBrowser*>();
+    REQUIRE(fx);
+    auto* apply = fx->findChild<QPushButton*>("effectsApply");
+    REQUIRE(apply);
+    REQUIRE(fx->selectItem(EffectsBrowser::EffectsPage, "black-white"));
+    g.doc->setSelection({});
+    CHECK_FALSE(apply->isEnabled());  // nothing to apply to
+    g.doc->setSelection({id});
+    REQUIRE(apply->isEnabled());
+    QTest::mouseClick(apply, Qt::LeftButton);
+    REQUIRE(g.seq().primary[0].effects.size() == 1);
+    CHECK(g.seq().primary[0].effects[0].type == "black-white");
+    CHECK(maxChroma(*renderAt(g, t10)) <= 1);  // R == G == B
+
+    // Inspector: the effect's Amount spin box -> 0 turns the effect off visually.
+    auto* amount = g.w.findChild<QDoubleSpinBox*>("fx-0-amount");
+    REQUIRE(amount);
+    CHECK(amount->value() == 1.0);
+    amount->setValue(0.0);
+    CHECK(g.seq().primary[0].effects[0].params.at("amount").value == 0.0);
+    CHECK(maxChroma(*renderAt(g, t10)) > 20);
+
+    // Slider drag: live preview, one undo step.
+    auto* slider = g.w.findChild<QSlider*>("fxSlider-0-amount");
+    REQUIRE(slider);
+    slider->setSliderDown(true);
+    slider->setValue(300);
+    slider->setValue(500);
+    CHECK(g.seq().primary[0].effects[0].params.at("amount").value == 0.5);
+    slider->setSliderDown(false);
+    CHECK(g.seq().primary[0].effects[0].params.at("amount").value == 0.5);
+    CHECK(amount->value() == 0.5);
+
+    // Enable checkbox
+    auto* enabled = g.w.findChild<QCheckBox*>("fxEnabled-0");
+    REQUIRE(enabled);
+    enabled->setChecked(false);
+    CHECK_FALSE(g.seq().primary[0].effects[0].enabled);
+
+    // A second effect, then reorder and remove through the Inspector buttons.
+    REQUIRE(fx->selectItem(EffectsBrowser::EffectsPage, "blur"));
+    REQUIRE(fx->applyCurrent());
+    REQUIRE(g.seq().primary[0].effects.size() == 2);
+    QApplication::processEvents();
+    auto* up = g.w.findChild<QToolButton*>("fxUp-1");
+    REQUIRE(up);
+    up->click();
+    CHECK(g.seq().primary[0].effects[0].type == "blur");
+    QApplication::processEvents();
+    auto* remove = g.w.findChild<QToolButton*>("fxRemove-0");
+    REQUIRE(remove);
+    remove->click();
+    QApplication::processEvents();
+    REQUIRE(g.seq().primary[0].effects.size() == 1);
+    CHECK(g.seq().primary[0].effects[0].type == "black-white");
+
+    // Undo walks back every step: remove, reorder, add blur, disable, slider, spin, add.
+    for (int i = 0; i < 4; ++i) action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].effects.size() == 1);
+    CHECK(g.seq().primary[0].effects[0].enabled);
+    CHECK(g.seq().primary[0].effects[0].params.at("amount").value == 0.5);
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].effects[0].params.at("amount").value == 0.0);
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].effects[0].params.at("amount").value == 1.0);
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].effects.empty());
+    CHECK(maxChroma(*renderAt(g, t10)) > 20);
+}
+
+TEST_CASE("GUI: Add Cross Dissolve (Ctrl+T) and the Inspector transition controls") {
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    // Blade in the middle so both sides of the edit have media handles.
+    g.play->seek(g.rate().frameToTicks(45));
+    action(g.w, "Blade")->trigger();
+    REQUIRE(g.seq().primary.size() == 2);
+    g.doc->setSelection({});
+    g.play->seek(g.rate().frameToTicks(40));  // edit nearest the playhead
+    QAction* dissolve = action(g.w, "Add Cross Dissolve");
+    CHECK(dissolve->shortcut() == QKeySequence("Ctrl+T"));
+    dissolve->trigger();
+    CHECK(g.seq().primary[0].transitionOut == kTicksPerSecond);
+    CHECK(g.seq().primary[0].transitionType == "cross-dissolve");
+
+    // Inspector: change the type and ask for a too-long duration (clamped to what fits).
+    g.doc->setSelection({g.seq().primary[0].id});
+    auto* type = g.w.findChild<QComboBox*>("transitionType");
+    auto* dur = g.w.findChild<QDoubleSpinBox*>("transitionDuration");
+    REQUIRE(type);
+    REQUIRE(dur);
+    CHECK(dur->value() == 1.0);
+    type->setCurrentIndex(type->findData("dip-to-black"));
+    emit type->activated(type->currentIndex());
+    CHECK(g.seq().primary[0].transitionType == "dip-to-black");
+    dur->setValue(5.0);
+    CHECK(g.seq().primary[0].transitionOut == g.rate().frameToTicks(45));
+
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].transitionOut == kTicksPerSecond);
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].transitionType == "cross-dissolve");
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].transitionOut == 0);
+
+    // Effects browser: Wipe on the selected clip's edit.
+    auto* fx = g.w.findChild<EffectsBrowser*>();
+    REQUIRE(fx->selectItem(EffectsBrowser::TransitionsPage, "wipe"));
+    REQUIRE(fx->applyCurrent());
+    CHECK(g.seq().primary[0].transitionType == "wipe");
+    CHECK(g.seq().primary[0].transitionOut == kTicksPerSecond);
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].transitionOut == 0);
+}
+
+TEST_CASE("GUI: retime to 50% from the menu, fades, Inspector speed") {
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    const ObjectId id = g.seq().primary[0].id;
+    g.doc->setSelection({id});
+    action(g.w, "Slow 50%")->trigger();
+    CHECK(g.seq().primary[0].duration == g.rate().frameToTicks(180));
+    CHECK(g.seq().primary[0].speed == Rational(1, 2));
+    auto* speed = g.w.findChild<QComboBox*>("speed");
+    REQUIRE(speed);
+    CHECK(speed->currentText().contains("50%"));
+
+    // Inspector speed combo: 200 %.
+    int fast = speed->findText("Fast 200%");
+    REQUIRE(fast >= 0);
+    speed->setCurrentIndex(fast);
+    emit speed->activated(fast);
+    CHECK(g.seq().primary[0].duration == g.rate().frameToTicks(45));
+
+    action(g.w, "Fade Audio In/Out")->trigger();
+    CHECK(g.seq().primary[0].settings.fadeIn == g.rate().frameToTicks(15));
+    CHECK(g.seq().primary[0].settings.fadeOut == g.rate().frameToTicks(15));
+    auto* fadeIn = g.w.findChild<QDoubleSpinBox*>("fadeIn");
+    REQUIRE(fadeIn);
+    CHECK(fadeIn->value() == 0.5);
+    fadeIn->setValue(1.0);
+    CHECK(g.seq().primary[0].settings.fadeIn == g.rate().frameToTicks(30));
+
+    action(g.w, "Undo")->trigger();
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].settings.fadeIn == 0);
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].duration == g.rate().frameToTicks(180));
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].duration == g.rate().frameToTicks(90));
+    CHECK_FALSE(g.seq().primary[0].isRetimed());
+}
+
+TEST_CASE("GUI: Add Title and edit its text in the Inspector") {
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    g.play->seek(g.rate().frameToTicks(10));
+    action(g.w, "Add Title")->trigger();
+    REQUIRE(g.seq().primary[0].anchored.size() == 1);
+    const Clip& t = g.seq().primary[0].anchored[0];
+    CHECK(t.isTitle());
+    CHECK(t.lane == 1);
+    CHECK(t.duration == 4 * kTicksPerSecond);
+    const ObjectId tid = t.id;
+    REQUIRE(g.doc->selection() == std::set<ObjectId>{tid});
+
+    auto* text = g.w.findChild<QPlainTextEdit*>("titleText");
+    REQUIRE(text);
+    REQUIRE(text->isVisible());
+    CHECK(text->toPlainText() == "Title");
+    text->setFocus();
+    text->setPlainText("Hello Vela");
+    QTest::keyClick(text, Qt::Key_Return, Qt::ControlModifier);
+    CHECK(g.seq().primary[0].anchored[0].title.text == "Hello Vela");
+    CHECK(g.seq().primary[0].anchored[0].name == "Hello Vela");
+
+    auto* size = g.w.findChild<QDoubleSpinBox*>("titleSize");
+    REQUIRE(size);
+    size->setValue(20);
+    CHECK(g.seq().primary[0].anchored[0].title.size == 0.2);
+
+    // The title is rendered over the clip (the rasterizer is installed in main()).
+    CHECK(hasTitleRasterizer());
+    auto withTitle = renderAt(g, g.rate().frameToTicks(20));
+    action(g.w, "Undo")->trigger();
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].anchored[0].title.text == "Title");
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].anchored.empty());
+    auto without = renderAt(g, g.rate().frameToTicks(20));
+    CHECK(withTitle->pixels != without->pixels);
+}
+
+TEST_CASE("GUI: keyframe opacity at two playhead positions with the Inspector") {
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    const ObjectId id = g.seq().primary[0].id;
+    g.doc->setSelection({id});
+    auto* key = g.w.findChild<QToolButton*>(QString("key-") + prop::kOpacity);
+    auto* opacity = g.w.findChild<QDoubleSpinBox*>(prop::kOpacity);
+    REQUIRE(key);
+    REQUIRE(opacity);
+
+    g.play->seek(g.rate().frameToTicks(10));
+    REQUIRE(key->isEnabled());
+    key->click();
+    g.play->seek(g.rate().frameToTicks(60));
+    key->click();
+    opacity->setValue(20);  // with keyframes: changes the keyframe at the playhead
+    {
+        const auto& kf = g.seq().primary[0].settings.keyframes;
+        REQUIRE(kf.count(prop::kOpacity) == 1);
+        const auto& keys = kf.at(prop::kOpacity);
+        REQUIRE(keys.size() == 2);
+        CHECK(keys[0].t == g.rate().frameToTicks(10));
+        CHECK(keys[0].v == 1.0);
+        CHECK(keys[1].t == g.rate().frameToTicks(60));
+        CHECK(keys[1].v == 0.2);
+        CHECK(g.seq().primary[0].settings.opacity == 1.0);  // base value untouched
+    }
+
+    // The Inspector shows the interpolated value at the playhead.
+    g.play->seek(g.rate().frameToTicks(35));
+    CHECK(std::abs(opacity->value() - 60.0) < 1.0);
+    CHECK(key->text() == QStringLiteral("◇"));
+    g.play->seek(g.rate().frameToTicks(60));
+    CHECK(key->text() == QStringLiteral("◆"));
+    CHECK(opacity->value() == 20.0);
+
+    // Rendering follows the animation: darker at frame 60 than at frame 10.
+    CHECK(brightness(*renderAt(g, g.rate().frameToTicks(60))) < brightness(*renderAt(g, g.rate().frameToTicks(10))) / 2);
+
+    // Toggle again removes the keyframe at the playhead.
+    key->click();
+    CHECK(g.seq().primary[0].settings.keyframes.at(prop::kOpacity).size() == 1);
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].settings.keyframes.at(prop::kOpacity).size() == 2);
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].settings.keyframes.at(prop::kOpacity)[1].v == 1.0);
+    action(g.w, "Undo")->trigger();
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].settings.keyframes.empty());
+}
+
+TEST_CASE("GUI: Video Scopes show the viewer frame") {
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    auto* scopes = g.w.findChild<ScopesWidget*>();
+    REQUIRE(scopes);
+    CHECK_FALSE(scopes->isVisible());
+    QAction* act = action(g.w, "Video Scopes");
+    CHECK(act->shortcut() == QKeySequence("Ctrl+7"));
+    act->trigger();
+    REQUIRE(scopes->isVisible());
+    g.play->seek(g.rate().frameToTicks(20));
+    REQUIRE(QTest::qWaitFor([&] { return !scopes->scopeImage().isNull(); }, 10000));
+    const int n = scopes->updateCount();
+    CHECK(n >= 1);
+    QImage wave = scopes->scopeImage();
+    scopes->setScopeType(ScopeType::Vectorscope);
+    CHECK(scopes->updateCount() == n + 1);
+    CHECK(scopes->scopeImage() != wave);
+    act->trigger();
+    CHECK_FALSE(scopes->isVisible());
 }
 
 

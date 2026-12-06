@@ -31,6 +31,7 @@ find_package(nlohmann_json CONFIG REQUIRED)
 find_package(FFMPEG REQUIRED)  # vcpkg-provided FindFFMPEG wrapper (LGPL build, see LICENSES.md)
 
 add_subdirectory(src/core)
+add_subdirectory(src/interchange)
 add_subdirectory(src/media)
 add_subdirectory(src/qtext)
 add_subdirectory(src/cli)
