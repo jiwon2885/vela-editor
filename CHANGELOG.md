@@ -8,9 +8,22 @@
 - **Color adjustment bar** (iMovie-style, View > Color Adjustments, Ctrl+6, or the palette button above the
   viewer): drag gradient sliders for brightness/contrast (one slider, three handles), saturation and colour
   temperature on the selected clips; live preview, one undo step per drag, double-click to reset, Reset All.
+- Final Cut Pro editing tools: Cut / Copy / Paste (Cmd+V inserts at the playhead) / Paste as Connected
+  Clip (Option+V); right-click clip menu; Enable/Disable Clip (V); box selection; volume line and audio
+  fade handles on clips; trim/move feedback next to the pointer; Change Duration (Ctrl+D), Extend Edit to
+  Playhead (Shift+X), Reveal in Browser (Shift+F).
+- Viewer: on-screen Transform (Shift+T: drag to move, corners to scale) and a scrub bar with In/Out.
+- Effects browser search; drag effects, transitions and titles onto the timeline.
+- Inspector values change by dragging their labels (one undo step per drag).
+- Timeline lanes scroll vertically when they do not fit; zoom slider in the timeline bar.
 - `Chan --screenshot <file>` saves a picture of the main window (UI checks).
 
 ### Changed
+- Timeline clips in Final Cut Pro style: filmstrip filling the clip, name label, audio band with the
+  waveform rising from the bottom, yellow selection; timeline bar with the sequence name and duration
+  in the middle, skimming/snapping and zoom on the right. Browser thumbnails show durations.
+- Export sizes and presets follow the sequence's shape (a vertical short at 1080p is 1080×1920); a range
+  selection can be exported on its own.
 - Professional layout proportions (like Final Cut Pro): viewer, browser and inspector share the top ~55 %,
   the timeline gets ~45 %; panel title bars, a compact viewer bar (timecode | transport | duration), smaller
   type and controls, thin scroll bars. Saved panel sizes from older versions are reset once.

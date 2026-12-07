@@ -92,3 +92,10 @@
 - Export: 2 render workers + conversion in the workers (T2-EXPORTPAR). Note: benchmark only on a quiet machine
   (other processes pushed CPU load to 67–91 % and doubled export times during this session).
 - Local: ctest 292/292, smoke passes.
+### 2026-12-08 — export speed, FCP audit, verification
+- Export: zero-copy lone clips + SSE2/NEON tone mapping (HLG 4K60 8 s: 26.3 → 14.7 s; SDR 5.9 → 5.0 s; bit-identical).
+- Audit subagent (14 gaps vs FCP/Premiere) → T2-FCPTOOLS implemented with tests.
+- CI: macOS shuttle test failed repeatedly ("dropped8 < 30"): drops came from presentation skips on the VM's slow
+  main thread; shuttle frame rate now reacts to late renders and presentation skips. GitHub Actions had a major
+  outage and macOS runner capacity problems (jobs cancelled without a runner); `scratchpad/ci_watch.sh` retries.
+- Soak (3 min, local, with exports): no growth (saw-tooth around exports; the reported slope is sampling noise).
