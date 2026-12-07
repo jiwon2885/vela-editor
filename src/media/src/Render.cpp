@@ -504,6 +504,39 @@ void FrameRenderer::drawClip(Image& canvas, const Project& project, const Clip& 
     }
 }
 
+ImagePtr FrameRenderer::directFrame(const Project& project, const Sequence& seq, Ticks t, int w, int h) {
+    const Clip* only = nullptr;
+    Ticks local = 0;
+    for (const auto& pc : layoutSequence(seq)) {
+        if (pc.clip->isStoryline() || !pc.range.contains(t) || !isVisualClip(*pc.clip, project)) continue;
+        if (only) return nullptr;  // several layers: composite
+        only = pc.clip;
+        local = pc.clip->start + (t - pc.range.start);
+    }
+    if (!only || only->kind != ClipKind::Media || !only->effects.empty() || transitionAt(seq, t)) return nullptr;
+    // The transform drawClip would use, and the conditions of compositeTransformed's plain copy.
+    const auto& s = only->settings;
+    const double scale = s.animated(prop::kScale, s.scale, local), x = s.animated(prop::kPositionX, s.positionX, local),
+                 y = s.animated(prop::kPositionY, s.positionY, local), rot = s.animated(prop::kRotation, s.rotationDeg, local),
+                 opacity = s.animated(prop::kOpacity, s.opacity, local);
+    if (std::abs(std::clamp(scale, 0.01, 16.0) - 1.0) > 1e-4 || std::fmod(std::abs(rot), 360.0) > 1e-9 ||
+        std::lround(x * w) != 0 || std::lround(y * h) != 0 || std::lround(std::clamp(opacity, 0.0, 1.0) * 255.0) != 255 ||
+        s.blendMode != BlendMode::Normal)
+        return nullptr;
+    const Asset* asset = videoAsset(*only, project);
+    if (!asset) return nullptr;
+    frameAssetUses_.clear();
+    frameAssetUses_[asset->id] = 1;
+    frameUsesUnknown_ = false;
+    const auto t0 = ProfClock::now();
+    const Ticks media = only->displayTime(local, asset->info.frameRate);
+    VideoDecoder* dec = acquire(*asset, media);
+    ImagePtr frame = dec ? dec->frameAt(media, w, h) : nullptr;
+    stats_.decodeMs += msSince(t0);
+    if (!frame || frame->width != w || frame->height != h || frame->hasAlpha) return nullptr;  // letterboxed etc.
+    return frame;
+}
+
 ImagePtr FrameRenderer::render(const Project& project, const Sequence& seq, Ticks t, int w, int h) {
     const auto start = ProfClock::now();
     ++frame_;
@@ -513,6 +546,15 @@ ImagePtr FrameRenderer::render(const Project& project, const Sequence& seq, Tick
         const Asset* a = it->proxy ? project.findAsset(it->assetId) : nullptr;
         if (it->proxy && (!useProxies_ || !a || a->proxyPath != it->path)) it = pool_.erase(it);
         else ++it;
+    }
+    // A single opaque full-frame picture with nothing to composite (one media clip, no
+    // effects, identity transform, no transition): the decoded picture is the result, so it
+    // is returned as is instead of being copied onto a black canvas (the copy and the clear
+    // were ~66 MB of memory traffic per 4K frame). Same pixels as the general path below.
+    if (ImagePtr direct = directFrame(project, seq, t, w, h)) {
+        ++stats_.frames;
+        stats_.totalMs += msSince(start);
+        return direct;
     }
     // A recycled buffer (released by the consumer of an earlier frame) or a new one.
     std::shared_ptr<Image> out = outputs_->acquire(w, h);

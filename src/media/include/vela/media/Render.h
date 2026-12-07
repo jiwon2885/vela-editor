@@ -87,6 +87,8 @@ public:
     // transparent canvas (nesting limited to kMaxCompoundDepth), then get the clip's own
     // effects and transform like any other picture. Multicam clips show their active
     // video angle at multicam time (the clip's local time) minus the angle's sync offset.
+    // The result is immutable and may be shared with the decoder's cache (a lone full-frame
+    // clip); its pts is then the media time.
     ImagePtr render(const Project& project, const Sequence& seq, Ticks t, int w, int h);
     void clear();
     size_t decoderCount() const { return pool_.size(); }
@@ -126,6 +128,8 @@ private:
     void drawClip(Image& canvas, const Project& project, const Clip& c, Ticks local, double weight, int depth);
     // Composites every visible clip of `seq` at t over `out` (compound clips recurse).
     void renderInto(Image& out, const Project& project, const Sequence& seq, Ticks t, int depth);
+    // The decoded picture itself when it alone is the frame (see render()), else null.
+    ImagePtr directFrame(const Project& project, const Sequence& seq, Ticks t, int w, int h);
 
     std::list<Entry> pool_;
     // Clips of the current top-level frame per video asset (decoder sharing, acquireFile);

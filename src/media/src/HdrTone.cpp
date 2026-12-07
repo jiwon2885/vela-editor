@@ -10,6 +10,14 @@ extern "C" {
 #include <cmath>
 #include <vector>
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define VELA_SIMD_NEON 1
+#elif defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define VELA_SIMD_SSE2 1
+#endif
+
 namespace vela::detail {
 
 namespace {
@@ -85,6 +93,40 @@ struct Mobius {
     }
 };
 
+// Four floats at a time (NEON on Apple Silicon, SSE2 on x86-64, scalar elsewhere). The
+// compilers did not vectorise the arithmetic loops below on their own (MSVC: reason 1200), and
+// they are most of the cost of an HDR frame.
+#if VELA_SIMD_NEON
+using F4 = float32x4_t;
+inline F4 load4(const float* p) { return vld1q_f32(p); }
+inline void store4(float* p, F4 v) { vst1q_f32(p, v); }
+inline F4 splat(float v) { return vdupq_n_f32(v); }
+inline F4 add(F4 a, F4 b) { return vaddq_f32(a, b); }
+inline F4 mul(F4 a, F4 b) { return vmulq_f32(a, b); }
+inline F4 divv(F4 a, F4 b) { return vdivq_f32(a, b); }
+inline F4 maxv(F4 a, F4 b) { return vmaxq_f32(a, b); }
+inline F4 minv(F4 a, F4 b) { return vminq_f32(a, b); }
+inline F4 sqrtv(F4 a) { return vsqrtq_f32(a); }
+inline F4 selectGreater(F4 a, F4 b, F4 x, F4 y) { return vbslq_f32(vcgtq_f32(a, b), x, y); }  // a > b ? x : y
+inline void storeInt(int32_t* p, F4 v) { vst1q_s32(p, vcvtq_s32_f32(v)); }                     // truncates
+#elif VELA_SIMD_SSE2
+using F4 = __m128;
+inline F4 load4(const float* p) { return _mm_loadu_ps(p); }
+inline void store4(float* p, F4 v) { _mm_storeu_ps(p, v); }
+inline F4 splat(float v) { return _mm_set1_ps(v); }
+inline F4 add(F4 a, F4 b) { return _mm_add_ps(a, b); }
+inline F4 mul(F4 a, F4 b) { return _mm_mul_ps(a, b); }
+inline F4 divv(F4 a, F4 b) { return _mm_div_ps(a, b); }
+inline F4 maxv(F4 a, F4 b) { return _mm_max_ps(a, b); }
+inline F4 minv(F4 a, F4 b) { return _mm_min_ps(a, b); }
+inline F4 sqrtv(F4 a) { return _mm_sqrt_ps(a); }
+inline F4 selectGreater(F4 a, F4 b, F4 x, F4 y) {
+    const __m128 m = _mm_cmpgt_ps(a, b);
+    return _mm_or_ps(_mm_and_ps(m, x), _mm_andnot_ps(m, y));
+}
+inline void storeInt(int32_t* p, F4 v) { _mm_storeu_si128(reinterpret_cast<__m128i*>(p), _mm_cvttps_epi32(v)); }
+#endif
+
 }  // namespace
 
 HdrTransfer hdrTransferOf(int trc) {
@@ -123,11 +165,22 @@ void toneMapToSdr(const uint8_t* const rgb[3], const int strides[3], uint8_t* ds
                     G[i] = in[sg[x0 + i]];
                     B[i] = in[sb[x0 + i]];
                 }
+                const int n4 = (n + 3) & ~3;  // SIMD runs over whole groups of 4 (padding is zero)
+                for (int i = n; i < n4; ++i) R[i] = G[i] = B[i] = 0.0f;
                 if (hlg) {
+#if VELA_SIMD_NEON || VELA_SIMD_SSE2
+                    for (int i = 0; i < n4; i += 4) {
+                        F4 ys = add(add(mul(splat(0.2627f), load4(R + i)), mul(splat(0.6780f), load4(G + i))),
+                                    mul(splat(0.0593f), load4(B + i)));
+                        ys = minv(maxv(ys, splat(0.0f)), splat(1.0f));
+                        store4(T + i, mul(sqrtv(sqrtv(ys)), splat(float(kGammaSize))));
+                    }
+#else
                     for (int i = 0; i < n; ++i) {
                         const float ys = std::min(std::max(0.2627f * R[i] + 0.6780f * G[i] + 0.0593f * B[i], 0.0f), 1.0f);
                         T[i] = std::sqrt(std::sqrt(ys)) * float(kGammaSize);
                     }
+#endif
                     for (int i = 0; i < n; ++i) {
                         const int k = int(T[i]);
                         const float g = gain[k] + (gain[k + 1] - gain[k]) * (T[i] - float(k));
@@ -136,6 +189,22 @@ void toneMapToSdr(const uint8_t* const rgb[3], const int strides[3], uint8_t* ds
                         B[i] *= g;
                     }
                 }
+#if VELA_SIMD_NEON || VELA_SIMD_SSE2
+                const F4 zero = splat(0.0f), one = splat(1.0f), outScale = splat(float(kOutSize)), half = splat(0.5f);
+                const F4 cj = splat(curve.j), ca = splat(curve.a), cb = splat(curve.b), cs = splat(curve.scale), tiny = splat(1e-6f);
+                for (int i = 0; i < n4; i += 4) {
+                    const F4 r = load4(R + i), g = load4(G + i), b = load4(B + i);
+                    const F4 r7 = maxv(zero, add(add(mul(splat(m[0]), r), mul(splat(m[1]), g)), mul(splat(m[2]), b)));
+                    const F4 g7 = maxv(zero, add(add(mul(splat(m[3]), r), mul(splat(m[4]), g)), mul(splat(m[5]), b)));
+                    const F4 b7 = maxv(zero, add(add(mul(splat(m[6]), r), mul(splat(m[7]), g)), mul(splat(m[8]), b)));
+                    const F4 sig = maxv(r7, maxv(g7, b7));
+                    const F4 mapped = divv(mul(cs, add(sig, ca)), add(sig, cb));
+                    const F4 s2 = selectGreater(sig, cj, divv(mapped, maxv(sig, tiny)), one);
+                    storeInt(IR + i, add(mul(sqrtv(minv(mul(r7, s2), one)), outScale), half));
+                    storeInt(IG + i, add(mul(sqrtv(minv(mul(g7, s2), one)), outScale), half));
+                    storeInt(IB + i, add(mul(sqrtv(minv(mul(b7, s2), one)), outScale), half));
+                }
+#else
                 for (int i = 0; i < n; ++i) {
                     const float r = R[i], g = G[i], b = B[i];
                     const float r7 = std::max(0.0f, m[0] * r + m[1] * g + m[2] * b);
@@ -148,6 +217,7 @@ void toneMapToSdr(const uint8_t* const rgb[3], const int strides[3], uint8_t* ds
                     IG[i] = int(std::sqrt(std::min(g7 * s2, 1.0f)) * float(kOutSize) + 0.5f);
                     IB[i] = int(std::sqrt(std::min(b7 * s2, 1.0f)) * float(kOutSize) + 0.5f);
                 }
+#endif
                 uint8_t* d = drow + size_t(x0) * 4;
                 for (int i = 0; i < n; ++i, d += 4) {
                     d[0] = out[IR[i]];
