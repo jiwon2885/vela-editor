@@ -6,6 +6,7 @@
 #include "AiPanel.h"
 #include "AngleViewer.h"
 #include "AudioMeter.h"
+#include "ColorBar.h"
 #include "EffectsBrowser.h"
 #include "ExportDialog.h"
 #include "Icons.h"
@@ -52,6 +53,7 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStandardPaths>
@@ -238,6 +240,22 @@ void MainWindow::buildUi() {
     const theme::PanelHeader viewerHeader = theme::panelHeader(QString());
     viewerTitle_ = viewerHeader.title;
     vl->addWidget(viewerHeader.widget);
+    // iMovie-style colour adjustment bar (View > Color Adjustments, or the palette button).
+    colorBar_ = new ColorBar(doc_);
+    colorBar_->setVisible(QSettings().value("view/colorBar", false).toBool());
+    vl->addWidget(colorBar_);
+    connect(doc_, &Document::selectionChanged, colorBar_, &ColorBar::refresh);
+    connect(doc_, &Document::changed, colorBar_, &ColorBar::refresh);
+    colorBtn_ = new QToolButton;
+    colorBtn_->setObjectName("colorBarButton");
+    colorBtn_->setIcon(icons::icon(icons::Id::ColorAdjust));
+    colorBtn_->setIconSize(QSize(16, 16));
+    colorBtn_->setAutoRaise(true);
+    colorBtn_->setCheckable(true);
+    colorBtn_->setChecked(colorBar_->isVisibleTo(viewerPanel));
+    colorBtn_->setToolTip(tr("Color adjustments: brightness, contrast, saturation and temperature (Ctrl+6)"));
+    connect(colorBtn_, &QToolButton::toggled, this, &MainWindow::setColorBarVisible);
+    viewerHeader.layout->addWidget(colorBtn_);  // right side, before the preview options
     {
         // Viewer with the stereo level meter on its right.
         auto* row = new QHBoxLayout;
@@ -356,6 +374,7 @@ void MainWindow::buildUi() {
     auto showStatus = [this](const QString& m) { statusBar()->showMessage(m, 4000); };
     connect(inspector_, &Inspector::statusMessage, this, showStatus);
     connect(effects_, &EffectsBrowser::statusMessage, this, showStatus);
+    connect(colorBar_, &ColorBar::statusMessage, this, showStatus);
     connect(ai_, &AiPanel::statusMessage, this, showStatus);
     connect(browser_, &MediaBrowser::createProxiesRequested, this, &MainWindow::createProxyMedia);
     connect(browser_, &MediaBrowser::removeProxiesRequested, this, &MainWindow::removeProxyMedia);
@@ -610,6 +629,9 @@ void MainWindow::buildActions() {
         }
     }
     view->addSeparator();
+    colorBarAct_ = add(view, tr("Color Adjustments"), QKeySequence("Ctrl+6"), [this] { setColorBarVisible(colorBarAct_->isChecked()); });
+    colorBarAct_->setCheckable(true);
+    colorBarAct_->setChecked(colorBar_->isVisibleTo(colorBar_->parentWidget()));
     scopesAct_ = add(view, tr("Video Scopes"), QKeySequence("Ctrl+7"), [this] { scopes_->setVisible(scopesAct_->isChecked()); });
     scopesAct_->setCheckable(true);
     scopesAct_->setChecked(false);
@@ -845,6 +867,15 @@ void MainWindow::updateTitle() {
     setWindowTitle(QString("%1%2 — Chan").arg(name, doc_->isDirty() ? "*" : ""));
     setWindowModified(doc_->isDirty());
     updateViewerTitle();
+}
+
+void MainWindow::setColorBarVisible(bool on) {
+    colorBar_->setVisible(on);
+    if (on) colorBar_->refresh();
+    QSettings().setValue("view/colorBar", on);
+    QSignalBlocker b1(colorBtn_);
+    colorBtn_->setChecked(on);
+    if (colorBarAct_) colorBarAct_->setChecked(on);
 }
 
 void MainWindow::updateViewerTitle() {

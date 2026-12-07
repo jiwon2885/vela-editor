@@ -4,6 +4,7 @@
 #include "AiPanel.h"
 #include "AngleViewer.h"
 #include "AudioMeter.h"
+#include "ColorBar.h"
 #include "CurveEditor.h"
 #include "Document.h"
 #include "EffectsBrowser.h"
@@ -3002,6 +3003,81 @@ TEST_CASE("GUI: cancelling audio sync creates no multicam clip (B-037)") {
     CHECK(msg.contains("cancelled"));
     CHECK(g.seq().primary.empty());
     CHECK(g.doc->project().multicams.empty());
+}
+
+TEST_CASE("GUI: the colour bar edits brightness, contrast, saturation and temperature of the selected clips") {
+    // Handle mapping round-trips and is neutral at the defaults.
+    for (double e : {-1.5, -0.6, 0.0, 0.9, 1.5})
+        for (double c : {-1.0, -0.3, 0.0, 0.5, 1.0}) {
+            double e2 = 9, c2 = 9;
+            ColorBar::lightValues(ColorBar::lightHandles(e, c), &e2, &c2);
+            CHECK(e2 == Catch::Approx(e).margin(0.021));
+            CHECK(c2 == Catch::Approx(c).margin(0.021));
+        }
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    appendClip(g, makeMedia("gui-b.mp4", 2));
+    auto* bar = g.w.findChild<ColorBar*>();
+    REQUIRE(bar);
+    auto* toggle = g.w.findChild<QToolButton*>("colorBarButton");
+    REQUIRE(toggle);
+    toggle->setChecked(true);  // the palette button shows the bar
+    QTest::qWait(50);
+    REQUIRE(bar->isVisible());
+    // Nothing selected: disabled, nothing is edited.
+    g.doc->setSelection({});
+    CHECK_FALSE(bar->saturationSlider()->isEnabled());
+    // Drag saturation of both clips to the right end: one undo step, live while dragging.
+    g.doc->setSelection({g.seq().primary[0].id, g.seq().primary[1].id});
+    REQUIRE(bar->saturationSlider()->isEnabled());
+    AdjustSlider* sat = bar->saturationSlider();
+    const QRect r = sat->rect();
+    QTest::mousePress(sat, Qt::LeftButton, {}, QPoint(r.center().x(), r.center().y()));
+    QTest::mouseMove(sat, QPoint(r.right() - 20, r.center().y()));
+    CHECK(g.doc->inGesture());
+    QTest::mouseMove(sat, QPoint(r.right(), r.center().y()));
+    QTest::mouseRelease(sat, Qt::LeftButton, {}, QPoint(r.right(), r.center().y()));
+    CHECK_FALSE(g.doc->inGesture());
+    auto colorOf = [&](size_t i) -> const Effect* {
+        for (const Effect& e : g.seq().primary[i].effects)
+            if (e.type == "color") return &e;
+        return nullptr;
+    };
+    REQUIRE(colorOf(0));
+    REQUIRE(colorOf(1));
+    CHECK(colorOf(0)->param("saturation", 0, 1) == Catch::Approx(2.0).margin(0.05));
+    CHECK(colorOf(1)->param("saturation", 0, 1) == Catch::Approx(2.0).margin(0.05));
+    CHECK(g.doc->undoLabel() == "Adjust Saturation");
+    // Light: dragging the middle handle right brightens; temperature right warms.
+    AdjustSlider* light = bar->lightSlider();
+    const auto lh = light->handles();
+    const QRect lr = light->rect();
+    const int track = lr.width() - 2 * 8;
+    const int mx = 8 + int(lh[1] * track);
+    QTest::mousePress(light, Qt::LeftButton, {}, QPoint(mx, lr.center().y()));
+    QTest::mouseMove(light, QPoint(mx + track / 10, lr.center().y()));
+    QTest::mouseRelease(light, Qt::LeftButton, {}, QPoint(mx + track / 10, lr.center().y()));
+    CHECK(colorOf(0)->param("exposure", 0, 0) > 0.3);
+    CHECK(colorOf(0)->param("contrast", 0, 9) == Catch::Approx(0.0).margin(0.03));
+    AdjustSlider* temp = bar->temperatureSlider();
+    QTest::mouseClick(temp, Qt::LeftButton, {}, QPoint(temp->rect().right() - 10, temp->rect().center().y()));
+    CHECK(colorOf(1)->param("temperature", 0, 0) > 0.5);
+    // Double-click resets one slider; Reset All removes the adjustment; undo brings it back.
+    QTest::mouseDClick(sat, Qt::LeftButton, {}, QPoint(r.center().x(), r.center().y()));
+    CHECK(colorOf(0)->param("saturation", 0, 9) == Catch::Approx(1.0));
+    auto* resetAll = bar->findChild<QPushButton*>("colorResetAll");
+    REQUIRE(resetAll);
+    resetAll->click();
+    CHECK_FALSE(colorOf(0));
+    CHECK_FALSE(colorOf(1));
+    g.doc->undo();
+    REQUIRE(colorOf(0));
+    CHECK(colorOf(0)->param("temperature", 0, 0) > 0.5);
+    // The handles show the selected clip's values.
+    g.doc->setSelection({g.seq().primary[0].id});
+    CHECK(bar->temperatureSlider()->handles()[0] > 0.7);
+    toggle->setChecked(false);
+    CHECK_FALSE(bar->isVisible());
 }
 
 TEST_CASE("GUI: Korean and Japanese interfaces load; shortcut ids stay English") {

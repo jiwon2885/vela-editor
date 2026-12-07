@@ -1537,6 +1537,65 @@ Click to reset the clip indicators.</source>
         </message>
     </context>
     <context>
+        <name>vela::ColorBar</name>
+        <message>
+            <source>Brightness and contrast: drag the middle handle to brighten or darken, drag an outer handle inward for more contrast. Double-click to reset.</source>
+            <translation>밝기와 대비: 가운데 핸들을 끌어 밝거나 어둡게 하고, 바깥쪽 핸들을 안쪽으로 끌면 대비가 강해집니다. 이중 클릭하면 재설정됩니다.</translation>
+        </message>
+        <message>
+            <source>Saturation: left for muted colours, right for vivid colours. Double-click to reset.</source>
+            <translation>채도: 왼쪽은 차분한 색, 오른쪽은 선명한 색입니다. 이중 클릭하면 재설정됩니다.</translation>
+        </message>
+        <message>
+            <source>Colour temperature: left for cooler (blue), right for warmer (orange). Double-click to reset.</source>
+            <translation>색온도: 왼쪽은 차갑게(파란색), 오른쪽은 따뜻하게(주황색) 합니다. 이중 클릭하면 재설정됩니다.</translation>
+        </message>
+        <message>
+            <source>Light</source>
+            <translation>밝기·대비</translation>
+        </message>
+        <message>
+            <source>Saturation</source>
+            <translation>채도</translation>
+        </message>
+        <message>
+            <source>Temperature</source>
+            <translation>색온도</translation>
+        </message>
+        <message>
+            <source>Select a clip in the timeline</source>
+            <translation>타임라인에서 클립을 선택하십시오</translation>
+        </message>
+        <message>
+            <source>Reset All</source>
+            <translation>모두 재설정</translation>
+        </message>
+        <message>
+            <source>Remove the colour adjustments from the selected clips</source>
+            <translation>선택한 클립의 색상 보정을 모두 제거합니다</translation>
+        </message>
+        <message>
+            <source>Adjust Brightness and Contrast</source>
+            <translation>밝기 및 대비 조절</translation>
+        </message>
+        <message>
+            <source>Adjust Saturation</source>
+            <translation>채도 조절</translation>
+        </message>
+        <message>
+            <source>Adjust Temperature</source>
+            <translation>색온도 조절</translation>
+        </message>
+        <message>
+            <source>Reset Color</source>
+            <translation>색상 재설정</translation>
+        </message>
+        <message>
+            <source>Animated with keyframes: edit it in the Inspector</source>
+            <translation>키프레임으로 애니메이션되는 값입니다. 인스펙터에서 편집하십시오</translation>
+        </message>
+    </context>
+    <context>
         <name>vela::CurveCanvas</name>
         <message>
             <source>Drag points to shape the curve. Double-click to add a point; right-click a point (or select it and press Delete) to remove it.</source>
@@ -2447,6 +2506,10 @@ Click to reset the clip indicators.</source>
             <translation>재생 속도 %1×</translation>
         </message>
         <message>
+            <source>Color adjustments: brightness, contrast, saturation and temperature (Ctrl+6)</source>
+            <translation>색상 보정: 밝기, 대비, 채도, 색온도(Ctrl+6)</translation>
+        </message>
+        <message>
             <source>Full quality</source>
             <translation>최대 품질</translation>
         </message>
@@ -2941,6 +3004,10 @@ Click to reset the clip indicators.</source>
         <message>
             <source>Language</source>
             <translation>언어</translation>
+        </message>
+        <message>
+            <source>Color Adjustments</source>
+            <translation>색상 보정</translation>
         </message>
         <message>
             <source>Video Scopes</source>

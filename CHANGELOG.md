@@ -5,6 +5,9 @@
 - **View > Language**: Korean (한국어), English and Japanese (日本語). Menus, panels, dialogs, edit
   messages and effect names are translated using Final Cut Pro / Premiere Pro terminology; the first launch
   follows the system language. Keyboard shortcut customisations are kept across languages.
+- **Color adjustment bar** (iMovie-style, View > Color Adjustments, Ctrl+6, or the palette button above the
+  viewer): drag gradient sliders for brightness/contrast (one slider, three handles), saturation and colour
+  temperature on the selected clips; live preview, one undo step per drag, double-click to reset, Reset All.
 - `Chan --screenshot <file>` saves a picture of the main window (UI checks).
 
 ### Changed

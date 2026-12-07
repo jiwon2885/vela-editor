@@ -11,6 +11,7 @@ enum class Id {
     SelectTool, TrimTool, BladeTool, RangeTool,
     Snapping, Skimming, ZoomIn, ZoomOut, ZoomFit,
     Append, Insert, Connect, Overwrite,
+    ColorAdjust,
 };
 
 QIcon icon(Id id);

@@ -102,6 +102,21 @@ void draw(QPainter& p, Id id, const QColor& fg) {
             p.drawLine(QPointF(7.5, 10), QPointF(12.5, 10));
             if (id == Id::ZoomIn) p.drawLine(QPointF(10, 7.5), QPointF(10, 12.5));
             break;
+        case Id::ColorAdjust: {  // palette: a rounded blob with three colour dots
+            QPainterPath pal;
+            pal.addEllipse(QRectF(3.5, 4.5, 17, 15));
+            QPainterPath hole;
+            hole.addEllipse(QRectF(13, 13, 5, 5));
+            p.drawPath(pal.subtracted(hole));
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(236, 96, 84));
+            p.drawEllipse(QRectF(7, 8, 3.4, 3.4));
+            p.setBrush(QColor(245, 197, 66));
+            p.drawEllipse(QRectF(11.5, 6.8, 3.4, 3.4));
+            p.setBrush(QColor(84, 160, 240));
+            p.drawEllipse(QRectF(7.5, 13, 3.4, 3.4));
+            break;
+        }
         case Id::ZoomFit:
             p.drawPolyline(QPolygonF({QPointF(5, 9), QPointF(5, 5), QPointF(9, 5)}));
             p.drawPolyline(QPolygonF({QPointF(15, 5), QPointF(19, 5), QPointF(19, 9)}));

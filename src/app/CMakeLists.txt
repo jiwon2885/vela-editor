@@ -31,6 +31,7 @@ add_library(vela_ui STATIC
     AngleViewer.cpp AngleViewer.h
     Motion.cpp Motion.h
     Language.cpp Language.h
+    ColorBar.cpp ColorBar.h
     i18n/LibraryStrings.cpp
 )
 set_target_properties(vela_ui PROPERTIES AUTOMOC ON)

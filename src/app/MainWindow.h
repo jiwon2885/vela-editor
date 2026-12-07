@@ -16,6 +16,7 @@ class QMenu;
 
 namespace vela {
 
+class ColorBar;
 class PlaybackEngine;
 class ViewerWidget;
 class TimelineWidget;
@@ -101,6 +102,7 @@ private:
     void buildActions();
     void updateTitle();
     void updateViewerTitle();  // viewer title bar: sequence, or the source clip shown
+    void setColorBarVisible(bool on);  // View > Color Adjustments
     void updateActions();
     void updateTimecode(Ticks t);
     bool maybeSave();
@@ -179,6 +181,9 @@ private:
     Inspector* inspector_;
     EffectsBrowser* effects_ = nullptr;
     ScopesWidget* scopes_ = nullptr;
+    ColorBar* colorBar_ = nullptr;
+    QToolButton* colorBtn_ = nullptr;
+    QAction* colorBarAct_ = nullptr;
     AiPanel* ai_ = nullptr;
     ModelManager* models_ = nullptr;
     QTabWidget* leftTabs_ = nullptr;

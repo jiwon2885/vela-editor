@@ -5,7 +5,8 @@
   tested; performance phase, post-optimization re-verification and packaging done. Not Runtime Verified
   (no real Mac). Signing/notarization not applicable (personal use).
 - **0.1.3 (in progress, 2026-12-07):** View > Language (ko/en/ja), HDR tone mapping (B-039/B-040), lag-free
-  playback after import (B-041), 60p clock fix (B-042), adaptive playback resolution, FCP-style layout.
+  playback after import (B-041), 60p clock fix (B-042), adaptive playback resolution, FCP-style layout,
+  iMovie-style colour adjustment bar.
   Local: ctest 291/291 (4 opt-in skips), smoke passes. Next: push, CI, tag v0.1.3; real-Mac check of HDR
   phone video, 4K60 playback, the Korean/Japanese UI and the new layout.
 - **Release v0.1.2:** app renamed to **Chan** with a photo icon (user-approved, public repo);
@@ -79,3 +80,8 @@
   Also found the 60p clock jump (B-042) with `--bench-playback` (clockStepMaxMs, queueEmptyTicks).
 - Layout: `--screenshot` before/after; proportions, panel headers, compact theme.
 - Local: ctest 291/291 (one full run after the last change), smoke passes.
+- Colour bar (user request with an iMovie screenshot): `ColorBar.*`, GUI test, ko/ja strings (1024 total).
+- Export speed (user asked): measured 8 s of 4K60 HLG → H.264 in 27 s on this PC (SDR 4K60: 1.5x real time).
+  Tried fusing Y'CbCr→RGB into the tone mapper and a 65³ 3D LUT: both slower under MSVC RelWithDebInfo
+  (34–38 s; MSVC does not vectorise the loops, reason 1200), reverted. The Mac build is Release/clang.
+  Open: measure HDR export on a real Mac; if slow, NEON/Accelerate or GPU tone mapping.
