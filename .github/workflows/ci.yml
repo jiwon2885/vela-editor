@@ -235,10 +235,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" build/macos-arm64/dist/*.dmg             --title "Vela ${GITHUB_REF_NAME#v}"             --notes "macOS (Apple Silicon) 설치/업데이트: 터미널에 다음 한 줄을 붙여넣고 Enter → curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install-macos.sh | bash"
+          # The fixed-name copy gives install-macos.sh a stable releases/latest/download URL.
+          cp build/macos-arm64/dist/Vela-*-arm64-unsigned.dmg "$RUNNER_TEMP/Vela-arm64.dmg"
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --title "Vela ${GITHUB_REF_NAME#v}"               --notes "macOS (Apple Silicon) 설치/업데이트: 터미널에 다음 한 줄을 붙여넣고 Enter → curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install-macos.sh | bash"
+          fi
+          gh release upload "$GITHUB_REF_NAME" build/macos-arm64/dist/Vela-*-arm64-unsigned.dmg "$RUNNER_TEMP/Vela-arm64.dmg" --clobber
 
-      - name: Install script (download of the published release)
-        if: startsWith(github.ref, 'refs/tags/v')
+      # Exercises the exact path users take: this script + the latest published release.
+      - name: Install script (download of the latest release)
         env:
           QT_QPA_PLATFORM: offscreen
         run: |

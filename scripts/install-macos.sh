@@ -33,14 +33,17 @@ main() {
         dmg="$VELA_DMG"
         [ -f "$dmg" ] || die "$dmg 파일이 없습니다."
     else
-        say "최신 버전을 찾는 중…"
-        local url
-        url="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
-            | grep -o '"browser_download_url": *"[^"]*\.dmg"' | head -n1 | sed 's/.*"\(https[^"]*\)"/\1/')"
-        [ -n "$url" ] || die "다운로드할 설치 파일을 찾지 못했습니다. 인터넷 연결을 확인하세요."
-        say "다운로드: ${url##*/}"
+        say "최신 버전을 다운로드하는 중…"
         dmg="$tmp/Vela.dmg"
-        curl -fL --retry 3 --progress-bar -o "$dmg" "$url" || die "다운로드에 실패했습니다."
+        # Every release carries a fixed-name copy, so no GitHub API call (rate limited) is needed.
+        if ! curl -fL --retry 3 --progress-bar -o "$dmg" \
+                "https://github.com/$REPO/releases/latest/download/Vela-arm64.dmg"; then
+            local url
+            url="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
+                | grep -o '"browser_download_url": *"[^"]*\.dmg"' | head -n1 | sed 's/.*"\(https[^"]*\)"/\1/')" || true
+            [ -n "$url" ] || die "설치 파일을 받지 못했습니다. 인터넷 연결을 확인하고 다시 실행하세요."
+            curl -fL --retry 3 --progress-bar -o "$dmg" "$url" || die "다운로드에 실패했습니다."
+        fi
     fi
 
     local dest="${VELA_APP_DIR:-}"
