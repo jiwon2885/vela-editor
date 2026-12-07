@@ -41,7 +41,7 @@ All tools print JSON; `scripts/bench_summary.py a.json [b.json]` tabulates (and 
 | `vela-cli soak <project> [--minutes M] [--sample S]` | Loop: 60 sequential preview frames from a random point + 2 s of audio mix, 10 random full-size frames (seeks), a 2 s H.264 export every fifth iteration, a new renderer every tenth; samples private bytes / RSS every S seconds; reports the slope after the first 20 %. |
 | `Vela --bench-playback <p.vela> --seconds N [--quality full\|half\|quarter] [--maximized] [--bench-out f]` | Plays through the real `PlaybackEngine` (audio device clock when present) after `--settle-ms` (2000): presented / dropped frames, effective fps, average/max and "long" (> 1.5 frames) presentation intervals, render time per frame, clock step statistics, viewer and timeline paint counts/times, process CPU (% of one core) and memory at the end. `scripts/bench_playback.sh` runs a matrix (N runs, medians; `BENCH_EXTRA=--maximized`). |
 | `Vela --bench-startup [--idle-ms 3000]` | Time from process creation (OS process start time, includes DLL loading) to `main`, to the first paint of the main window, and memory after the idle time. |
-| `Vela --bench-edits <p.vela> [--runs 10]` | Blade, ripple trim, insert, ripple delete through `Document::edit` plus a synchronous timeline repaint, and the undo + repaint; plain repaint at default zoom and zoomed to fit. |
+| `Vela --bench-edits <p.vela> [--runs 10]` | Blade, ripple trim, insert, ripple delete through `Document::edit` plus a synchronous timeline repaint, and the undo + repaint; plain repaint at default zoom and zoomed to fit. Section `animated`: ripple delete and insert with interface animations forced on (edit incl. the layout diff, edit + first paint, every paint of the glide until the frame timer stops). |
 
 Profiling counters used for the analysis stay in the code (a few clock reads per clip/frame):
 `FrameRenderer::stats()`, `VideoDecoder::timing()`, `PlaybackEngine::stats()`,
@@ -121,6 +121,40 @@ repaint, median of 10 [max]): baseline blade 16.1 [22.8], ripple trim end 15.9 [
 [16.9], ripple delete 14.6 [16.0], undo + repaint ≈ 14–16; timeline repaint alone 11.5. Now: blade
 5.8 [7.7], ripple trim end 5.9 [9.9], insert 6.3 [8.9], ripple delete 6.2 [7.3], undo + repaint
 5.2–5.7; repaint alone 2.0.
+
+### Interface motion (T2-MOTION, 2026-12-07)
+Interleaved A/B on WIN-DEV: baseline = commit 8c77b62, "motion" = the T2-MOTION working tree, both built in
+the same `windows-release` tree and run alternately (base, motion, base, …) on the same files; maximized
+window, 1,100-clip project `p_1000.vela` zoomed to fit for the edits. Benchmarks run in automation mode, so
+animations are off unless forced (the `animated` section). Medians [min–max] of per-run medians.
+
+`Vela --maximized --bench-edits p_1000.vela --runs 10` (5 runs each):
+| Measurement (ms) | Baseline | Motion, animations off | Motion, animations on |
+|---|---|---|---|
+| Repaint, default zoom | 2.16 [1.95–2.25] | 2.03 [1.94–2.12] | — |
+| Repaint, zoomed to fit (1,100 clips visible) | 1.96 [1.78–2.26] | 1.87 [1.81–1.94] | — |
+| Ripple delete: edit / edit + repaint | 1.12 / 5.94 | 1.10 / 5.70 | 1.67 / 6.37 |
+| Insert: edit / edit + repaint | 1.48 / 6.53 | 1.55 / 6.74 | 1.71 / 6.53 |
+| Blade / ripple trim end: edit + repaint | 5.65 / 5.81 | 5.83 / 5.85 | — |
+| Paint per frame during the glide (all 1,100 clips interpolated) | — | — | 2.04 [1.91–2.11] (delete), 2.08 [1.88–2.24] (insert); max 7.9 of 8,284 frames |
+| Glide length until the frame timer stops | — | — | 187 (190 ms duration) |
+
+With animations off the paths are the same work (the layout diff is skipped entirely); the differences are
+within the run-to-run spread. With animations on an edit costs ~0.5 ms more (layout diff by clip id + keeping
+the previous snapshot) and a glide frame costs about the same as a static repaint, so a 60 Hz glide uses
+~12 % of one core for 190 ms on this 1,100-clip worst case.
+
+`Vela --maximized --bench-playback <p> --seconds 20` (3 runs each; audio device clock):
+| Project | fps base → motion | Dropped | Timeline paint avg ms base → motion | Timeline paint max ms | CPU % of one core base → motion |
+|---|---|---|---|---|---|
+| `p_1080.vela` (one 60 s 1080p clip) | 29.67 → 29.75 | 0 / 0 | 1.09 [1.08–1.10] → **0.43** [0.42–0.44] | 2.12 → 1.60 (one run 5.9) | 80.1 [73–82] → 72.1 [70–76] |
+| `p_1000.vela` (1,100 clips) | 29.79 → 29.78 | 0 / 0 | 0.77 [0.75–0.78] → **0.31** [0.29–0.32] | 2.06 → 1.06 | 65.8 [65–66] → 58.9 [58–60] |
+
+Playback moves the playhead on every presented frame (~32 paints/s, unchanged). The timeline now repaints only
+the strips under the old and the new playhead (and draws only the clips crossing them); a page turn or any
+animation still repaints everything. The animation timer runs only while something moves (`isAnimating()`),
+so an idle timeline has no timer (GUI test `on the real clock a glide ends by itself and the frame timer stops`).
+Not measured: a real Mac (120 Hz ProMotion ticker, Retina paint cost).
 
 ### Memory soak (`vela-cli soak h264_1080p30_layers3.vela --minutes 10 --sample 15`)
 Private bytes sampled at iteration boundaries (the renderer holds up to 6 hardware decoders; a new

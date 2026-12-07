@@ -23,7 +23,7 @@ catch_discover_tests(vela_ai_tests TEST_PREFIX "ai:" DISCOVERY_MODE PRE_TEST
 
 if(VELA_BUILD_APP)
     find_package(Qt6 REQUIRED COMPONENTS Test)
-    add_executable(vela_gui_tests test_gui.cpp)
+    add_executable(vela_gui_tests test_gui.cpp test_motion.cpp)
     target_link_libraries(vela_gui_tests PRIVATE vela_ui Qt6::Test Catch2::Catch2)
     if(TARGET vela_plugin_invert)
         add_dependencies(vela_gui_tests vela_plugin_invert)

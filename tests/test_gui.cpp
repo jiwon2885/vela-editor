@@ -11,7 +11,9 @@
 #include "Inspector.h"
 #include "ScopesWidget.h"
 #include "MainWindow.h"
+#include "Motion.h"
 #include "Playback.h"
+#include "Theme.h"
 #include "TimelineWidget.h"
 #include "ExportDialog.h"
 #include "ProxyManager.h"
@@ -52,6 +54,7 @@
 #include <QToolButton>
 #include <QListWidget>
 #include <QMenu>
+#include <QMimeData>
 #include <QMouseEvent>
 #include <QStatusBar>
 #include <QSettings>
@@ -2283,6 +2286,317 @@ TEST_CASE("GUI: Translate to English reaches the caption job options; the AI men
     appendClip(g, makeMedia("gui-a.mp4", 1));
     CHECK_FALSE(ai->addCaptions({}, true));
     CHECK(captionsFromSequence(g.seq()).empty());
+}
+
+// ---- Interface motion (T2-MOTION) --------------------------------------------------------
+
+namespace {
+
+// Interface animations on for one test (the offscreen platform normally turns them off), on
+// a manual clock the test advances. Destroyed after the window (declare it before Gui).
+struct MotionClock {
+    double now = 100000;
+    MotionClock() {
+        motion::setAutomationOverride(true);
+        motion::setClockForTesting([this] { return now; });
+    }
+    ~MotionClock() {
+        motion::setClockForTesting({});
+        motion::setAutomationOverride(false);
+        motion::setUserEnabled(true);
+    }
+};
+
+// Lets every running animation end: the clock passes all durations, then (bounded wait) the
+// frame timer notices and stops.
+bool settle(TimelineWidget* tl, MotionClock& m) {
+    m.now += 1000;
+    return QTest::qWaitFor([&] { return !tl->isAnimating(); }, 3000);
+}
+
+bool sameRect(const QRectF& a, const QRectF& b) {
+    return std::abs(a.left() - b.left()) < 1e-6 && std::abs(a.right() - b.right()) < 1e-6 &&
+           std::abs(a.top() - b.top()) < 1e-6 && std::abs(a.height() - b.height()) < 1e-6;
+}
+
+QColor timelinePixel(TimelineWidget* tl, int x, int y) {
+    const QImage img = tl->grab().toImage();
+    const double dpr = img.devicePixelRatio();
+    return img.pixelColor(int(x * dpr), int(y * dpr));
+}
+
+// Three clips (A B A') on the storyline, fitted to the timeline, animations settled.
+void threeClips(Gui& g, MotionClock& m) {
+    g.w.importPaths({makeMedia("gui-a.mp4", 1), makeMedia("gui-b.mp4", 2)});
+    for (int row : {0, 1, 0}) {
+        selectAsset(g.w, row);
+        action(g.w, "Append to Storyline")->trigger();
+    }
+    REQUIRE(g.seq().primary.size() == 3);
+    g.timeline->setSkimming(false);
+    action(g.w, "Zoom to Fit")->trigger();
+    REQUIRE(settle(g.timeline, m));
+}
+
+}  // namespace
+
+TEST_CASE("GUI: after a ripple delete clips glide in painting only; hit-testing uses the final layout at once") {
+    IsolatedSettings iso("motion-ripple");
+    MotionClock m;
+    Gui g;
+    REQUIRE(motion::enabled());
+    threeClips(g, m);
+    TimelineWidget* tl = g.timeline;
+    const ObjectId a = g.seq().primary[0].id, b = g.seq().primary[1].id, c = g.seq().primary[2].id;
+    const QRectF oldB = tl->clipRectFor(b), oldC = tl->clipRectFor(c);
+    CHECK(sameRect(tl->paintedClipRect(b), oldB));  // idle: painted = model
+    CHECK_FALSE(tl->isAnimating());
+
+    g.doc->setSelection({a});
+    action(g.w, "Delete")->trigger();
+    REQUIRE(g.seq().primary.size() == 2);
+    // The model (and clipRectFor, which hit-testing uses) moved at once ...
+    const QRectF newB = tl->clipRectFor(b), newC = tl->clipRectFor(c);
+    REQUIRE(newB.left() < oldB.left() - 50);
+    // ... painting starts where the clips were.
+    CHECK(tl->isAnimating());
+    CHECK(sameRect(tl->paintedClipRect(b), oldB));
+    CHECK(sameRect(tl->paintedClipRect(c), oldC));
+
+    // Half-way: strictly between the old and the new position.
+    m.now += motion::kRippleMs / 2;
+    const QRectF midB = tl->paintedClipRect(b), midC = tl->paintedClipRect(c);
+    CHECK(midB.left() < oldB.left());
+    CHECK(midB.left() > newB.left());
+    CHECK(midC.right() < oldC.right());
+    CHECK(midC.right() > newC.right());
+    CHECK(midB.width() == Approx(newB.width()));
+    // The pixels follow: past C's final end the lane still shows the gliding clip.
+    REQUIRE(midC.right() - newC.right() > 8);
+    const int probeX = int((newC.right() + midC.right()) / 2), probeY = int(newC.top()) + 5;
+    const QRgb laneBg = theme::primaryLaneBg().rgb();
+    CHECK(timelinePixel(tl, probeX, probeY).rgb() != laneBg);
+
+    // (a) Hit-testing uses the final layout: a click where B now is selects B mid-glide.
+    QTest::mouseClick(tl, Qt::LeftButton, {}, newB.center().toPoint());
+    CHECK(g.doc->selection() == std::set<ObjectId>{b});
+    CHECK(tl->paintedClipRect(b).left() > newB.left() + 1);  // still gliding
+    // A keyboard edit mid-glide works on the model too: Delete removes B (the clicked clip).
+    action(g.w, "Delete")->trigger();
+    REQUIRE(g.seq().primary.size() == 1);
+    CHECK(g.seq().primary[0].id == c);
+    action(g.w, "Undo")->trigger();
+    REQUIRE(g.seq().primary.size() == 2);
+
+    // (b)/(c) After the duration: exactly the final layout, the lane is empty past C, and
+    // the frame timer has stopped.
+    REQUIRE(settle(tl, m));
+    CHECK(sameRect(tl->paintedClipRect(b), tl->clipRectFor(b)));
+    CHECK(sameRect(tl->paintedClipRect(c), newC));
+    CHECK(timelinePixel(tl, probeX, probeY).rgb() == laneBg);
+    CHECK_FALSE(tl->isAnimating());
+}
+
+TEST_CASE("GUI: an edit during a glide retargets from the painted position; blade changes clips in place") {
+    IsolatedSettings iso("motion-retarget");
+    MotionClock m;
+    Gui g;
+    threeClips(g, m);
+    TimelineWidget* tl = g.timeline;
+    const ObjectId a = g.seq().primary[0].id, b = g.seq().primary[1].id;
+    const QRectF oldB = tl->clipRectFor(b);
+    g.doc->setSelection({a});
+    action(g.w, "Delete")->trigger();
+    const QRectF newB = tl->clipRectFor(b);
+    m.now += motion::kRippleMs / 2;
+    const QRectF midB = tl->paintedClipRect(b);
+    REQUIRE(midB.left() < oldB.left());
+    REQUIRE(midB.left() > newB.left());
+
+    // Undo mid-glide: the model is back at once; B turns around from where it is painted.
+    action(g.w, "Undo")->trigger();
+    REQUIRE(g.seq().primary.size() == 3);
+    CHECK(sameRect(tl->clipRectFor(b), oldB));
+    CHECK(tl->paintedClipRect(b).left() == Approx(midB.left()));  // no jump
+    m.now += motion::kRippleMs / 2;
+    CHECK(tl->paintedClipRect(b).left() > midB.left());
+    CHECK(tl->paintedClipRect(b).left() < oldB.left());
+    REQUIRE(settle(tl, m));
+    CHECK(sameRect(tl->paintedClipRect(b), oldB));
+
+    // Blade: nothing moves, so nothing animates (the new right part is not faded in).
+    g.play->seek(g.rate().frameToTicks(100));  // inside B (frames 90..180)
+    REQUIRE(QTest::qWaitFor([&] { return g.timeline->playhead() == g.rate().frameToTicks(100); }, 5000));
+    REQUIRE(settle(tl, m));
+    action(g.w, "Blade")->trigger();
+    REQUIRE(g.seq().primary.size() == 4);
+    const ObjectId right = g.seq().primary[2].id;
+    CHECK(sameRect(tl->paintedClipRect(b), tl->clipRectFor(b)));
+    CHECK(sameRect(tl->paintedClipRect(right), tl->clipRectFor(right)));
+    CHECK_FALSE(tl->isAnimating());
+}
+
+TEST_CASE("GUI: zoom and wheel scrolling animate around the anchor; trackpad deltas apply at once; a click ends it") {
+    IsolatedSettings iso("motion-zoom");
+    MotionClock m;
+    Gui g;
+    threeClips(g, m);
+    TimelineWidget* tl = g.timeline;
+    const Ticks t = g.rate().frameToTicks(135);  // the middle of the timeline
+    g.play->seek(t);
+    REQUIRE(QTest::qWaitFor([&] { return tl->playhead() == t; }, 5000));
+    REQUIRE(settle(tl, m));
+    const double px0 = tl->pixelsPerSecond();
+    const double anchor = ticksToSeconds(t) * tl->paintedPixelsPerSecond() - tl->paintedScrollPosition();
+
+    action(g.w, "Zoom In")->trigger();
+    CHECK(tl->pixelsPerSecond() == Approx(px0 * 1.5));  // final at once (hit-testing)
+    CHECK(tl->paintedPixelsPerSecond() == Approx(px0));
+    m.now += motion::kZoomMs / 2;
+    const double midPx = tl->paintedPixelsPerSecond();
+    CHECK(midPx > px0 * 1.01);
+    CHECK(midPx < px0 * 1.49);
+    // The playhead stays where it is on screen while zooming.
+    CHECK(ticksToSeconds(t) * midPx - tl->paintedScrollPosition() == Approx(anchor).margin(1.0));
+    REQUIRE(settle(tl, m));
+    CHECK(tl->paintedPixelsPerSecond() == tl->pixelsPerSecond());
+    CHECK(tl->paintedScrollPosition() == tl->scrollPosition());
+
+    // A mouse-wheel notch scrolls 120 px, gliding; the final position is set at once.
+    const double s0 = tl->scrollPosition();
+    const QPointF at(200, 120);
+    QWheelEvent notch(at, tl->mapToGlobal(at), QPoint(), QPoint(0, -120), Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(tl, &notch);
+    REQUIRE(tl->scrollPosition() == Approx(s0 + 120));
+    CHECK(tl->paintedScrollPosition() == Approx(s0));
+    m.now += motion::kScrollMs / 2;
+    CHECK(tl->paintedScrollPosition() > s0);
+    CHECK(tl->paintedScrollPosition() < s0 + 120);
+    // Trackpad (pixel deltas, scroll phases): 1:1 with the fingers, no extra smoothing; it
+    // also ends the running glide.
+    QWheelEvent pad(at, tl->mapToGlobal(at), QPoint(-30, 0), QPoint(-240, 0), Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate, false);
+    QApplication::sendEvent(tl, &pad);
+    CHECK(tl->scrollPosition() == Approx(s0 + 150));
+    CHECK(tl->paintedScrollPosition() == tl->scrollPosition());
+    CHECK(tl->paintedPixelsPerSecond() == tl->pixelsPerSecond());
+
+    // Zoom out, then click mid-animation: the view jumps to its final state first, so the
+    // click lands on what hit-testing sees.
+    action(g.w, "Zoom Out")->trigger();
+    REQUIRE(tl->paintedPixelsPerSecond() != Approx(tl->pixelsPerSecond()));
+    const ObjectId b = g.seq().primary[1].id;
+    QTest::mouseClick(tl, Qt::LeftButton, {}, tl->clipRectFor(b).center().toPoint());
+    CHECK(tl->paintedPixelsPerSecond() == tl->pixelsPerSecond());
+    CHECK(g.doc->selection() == std::set<ObjectId>{b});
+
+    // (c) Idle: the frame timer stops once the selection/hover fades end.
+    REQUIRE(settle(tl, m));
+    CHECK_FALSE(tl->isAnimating());
+}
+
+TEST_CASE("GUI: dragging media over the storyline opens a gap smoothly; the drop inserts into it") {
+    IsolatedSettings iso("motion-drop");
+    MotionClock m;
+    Gui g;
+    threeClips(g, m);
+    TimelineWidget* tl = g.timeline;
+    const ObjectId b = g.seq().primary[1].id;
+    const QRectF modelB = tl->clipRectFor(b);
+    const ObjectId assetA = g.seq().primary[0].assetId;  // gui-a.mp4, 3 s
+    QMimeData mime;
+    mime.setData(TimelineWidget::kAssetMime, QByteArray::number(qulonglong(assetA)));
+    const QPoint at(int(modelB.left()) + 3, int(modelB.center().y()));
+    QDragEnterEvent enter(at, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(tl, &enter);
+    QDragMoveEvent move(at, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(tl, &move);
+    // The model is untouched; B starts gliding right to open a 3 s gap before it.
+    CHECK(sameRect(tl->clipRectFor(b), modelB));
+    CHECK(tl->isAnimating());
+    const double gapPx = 3.0 * tl->pixelsPerSecond();
+    m.now += motion::kRippleMs / 2;
+    CHECK(tl->paintedClipRect(b).left() > modelB.left() + 1);
+    CHECK(tl->paintedClipRect(b).left() < modelB.left() + gapPx - 1);
+    REQUIRE(settle(tl, m));
+    CHECK(tl->paintedClipRect(b).left() == Approx(modelB.left() + gapPx));
+
+    // Drop: the clip lands in the gap; B is already where the model now puts it.
+    QDropEvent drop(QPointF(at), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(tl, &drop);
+    REQUIRE(g.seq().primary.size() == 4);
+    CHECK(g.seq().primary[2].id == b);
+    CHECK(tl->paintedClipRect(b).left() == Approx(tl->clipRectFor(b).left()));
+    REQUIRE(settle(tl, m));
+    CHECK(sameRect(tl->paintedClipRect(b), tl->clipRectFor(b)));
+}
+
+TEST_CASE("GUI: View > Interface Animations persists and turns motion off (also mid-animation)") {
+    IsolatedSettings iso("motion-pref");
+    MotionClock m;
+    {
+        Gui g;
+        QAction* act = action(g.w, "Interface Animations");
+        REQUIRE(act->isCheckable());
+        CHECK(act->isChecked());  // default on
+        CHECK(motion::enabled());
+        threeClips(g, m);
+        TimelineWidget* tl = g.timeline;
+        const ObjectId c = g.seq().primary[2].id;
+        g.doc->setSelection({g.seq().primary[0].id});
+        action(g.w, "Delete")->trigger();
+        REQUIRE(tl->isAnimating());
+        // Turned off mid-glide: everything ends at its final state at once.
+        act->trigger();
+        CHECK_FALSE(act->isChecked());
+        CHECK_FALSE(motion::enabled());
+        CHECK(QSettings().value(motion::kSettingsKey, true).toBool() == false);
+        CHECK_FALSE(tl->isAnimating());
+        CHECK(sameRect(tl->paintedClipRect(c), tl->clipRectFor(c)));
+        // Further edits and zooms are instant.
+        action(g.w, "Undo")->trigger();
+        CHECK_FALSE(tl->isAnimating());
+        CHECK(sameRect(tl->paintedClipRect(c), tl->clipRectFor(c)));
+        action(g.w, "Zoom In")->trigger();
+        CHECK(tl->paintedPixelsPerSecond() == tl->pixelsPerSecond());
+        CHECK_FALSE(tl->isAnimating());
+    }
+    {
+        Gui g;  // a new window reads the stored preference
+        QAction* act = action(g.w, "Interface Animations");
+        CHECK_FALSE(act->isChecked());
+        CHECK_FALSE(motion::enabled());
+        act->trigger();
+        CHECK(act->isChecked());
+        CHECK(motion::enabled());
+        CHECK(QSettings().value(motion::kSettingsKey, false).toBool() == true);
+    }
+}
+
+TEST_CASE("GUI: on the real clock a glide ends by itself and the frame timer stops") {
+    IsolatedSettings iso("motion-realclock");
+    motion::setAutomationOverride(true);
+    struct Restore {
+        ~Restore() { motion::setAutomationOverride(false); }
+    } restore;
+    Gui g;
+    g.w.importPaths({makeMedia("gui-a.mp4", 1), makeMedia("gui-b.mp4", 2)});
+    for (int row : {0, 1, 0}) {
+        selectAsset(g.w, row);
+        action(g.w, "Append to Storyline")->trigger();
+    }
+    TimelineWidget* tl = g.timeline;
+    REQUIRE(QTest::qWaitFor([&] { return !tl->isAnimating(); }, 5000));
+    const ObjectId b = g.seq().primary[1].id;
+    g.doc->setSelection({g.seq().primary[0].id});
+    REQUIRE(QTest::qWaitFor([&] { return !tl->isAnimating(); }, 5000));
+    QElapsedTimer elapsed;
+    elapsed.start();
+    action(g.w, "Delete")->trigger();
+    CHECK(tl->isAnimating());
+    REQUIRE(QTest::qWaitFor([&] { return !tl->isAnimating(); }, 5000));
+    CHECK(elapsed.elapsed() >= qint64(motion::kRippleMs * 0.8));  // it ran its course ...
+    CHECK(elapsed.elapsed() < 3000);                                // ... and then stopped
+    CHECK(sameRect(tl->paintedClipRect(b), tl->clipRectFor(b)));
 }
 
 int main(int argc, char** argv) {

@@ -87,7 +87,7 @@ void MediaCache::insertThumb(const ThumbKey& k, QImage img) {
     }
 }
 
-QImage MediaCache::thumbnail(const Asset& asset, Ticks t, int h) {
+QImage MediaCache::thumbnail(const Asset& asset, Ticks t, int h, bool request) {
     if (!asset.online || !asset.info.hasVideo) return {};
     const FrameRate rate = asset.info.frameRate;
     ThumbKey key{asset.id, asset.info.isStill ? 0 : rate.ticksToFrame(std::max<Ticks>(0, t)), h};
@@ -99,7 +99,7 @@ QImage MediaCache::thumbnail(const Asset& asset, Ticks t, int h) {
         if (pos != lru_.end()) lru_.splice(lru_.begin(), lru_, pos);
         return *it;
     }
-    if (pendingThumbs_.contains(key) || failedThumbs_.contains(key)) return {};
+    if (!request || pendingThumbs_.contains(key) || failedThumbs_.contains(key)) return {};
     pendingThumbs_.insert(key);
     QPointer<MediaCache> self(this);
     std::string path = asset.path;

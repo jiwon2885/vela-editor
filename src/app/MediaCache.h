@@ -39,7 +39,9 @@ public:
     ~MediaCache() override;
 
     // Thumbnail of `asset` at source time `t` (snapped to the asset's frame grid), height `h`.
-    QImage thumbnail(const Asset& asset, Ticks t, int h);
+    // request = false only looks in the cache (the timeline during a zoom animation, whose
+    // in-between zoom levels would otherwise queue decodes nobody needs).
+    QImage thumbnail(const Asset& asset, Ticks t, int h, bool request = true);
     WaveformPtr waveform(const Asset& asset);
     void clear();  // e.g. when another project is opened
     size_t thumbnailBytes() const;

@@ -29,12 +29,18 @@ add_library(vela_ui STATIC
     CurveEditor.cpp CurveEditor.h
     StabilizeJob.cpp StabilizeJob.h
     AngleViewer.cpp AngleViewer.h
+    Motion.cpp Motion.h
 )
 set_target_properties(vela_ui PROPERTIES AUTOMOC ON)
 target_include_directories(vela_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(vela_ui PUBLIC VELA_VERSION="${PROJECT_VERSION}")
 # Qt Network (LGPL) is used only for user-initiated speech model downloads (ModelManager).
 target_link_libraries(vela_ui PUBLIC vela_media vela_qtext vela_interchange vela_ai Qt6::Widgets Qt6::Multimedia Qt6::Network)
+if(APPLE)
+    # System "Reduce motion" setting (NSWorkspace); the .mm is compiled by the C++ compiler (clang).
+    target_sources(vela_ui PRIVATE Motion_mac.mm)
+    target_link_libraries(vela_ui PRIVATE "-framework AppKit" "-framework Foundation")
+endif()
 
 qt_add_executable(Vela WIN32 MACOSX_BUNDLE main.cpp)
 target_link_libraries(Vela PRIVATE vela_ui)

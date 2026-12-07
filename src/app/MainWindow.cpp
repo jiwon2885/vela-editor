@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "Motion.h"
 
 #include "AiPanel.h"
 #include "AngleViewer.h"
@@ -113,6 +114,7 @@ MainWindow::MainWindow() {
     queue_ = new RenderQueue(this);
     shortcuts_ = new ShortcutManager(this);
     autosaveId_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    motion::setUserEnabled(QSettings().value(motion::kSettingsKey, true).toBool());
     buildUi();
     buildActions();
     setAcceptDrops(true);
@@ -544,7 +546,7 @@ void MainWindow::buildActions() {
     QMenu* view = menuBar()->addMenu(tr("&View"));
     add(view, tr("Zoom In"), QKeySequence("Ctrl+="), [this] { timeline_->zoomIn(); });
     add(view, tr("Zoom Out"), QKeySequence("Ctrl+-"), [this] { timeline_->zoomOut(); });
-    add(view, tr("Zoom to Fit"), QKeySequence("Shift+Z"), [this] { timeline_->zoomToFit(); });
+    add(view, tr("Zoom to Fit"), QKeySequence("Shift+Z"), [this] { timeline_->zoomToFit(true); });
     snapAct_ = add(view, tr("Snapping"), QKeySequence(Qt::Key_N), [this] { timeline_->setSnapping(snapAct_->isChecked()); });
     snapAct_->setCheckable(true);
     snapAct_->setChecked(true);
@@ -552,6 +554,16 @@ void MainWindow::buildActions() {
     skimAct->setCheckable(true);
     skimAct->setChecked(true);
     connect(skimAct, &QAction::toggled, timeline_, &TimelineWidget::setSkimming);
+    // Interface motion (Motion.h): timeline glides, fades and smooth zoom/scroll. Persisted.
+    QAction* motionAct = add(view, tr("Interface Animations"), QKeySequence(), [] {});
+    motionAct->setCheckable(true);
+    motionAct->setChecked(motion::userEnabled());
+    motionAct->setToolTip(tr("Animate timeline edits, zooming and scrolling (macOS: also off while Reduce Motion is on)"));
+    connect(motionAct, &QAction::toggled, this, [this](bool on) {
+        motion::setUserEnabled(on);
+        QSettings().setValue(motion::kSettingsKey, on);
+        if (!on) timeline_->finishAnimations();
+    });
     view->addSeparator();
     scopesAct_ = add(view, tr("Video Scopes"), QKeySequence("Ctrl+7"), [this] { scopes_->setVisible(scopesAct_->isChecked()); });
     scopesAct_->setCheckable(true);

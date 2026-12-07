@@ -41,3 +41,8 @@
 - CI iterations: B-006 (clang deque), frame-rate probe snapping bug (30 snapped to 29.97; fixed in d182239),
   package script exec bit. Run 47683234307 is the first fully green run on both platforms.
 - An independent review agent found 12 issues. 10 were fixed (B-007…B-016) and 2 are open (B-017, B-018).
+### 2026-12-07 — T2-MOTION (interface motion), not committed yet
+- `src/app/Motion.*` (+ `Motion_mac.mm`, Reduce Motion), timeline glides/fades/smooth zoom and scroll, trackpad
+  pinch, partial playhead repaints, View > Interface Animations. Local: ctest 256/256 three times (4 opt-in
+  skips), smoke passes, bench A/B in PERFORMANCE.md. Next: review, commit, CI (first macOS compile of the .mm),
+  real-Mac checks (pinch/momentum, 120 Hz, Reduce Motion).

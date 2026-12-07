@@ -7,12 +7,14 @@
 #include <QElapsedTimer>
 #include <QMimeData>
 #include <QMouseEvent>
+#include <QNativeGestureEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QWheelEvent>
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_set>
 
 namespace vela {
 
@@ -35,6 +37,25 @@ std::vector<ObjectId> decodeIds(const QByteArray& data) {
         }
     return ids;
 }
+
+QColor clipFill(const Clip& c, const Asset* a) {
+    QColor fill = theme::clipVideo();
+    if (c.isGap()) fill = theme::clipGap();
+    else if (c.isTitle()) fill = theme::clipTitle();
+    else if (c.isCompound()) fill = theme::clipCompound();
+    else if (c.isMulticam()) fill = theme::clipMulticam();
+    else if (a && (!a->info.hasVideo || !c.settings.videoEnabled)) fill = theme::clipAudio();
+    if (a && !a->online) fill = theme::clipOffline();
+    if (!c.settings.enabled) fill = fill.darker(170);
+    return fill;
+}
+
+QColor mix(const QColor& a, const QColor& b, double t) {
+    if (t <= 0) return a;
+    if (t >= 1) return b;
+    return QColor::fromRgbF(float(a.redF() + (b.redF() - a.redF()) * t), float(a.greenF() + (b.greenF() - a.greenF()) * t),
+                            float(a.blueF() + (b.blueF() - a.blueF()) * t), float(a.alphaF() + (b.alphaF() - a.alphaF()) * t));
+}
 }  // namespace
 
 TimelineWidget::TimelineWidget(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc) {
@@ -42,19 +63,27 @@ TimelineWidget::TimelineWidget(Document* doc, QWidget* parent) : QWidget(parent)
     setAcceptDrops(true);
     setFocusPolicy(Qt::StrongFocus);
     setMinimumHeight(180);
+    ticker_ = new motion::Ticker(this, [this] { animationTick(); });
     hbar_ = new QScrollBar(Qt::Horizontal, this);
     connect(hbar_, &QScrollBar::valueChanged, this, [this](int v) {
         scrollX_ = v;
+        if (!programmaticScroll_) view_.active = false;  // the scroll bar itself was moved: follow it at once
         update();
     });
     connect(doc_, &Document::changed, this, [this] {
         computeLaneExtents();
         updateScrollRange();
+        syncLayout();
         update();
     });
-    connect(doc_, &Document::selectionChanged, this, qOverload<>(&QWidget::update));
+    connect(doc_, &Document::selectionChanged, this, [this] {
+        syncSelection();
+        update();
+    });
     connect(doc_, &Document::rangeChanged, this, qOverload<>(&QWidget::update));
     computeLaneExtents();
+    syncLayout();
+    shownSelection_ = doc_->selection();
 }
 
 // ---------------------------------------------------------------------------------
@@ -181,22 +210,37 @@ void TimelineWidget::updateScrollRange() {
 void TimelineWidget::resizeEvent(QResizeEvent*) {
     hbar_->setGeometry(0, height() - kScrollH, width(), kScrollH);
     updateScrollRange();
+    // Lane tops depend on the height; a later edit must not animate the resize.
+    for (auto& [id, s] : shown_) s.top = laneY(s.lane);
 }
 
 // ---------------------------------------------------------------------------------
 // Public controls
 // ---------------------------------------------------------------------------------
 
+QRect TimelineWidget::playheadStrip(double x) const { return QRect(int(std::floor(x)) - 8, 0, 18, height()); }
+
 void TimelineWidget::setPlayhead(Ticks t) {
     if (t == playhead_) return;
+    const double oldX = xOf(playhead_);
     playhead_ = t;
-    if (follow_) ensurePlayheadVisible();
-    update();
+    if (follow_ && ensurePlayheadVisible()) return;  // scrolled: everything repaints
+    if (view_.active) {
+        update();
+        return;
+    }
+    // Only the strips under the old and the new playhead change (playback moves it on
+    // every presented frame), so a long timeline does not repaint all its clips.
+    update(playheadStrip(oldX));
+    update(playheadStrip(xOf(playhead_)));
 }
 
-void TimelineWidget::ensurePlayheadVisible() {
+bool TimelineWidget::ensurePlayheadVisible() {
     double x = xOf(playhead_);
-    if (x < 0 || x > width() - 20) hbar_->setValue(int(std::max(0.0, x + scrollX_ - width() * 0.1)));
+    if (x >= 0 && x <= width() - 20) return false;
+    // Page turn: glides when animations are on, so following playback never jumps.
+    setScroll(x + scrollX_ - width() * 0.1, motion::kPageMs);
+    return true;
 }
 
 void TimelineWidget::setTool(EditTool t) {
@@ -206,29 +250,399 @@ void TimelineWidget::setTool(EditTool t) {
     update();
 }
 
+// The playhead stays where it is on screen (as painted now, also mid-animation).
 void TimelineWidget::zoomIn() {
-    double anchor = xOf(playhead_);
-    double t = ticksToSeconds(playhead_);
-    pxPerSecond_ = std::min(pxPerSecond_ * 1.5, 4000.0);
-    updateScrollRange();
-    hbar_->setValue(int(std::max(0.0, t * pxPerSecond_ - anchor)));
-    update();
+    double px, sc;
+    displayView(motion::nowMs(), &px, &sc);
+    zoomBy(1.5, ticksToSeconds(playhead_) * px - sc, motion::kZoomMs);
 }
 
 void TimelineWidget::zoomOut() {
-    double anchor = xOf(playhead_);
-    double t = ticksToSeconds(playhead_);
-    pxPerSecond_ = std::max(pxPerSecond_ / 1.5, 0.5);
+    double px, sc;
+    displayView(motion::nowMs(), &px, &sc);
+    zoomBy(1.0 / 1.5, ticksToSeconds(playhead_) * px - sc, motion::kZoomMs);
+}
+
+void TimelineWidget::zoomToFit(bool animated) {
+    double secs = std::max(1.0, ticksToSeconds(sequenceDuration(doc_->sequence())));
+    setView(std::clamp((width() - 40) / secs, 0.5, 4000.0), 0, 0, animated ? motion::kZoomMs : 0);
+}
+
+// ---- view transform (zoom and scroll) ---------------------------------------------
+// pxPerSecond_ / scrollX_ are always the final values: hit-testing, snapping and edits use
+// them. Only painting interpolates (displayView).
+
+void TimelineWidget::displayView(double now, double* px, double* sc) const {
+    *px = pxPerSecond_;
+    *sc = scrollX_;
+    if (!view_.active || !view_.s.running(now)) return;
+    const double e = view_.s.value(now);
+    const double p = view_.px0 == pxPerSecond_ ? pxPerSecond_
+                                                : std::exp(motion::lerp(std::log(view_.px0), std::log(pxPerSecond_), e));
+    // The time under the anchor moves linearly from the start to the end value (they are
+    // equal unless the scroll range clamped the end), so the anchor stays put while zooming.
+    const double a = view_.anchorX;
+    const double t0 = (a + view_.sc0) / view_.px0, t1 = (a + scrollX_) / pxPerSecond_;
+    *px = p;
+    *sc = motion::lerp(t0, t1, e) * p - a;
+}
+
+double TimelineWidget::paintedPixelsPerSecond() const {
+    double px, sc;
+    displayView(motion::nowMs(), &px, &sc);
+    return px;
+}
+
+double TimelineWidget::paintedScrollPosition() const {
+    double px, sc;
+    displayView(motion::nowMs(), &px, &sc);
+    return sc;
+}
+
+void TimelineWidget::setView(double px, double scroll, double anchorX, double animMs) {
+    const double now = motion::nowMs();
+    double px0, sc0;
+    displayView(now, &px0, &sc0);
+    programmaticScroll_ = true;
+    pxPerSecond_ = std::clamp(px, 0.5, 4000.0);
     updateScrollRange();
-    hbar_->setValue(int(std::max(0.0, t * pxPerSecond_ - anchor)));
+    hbar_->setValue(int(std::max(0.0, scroll)));
+    scrollX_ = hbar_->value();
+    programmaticScroll_ = false;
+    if (animMs > 0 && motion::enabled() && (px0 != pxPerSecond_ || sc0 != scrollX_)) {
+        view_.active = true;
+        view_.px0 = px0;
+        view_.sc0 = sc0;
+        view_.anchorX = anchorX;
+        view_.s.animate(0, 1, now, animMs);
+        startTicker();
+    } else {
+        view_.active = false;
+    }
     update();
 }
 
-void TimelineWidget::zoomToFit() {
-    double secs = std::max(1.0, ticksToSeconds(sequenceDuration(doc_->sequence())));
-    pxPerSecond_ = std::clamp((width() - 40) / secs, 0.5, 4000.0);
-    updateScrollRange();
-    hbar_->setValue(0);
+// Animated steps (menu, mouse-wheel notch) multiply the final zoom, so quick repeats add
+// up; continuous input (pinch, trackpad) multiplies what is shown.
+void TimelineWidget::zoomBy(double factor, double anchorX, double animMs) {
+    double px0, sc0;
+    displayView(motion::nowMs(), &px0, &sc0);
+    const double anchorT = (anchorX + sc0) / px0;  // time under the anchor as painted now
+    const double px = std::clamp((animMs > 0 ? pxPerSecond_ : px0) * factor, 0.5, 4000.0);
+    setView(px, anchorT * px - anchorX, anchorX, animMs);
+}
+
+void TimelineWidget::setScroll(double value, double animMs) { setView(pxPerSecond_, value, 0, animMs); }
+
+// ---------------------------------------------------------------------------------
+// Motion: the model changes at once; painting glides from the old layout to the new one
+// ---------------------------------------------------------------------------------
+
+std::unordered_map<ObjectId, double> TimelineWidget::dropShifts(const std::vector<PlacedClip>& placed) const {
+    std::unordered_map<ObjectId, double> out;
+    if (!dropActive_ || dropLane_ != 0 || dropGapSec_ <= 0) return out;
+    const double gap = std::min(dropGapSec_, maxDropGapSec());
+    // Storyline clips from the insertion point on move right, with their connected clips
+    // (layoutSequence lists every parent before its children).
+    for (const auto& pc : placed) {
+        double shift = 0;
+        if (pc.depth == 0) shift = pc.range.start >= dropTime_ ? gap : 0;
+        else if (auto it = out.find(pc.parentId); it != out.end()) shift = it->second;
+        if (shift != 0) out[pc.clip->id] = shift;
+    }
+    return out;
+}
+
+QRectF TimelineWidget::paintRect(const PlacedClip& pc, double now, double shiftSec, double px, double sc,
+                                 double* opacity) const {
+    double s = ticksToSeconds(pc.range.start) + shiftSec, e = ticksToSeconds(pc.range.end()) + shiftSec;
+    double top = laneY(pc.lane);
+    if (opacity) *opacity = 1;
+    if (!clipAnims_.empty())
+        if (auto it = clipAnims_.find(pc.clip->id); it != clipAnims_.end()) {
+            const ClipAnim& a = it->second;
+            s += a.dStart.value(now);
+            e += a.dEnd.value(now);
+            top += a.dTop.value(now);
+            if (opacity) *opacity = std::clamp(a.appear.value(now), 0.0, 1.0);
+        }
+    const double x0 = s * px - sc, x1 = e * px - sc;
+    return QRectF(x0, top, std::max(1.0, x1 - x0), laneHeight(pc.lane));
+}
+
+QRectF TimelineWidget::paintedClipRect(ObjectId id) const {
+    const double now = motion::nowMs();
+    double px, sc;
+    displayView(now, &px, &sc);
+    const auto placed = layoutSequence(doc_->sequence());
+    const auto shifts = dropShifts(placed);
+    for (const auto& pc : placed)
+        if (pc.clip->id == id) {
+            const auto it = shifts.find(id);
+            return paintRect(pc, now, it == shifts.end() ? 0.0 : it->second, px, sc, nullptr);
+        }
+    return {};
+}
+
+// Called whenever the model layout (or the drop gap) may have changed. Compares it with the
+// layout shown before, by clip id, and starts the glides, fade-ins and fade-outs.
+void TimelineWidget::syncLayout() {
+    if (!motion::enabled()) {
+        // Animations off (preference, automation, benchmarks): nothing to remember, no cost.
+        // The first edit after turning them on only records the layout.
+        clipAnims_.clear();
+        ghosts_.clear();
+        shown_.clear();
+        shownSnapshot_.reset();
+        shownSequence_ = 0;
+        shownEpoch_ = 0;
+        return;
+    }
+    const Sequence& seq = doc_->sequence();
+    const auto placed = layoutSequence(seq);
+    const auto shifts = dropShifts(placed);
+    std::unordered_map<ObjectId, Shown> next;
+    next.reserve(placed.size());
+    for (const auto& pc : placed) {
+        const auto it = shifts.find(pc.clip->id);
+        const double shift = it == shifts.end() ? 0.0 : it->second;
+        next[pc.clip->id] = {ticksToSeconds(pc.range.start) + shift, ticksToSeconds(pc.range.end()) + shift, pc.lane,
+                             double(laneY(pc.lane))};
+    }
+    const SnapshotPtr before = std::move(shownSnapshot_);
+    shownSnapshot_ = doc_->snapshot();
+    // Another sequence, compound clip or project: nothing to animate from.
+    const bool sameTimeline = before && seq.id == shownSequence_ && doc_->projectEpoch() == shownEpoch_;
+    shownSequence_ = seq.id;
+    shownEpoch_ = doc_->projectEpoch();
+    if (!sameTimeline) {
+        clipAnims_.clear();
+        ghosts_.clear();
+        shown_ = std::move(next);
+        return;
+    }
+    const double now = motion::nowMs();
+    // Trim, roll, slip and slide drags: the clips follow the pointer exactly (a glide would
+    // lag behind it). A clip dragged along the storyline follows the pointer while its
+    // neighbours glide out of the way.
+    const bool direct = doc_->inGesture() && (drag_ == Drag::TrimStart || drag_ == Drag::TrimEnd || drag_ == Drag::Roll ||
+                                              drag_ == Drag::Slip || drag_ == Drag::Slide);
+    const ObjectId pinned =
+        doc_->inGesture() && (drag_ == Drag::MovePrimary || drag_ == Drag::MoveConnected) ? dragHit_.id : 0;
+
+    std::vector<ObjectId> added, removed;
+    for (const auto& [id, g] : next)
+        if (!shown_.count(id)) added.push_back(id);
+    for (const auto& [id, g] : shown_)
+        if (!next.count(id)) removed.push_back(id);
+
+    // A blade (a new clip cut out of a clip that became shorter) and its undo (a clip
+    // merging back) change clips in place: no glide, no fade.
+    std::unordered_set<ObjectId> inPlace;
+    auto within = [](const Shown& a, const Shown& b) { return a.start >= b.start - 1e-9 && a.end <= b.end + 1e-9; };
+    auto overlap = [](const Shown& a, const Shown& b) { return a.start < b.end - 1e-9 && b.start < a.end - 1e-9; };
+    if ((added.size() + removed.size()) * shown_.size() <= 4000000) {
+        for (ObjectId id : added) {
+            const Shown& piece = next.at(id);
+            for (const auto& [oid, was] : shown_) {
+                const auto is = next.find(oid);
+                if (is == next.end() || was.lane != piece.lane) continue;
+                if (within(piece, was) && within(is->second, was) && !overlap(piece, is->second)) {
+                    inPlace.insert(id);
+                    inPlace.insert(oid);
+                    break;
+                }
+            }
+        }
+        for (ObjectId id : removed) {
+            const Shown& piece = shown_.at(id);
+            for (const auto& [nid, is] : next) {
+                const auto was = shown_.find(nid);
+                if (was == shown_.end() || is.lane != piece.lane) continue;
+                if (within(piece, is) && within(was->second, is) && !overlap(piece, was->second)) {
+                    inPlace.insert(id);
+                    inPlace.insert(nid);
+                    break;
+                }
+            }
+        }
+    }
+
+    bool any = false;
+    for (const auto& [id, n] : next) {
+        const auto it = shown_.find(id);
+        if (it == shown_.end()) {
+            // Inserted: fades in at its place. An undo that brings a clip back while its ghost
+            // still fades continues from the ghost's opacity.
+            double from = 0;
+            if (!ghosts_.empty())
+                std::erase_if(ghosts_, [&](const Ghost& gh) {
+                    if (gh.id != id) return false;
+                    from = std::max(from, gh.fade.value(now));
+                    return true;
+                });
+            if (direct || id == pinned || inPlace.count(id)) continue;
+            ClipAnim& a = clipAnims_[id];
+            a = ClipAnim{};
+            a.appear.animate(from, 1, now, motion::kAppearMs);
+            any = true;
+            continue;
+        }
+        const Shown& o = it->second;
+        if (o.start == n.start && o.end == n.end && o.top == n.top) continue;  // a running glide continues
+        if (direct || id == pinned || inPlace.count(id)) {
+            clipAnims_.erase(id);
+            continue;
+        }
+        // Moved or resized: glide from where it is painted now (retargets without a jump).
+        ClipAnim& a = clipAnims_[id];
+        a.dStart.animate(o.start + a.dStart.value(now) - n.start, 0, now, motion::kRippleMs);
+        a.dEnd.animate(o.end + a.dEnd.value(now) - n.end, 0, now, motion::kRippleMs);
+        a.dTop.animate(o.top + a.dTop.value(now) - n.top, 0, now, motion::kRippleMs);
+        any = true;
+    }
+    if (!removed.empty()) {
+        // Deleted: a ghost with the old colour and name fades out where it was painted.
+        std::vector<PlacedClip> oldPlaced;
+        std::unordered_map<ObjectId, const PlacedClip*> old;
+        if (before) {
+            oldPlaced = layoutSequence(before->sequence());
+            for (const auto& pc : oldPlaced) old[pc.clip->id] = &pc;
+        }
+        for (ObjectId id : removed) {
+            const auto anim = clipAnims_.find(id);
+            if (!direct && !inPlace.count(id)) {
+                const Shown& o = shown_.at(id);
+                Ghost g;
+                g.id = id;
+                g.start = o.start;
+                g.end = o.end;
+                g.top = o.top;
+                g.height = laneHeight(o.lane);
+                double opacity = 1;
+                if (anim != clipAnims_.end()) {
+                    g.start += anim->second.dStart.value(now);
+                    g.end += anim->second.dEnd.value(now);
+                    g.top += anim->second.dTop.value(now);
+                    opacity = anim->second.appear.value(now);
+                }
+                g.fill = theme::clipVideo();
+                bool frameOnly = false;  // a connected storyline: only its frame was drawn
+                if (const auto pc = old.find(id); pc != old.end()) {
+                    const Clip& c = *pc->second->clip;
+                    frameOnly = c.isStoryline();
+                    if (!frameOnly) g.fill = clipFill(c, before->project.findAsset(c.assetId));
+                    if (!c.isGap() && !frameOnly) g.name = QString::fromStdString(c.name);
+                }
+                g.fade.animate(opacity, 0, now, motion::kDisappearMs);
+                if (!frameOnly) {
+                    ghosts_.push_back(std::move(g));
+                    any = true;
+                }
+            }
+            if (anim != clipAnims_.end()) clipAnims_.erase(anim);
+        }
+    }
+    shown_ = std::move(next);
+    if (any) startTicker();
+}
+
+void TimelineWidget::syncSelection() {
+    const auto& sel = doc_->selection();
+    if (!motion::enabled()) {
+        selectionFade_.clear();
+        shownSelection_ = sel;
+        return;
+    }
+    const double now = motion::nowMs();
+    bool any = false;
+    for (ObjectId id : sel)
+        if (!shownSelection_.count(id)) {
+            const double from = selectionAmount(id, false, now);
+            selectionFade_[id].animate(from, 1, now, motion::kSelectMs);
+            any = true;
+        }
+    for (ObjectId id : shownSelection_)
+        if (!sel.count(id)) {
+            const double from = selectionAmount(id, true, now);
+            selectionFade_[id].animate(from, 0, now, motion::kSelectMs);
+            any = true;
+        }
+    shownSelection_ = sel;
+    if (any) startTicker();
+}
+
+double TimelineWidget::selectionAmount(ObjectId id, bool selected, double now) const {
+    if (!selectionFade_.empty())
+        if (auto it = selectionFade_.find(id); it != selectionFade_.end() && it->second.running(now))
+            return it->second.value(now);
+    return selected ? 1.0 : 0.0;
+}
+
+double TimelineWidget::hoverAmount(ObjectId id, double now) const {
+    if (!hoverFade_.empty())
+        if (auto it = hoverFade_.find(id); it != hoverFade_.end() && it->second.running(now)) return it->second.value(now);
+    return id != 0 && id == hoverId_ ? 1.0 : 0.0;
+}
+
+void TimelineWidget::setHoverClip(ObjectId id) {
+    if (id == hoverId_) return;
+    const double now = motion::nowMs();
+    const ObjectId old = hoverId_;
+    const double oldAmount = old ? hoverAmount(old, now) : 0, newAmount = id ? hoverAmount(id, now) : 0;
+    hoverId_ = id;
+    if (!motion::enabled()) {
+        hoverFade_.clear();
+    } else {
+        if (old) hoverFade_[old].animate(oldAmount, 0, now, motion::kHoverMs);
+        if (id) hoverFade_[id].animate(newAmount, 1, now, motion::kHoverMs);
+        startTicker();
+    }
+    update();
+}
+
+void TimelineWidget::setSnapLine(Ticks t) {
+    if (snapLine_ >= 0 && t < 0 && motion::enabled()) {
+        fadingSnapLine_ = snapLine_;
+        snapFade_.animate(1, 0, motion::nowMs(), motion::kGuideFadeMs);
+        startTicker();
+    }
+    if (t >= 0) fadingSnapLine_ = -1;
+    snapLine_ = t;
+}
+
+void TimelineWidget::startTicker() {
+    if (motion::enabled()) ticker_->start();
+}
+
+void TimelineWidget::animationTick() {
+    if (!motion::enabled()) {  // turned off (preference) while something moved
+        finishAnimations();
+        return;
+    }
+    const double now = motion::nowMs();
+    for (auto it = clipAnims_.begin(); it != clipAnims_.end();)
+        it = it->second.running(now) ? std::next(it) : clipAnims_.erase(it);
+    std::erase_if(ghosts_, [&](const Ghost& g) { return !g.fade.running(now); });
+    std::erase_if(selectionFade_, [&](const auto& kv) { return !kv.second.running(now); });
+    std::erase_if(hoverFade_, [&](const auto& kv) { return !kv.second.running(now); });
+    if (fadingSnapLine_ >= 0 && !snapFade_.running(now)) fadingSnapLine_ = -1;
+    if (view_.active && !view_.s.running(now)) view_.active = false;
+    const bool busy = !clipAnims_.empty() || !ghosts_.empty() || !selectionFade_.empty() || !hoverFade_.empty() ||
+                      fadingSnapLine_ >= 0 || view_.active;
+    if (!busy) ticker_->stop();  // idle: no timer, no repaints
+    update();                    // the last one paints the final state
+}
+
+void TimelineWidget::finishAnimations() {
+    clipAnims_.clear();
+    ghosts_.clear();
+    selectionFade_.clear();
+    hoverFade_.clear();
+    fadingSnapLine_ = -1;
+    view_.active = false;
+    shownSelection_ = doc_->selection();
+    ticker_->stop();
     update();
 }
 
@@ -236,7 +650,7 @@ void TimelineWidget::zoomToFit() {
 // Painting
 // ---------------------------------------------------------------------------------
 
-void TimelineWidget::paintEvent(QPaintEvent*) {
+void TimelineWidget::paintEvent(QPaintEvent* event) {
     QElapsedTimer paintTimer;
     paintTimer.start();
     struct RecordPaint {
@@ -249,6 +663,29 @@ void TimelineWidget::paintEvent(QPaintEvent*) {
             s.paintMaxMs = std::max(s.paintMaxMs, ms);
         }
     } recordPaint{paintStats_, paintTimer};
+    // Paint with the zoom/scroll as shown now; the final values come back afterwards, so
+    // everything outside painting (hit-testing, edits) keeps using them.
+    const double now = motion::nowMs();
+    struct ViewSwap {
+        double& px;
+        double& sc;
+        double finalPx, finalSc;
+        ~ViewSwap() {
+            px = finalPx;
+            sc = finalSc;
+        }
+    } viewSwap{pxPerSecond_, scrollX_, pxPerSecond_, scrollX_};
+    {
+        double px, sc;
+        displayView(now, &px, &sc);
+        pxPerSecond_ = px;
+        scrollX_ = sc;
+    }
+    // While the zoom animates, in-between zoom levels only use cached thumbnails.
+    const bool requestThumbs = !view_.active || view_.px0 == viewSwap.finalPx;
+    // Only clips crossing the repainted area are drawn (the playhead repaints two strips).
+    const QRect dirty = event->rect();
+    auto outside = [&](const QRectF& r) { return r.right() + 3 < dirty.left() || r.left() - 3 > dirty.right(); };
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, false);
     const auto& seq = doc_->sequence();
@@ -291,33 +728,62 @@ void TimelineWidget::paintEvent(QPaintEvent*) {
         p.drawText(QPointF(x + 3, 12), QString::fromStdString(formatTimecode(secondsToTicks(s), rate)));
     }
 
-    // Clips
+    // Clips (where they are painted: model layout + drop gap + running glides)
     auto placed = layoutSequence(seq);
     const auto& sel = doc_->selection();
+    const auto shifts = dropShifts(placed);
+    auto shownRect = [&](const PlacedClip& pc, double* opacity) {
+        double shift = 0;
+        if (!shifts.empty())
+            if (auto it = shifts.find(pc.clip->id); it != shifts.end()) shift = it->second;
+        return paintRect(pc, now, shift, pxPerSecond_, scrollX_, opacity);
+    };
+    // Deleted clips fade out where they were, under the clips gliding over them.
+    for (const Ghost& g : ghosts_) {
+        const double o = g.fade.value(now);
+        if (o <= 0.01) continue;
+        const double x0 = g.start * pxPerSecond_ - scrollX_, x1 = g.end * pxPerSecond_ - scrollX_;
+        QRectF body(x0 + 0.5, g.top + 0.5, std::max(1.0, x1 - x0) - 1, g.height - 1);
+        if (body.right() < 0 || body.left() > width() || outside(body)) continue;
+        const double inset = (1.0 - o) * g.height * 0.08;  // shrinks a little as it fades
+        body.adjust(0, inset, 0, -inset);
+        p.setOpacity(o);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        QPainterPath path;
+        path.addRoundedRect(body, 4, 4);
+        p.fillPath(path, g.fill);
+        p.setRenderHint(QPainter::Antialiasing, false);
+        if (body.width() > 24 && !g.name.isEmpty()) {
+            p.setPen(theme::clipText());
+            const QRectF textRect = body.adjusted(6, 3, -6, -3);
+            p.drawText(textRect, Qt::AlignLeft | Qt::AlignTop, p.fontMetrics().elidedText(g.name, Qt::ElideRight, int(textRect.width())));
+        }
+    }
+    p.setOpacity(1.0);
     // Connected storylines: a frame around their clips (selectable by its top edge).
+    const QColor storylineFrame(120, 120, 130);
     for (const auto& pc : placed) {
         if (!pc.clip->isStoryline()) continue;
-        QRectF r = clipRect(pc).adjusted(-2, -3, 2, 2);
-        bool selected = sel.count(pc.clip->id) > 0;
-        p.setPen(QPen(selected ? theme::selection() : QColor(120, 120, 130), selected ? 2.0 : 1.0));
+        QRectF r = shownRect(pc, nullptr).adjusted(-2, -3, 2, 2);
+        const double sa = selectionAmount(pc.clip->id, sel.count(pc.clip->id) > 0, now);
+        const QColor frame = mix(storylineFrame, theme::selection(), sa);
+        p.setPen(QPen(frame, 1.0 + sa));
         p.setBrush(Qt::NoBrush);
         p.drawRect(r);
-        p.fillRect(QRectF(r.left(), r.top(), r.width(), 3), selected ? theme::selection() : QColor(120, 120, 130));
+        p.fillRect(QRectF(r.left(), r.top(), r.width(), 3), frame);
     }
     for (const auto& pc : placed) {
         if (pc.clip->isStoryline()) continue;
-        QRectF r = clipRect(pc);
+        double opacity = 1;
+        QRectF r = shownRect(pc, &opacity);
         if (r.right() < 0 || r.left() > width()) continue;
+        if (outside(r)) continue;
         const Clip& c = *pc.clip;
         const Asset* a = doc_->project().findAsset(c.assetId);
-        QColor fill = theme::clipVideo();
-        if (c.isGap()) fill = theme::clipGap();
-        else if (c.isTitle()) fill = theme::clipTitle();
-        else if (c.isCompound()) fill = theme::clipCompound();
-        else if (c.isMulticam()) fill = theme::clipMulticam();
-        else if (a && (!a->info.hasVideo || !c.settings.videoEnabled)) fill = theme::clipAudio();
-        if (a && !a->online) fill = theme::clipOffline();
-        if (!c.settings.enabled) fill = fill.darker(170);
+        QColor fill = clipFill(c, a);
+        if (const double h = hoverAmount(c.id, now); h > 0) fill = mix(fill, fill.lighter(122), h);
+        const double sa = selectionAmount(c.id, sel.count(c.id) > 0, now);
+        if (p.opacity() != opacity) p.setOpacity(opacity);  // < 1 while an inserted clip fades in
         // Connection stem for connected clips.
         if (pc.depth > 0) {
             p.setPen(QPen(theme::stem(), 1));
@@ -330,19 +796,18 @@ void TimelineWidget::paintEvent(QPaintEvent*) {
             // A few pixels wide (zoomed far out): the 4 px rounded corners, name, filmstrip
             // and badges cannot show; a plain rectangle is ~10x cheaper than the anti-aliased
             // path (measured: 1,100 clips repainted in ~11 ms before).
-            const bool sel1 = sel.count(c.id) > 0;
-            p.fillRect(body, sel1 ? theme::selection() : fill);
+            p.fillRect(body, mix(fill, theme::selection(), sa));
             continue;
         }
         p.setRenderHint(QPainter::Antialiasing, true);
         QPainterPath path;
         path.addRoundedRect(body, 4, 4);
         p.fillPath(path, fill);
-        bool selected = sel.count(c.id) > 0;
-        p.setPen(QPen(selected ? theme::selection() : fill.lighter(140), selected ? 2.0 : 1.0));
+        // The selection outline blends in (and out) instead of switching.
+        p.setPen(QPen(mix(fill.lighter(140), theme::selection(), sa), 1.0 + sa));
         p.drawPath(path);
         p.setRenderHint(QPainter::Antialiasing, false);
-        if (a && !c.isGap() && r.height() > 30) paintClipContents(p, pc, body, *a);
+        if (a && !c.isGap() && r.height() > 30) paintClipContents(p, pc, body, *a, requestThumbs, dirty);
         if (r.width() > 24) {
             p.setPen(c.isGap() ? theme::textDim() : theme::clipText());
             QString name = c.isGap() ? tr("Gap") : QString::fromStdString(c.name);
@@ -376,14 +841,16 @@ void TimelineWidget::paintEvent(QPaintEvent*) {
         }
         if (!c.isGap()) paintClipBadges(p, pc, body);
     }
+    p.setOpacity(1.0);
     // Transitions: a translucent bow-tie centred on the edit point after the clip.
     for (const auto& pc : placed) {
         const Clip& c = *pc.clip;
         if (pc.depth != 0 || c.transitionOut <= 0) continue;
         const Ticks half = c.transitionOut / 2;
-        const QRectF r = clipRect(pc);
-        const double x0 = xOf(pc.range.end() - half), x1 = xOf(pc.range.end() + (c.transitionOut - half));
-        if (x1 < 0 || x0 > width()) continue;
+        const QRectF r = shownRect(pc, nullptr);
+        const double x0 = r.right() - ticksToSeconds(half) * pxPerSecond_;
+        const double x1 = r.right() + ticksToSeconds(c.transitionOut - half) * pxPerSecond_;
+        if (x1 < 0 || x0 > width() || x1 + 3 < dirty.left() || x0 - 3 > dirty.right()) continue;
         QRectF band(x0, r.top() + 1, std::max(4.0, x1 - x0), r.height() - 2);
         p.setRenderHint(QPainter::Antialiasing, true);
         QPainterPath tie;
@@ -419,17 +886,25 @@ void TimelineWidget::paintEvent(QPaintEvent*) {
         p.drawLine(QPointF(x1, 0), QPointF(x1, height() - kScrollH));
         p.fillRect(QRectF(x0, kRulerH - 5, x1 - x0, 4), theme::selection());
     }
-    // Drop indicator
+    // Drop indicator (on the storyline: at the start of the gap opened for the media)
     if (dropActive_) {
         double x = xOf(dropTime_);
-        p.setPen(QPen(theme::selection(), 2));
         int y = laneY(dropLane_);
+        if (dropLane_ == 0 && !shifts.empty()) {
+            QColor gap = theme::selection();
+            gap.setAlpha(40);
+            const double w = std::min(dropGapSec_, maxDropGapSec()) * pxPerSecond_;
+            p.fillRect(QRectF(x, y, w, laneHeight(0)), gap);
+        }
+        p.setPen(QPen(theme::selection(), 2));
         p.drawLine(QPointF(x, y - 3), QPointF(x, y + laneHeight(dropLane_) + 3));
     }
-    // Snap guide
-    if (snapLine_ >= 0) {
-        p.setPen(QPen(theme::snapGuide(), 1, Qt::DashLine));
-        double x = xOf(snapLine_);
+    // Snap guide: appears at once (precision feedback), fades out when the snap releases.
+    if (snapLine_ >= 0 || fadingSnapLine_ >= 0) {
+        QColor guide = theme::snapGuide();
+        if (snapLine_ < 0) guide.setAlphaF(float(guide.alphaF() * std::clamp(snapFade_.value(now), 0.0, 1.0)));
+        p.setPen(QPen(guide, 1, Qt::DashLine));
+        double x = xOf(snapLine_ >= 0 ? snapLine_ : fadingSnapLine_);
         p.drawLine(QPointF(x, kRulerH), QPointF(x, height() - kScrollH));
     }
     // Skimmer: full-height line while skimming, ruler tick otherwise.
@@ -468,6 +943,11 @@ void TimelineWidget::startGesture(Drag d, const Hit& h, QPointF pos) {
 void TimelineWidget::mousePressEvent(QMouseEvent* e) {
     setFocus();
     if (e->button() != Qt::LeftButton) return;
+    if (view_.active) {
+        // A click lands on what the final zoom/scroll shows: end a running zoom or scroll.
+        view_.active = false;
+        update();
+    }
     QPointF pos = e->position();
     if (pos.y() < kRulerH) {
         drag_ = Drag::Scrub;
@@ -532,6 +1012,7 @@ void TimelineWidget::mouseMoveEvent(QMouseEvent* e) {
             emit skimmed(skimTime_);
         }
         auto hit = hitTest(pos);
+        setHoverClip(hit && !hit->placed.clip->isStoryline() ? hit->id : 0);
         if (tool_ == EditTool::Blade) setCursor(Qt::CrossCursor);
         else if (hit && hit->part != Hit::Body) setCursor(Qt::SizeHorCursor);
         else setCursor(Qt::ArrowCursor);
@@ -558,13 +1039,13 @@ void TimelineWidget::mouseMoveEvent(QMouseEvent* e) {
     bool snapped = false;
     EditResult r;
     QString label;
-    snapLine_ = -1;
+    Ticks snapAt = -1;
     switch (drag_) {
         case Drag::TrimStart: {
             Ticks edge = snapTime(pc.range.start + dt, id, &snapped);
             Ticks delta = edge - pc.range.start;
             r = doc_->previewGesture([&](Timeline& tl) { return tl.rippleTrimStart(id, delta); });
-            if (snapped) snapLine_ = edge;
+            if (snapped) snapAt = edge;
             emit statusMessage(tr("Trim start %1").arg(QString::fromStdString(formatTimecode(delta, doc_->sequence().format.frameRate))));
             break;
         }
@@ -572,7 +1053,7 @@ void TimelineWidget::mouseMoveEvent(QMouseEvent* e) {
             Ticks edge = snapTime(pc.range.end() + dt, id, &snapped);
             Ticks delta = edge - pc.range.end();
             r = doc_->previewGesture([&](Timeline& tl) { return tl.rippleTrimEnd(id, delta); });
-            if (snapped) snapLine_ = edge;
+            if (snapped) snapAt = edge;
             emit statusMessage(tr("Trim end %1").arg(QString::fromStdString(formatTimecode(delta, doc_->sequence().format.frameRate))));
             break;
         }
@@ -590,7 +1071,7 @@ void TimelineWidget::mouseMoveEvent(QMouseEvent* e) {
                 if (leftId == id) break;
             }
             r = doc_->previewGesture([&](Timeline& tl) { return tl.roll(leftId, delta); });
-            if (snapped) snapLine_ = edge;
+            if (snapped) snapAt = edge;
             break;
         }
         case Drag::Slip: {
@@ -603,7 +1084,7 @@ void TimelineWidget::mouseMoveEvent(QMouseEvent* e) {
             Ticks start = snapTime(pc.range.start + dt, id, &snapped);
             Ticks delta = start - pc.range.start;
             r = doc_->previewGesture([&](Timeline& tl) { return tl.slide(id, delta); });
-            if (snapped) snapLine_ = start;
+            if (snapped) snapAt = start;
             break;
         }
         case Drag::MovePrimary: {
@@ -616,11 +1097,12 @@ void TimelineWidget::mouseMoveEvent(QMouseEvent* e) {
             int lane = laneAt(int(pos.y()));
             if (lane == 0) lane = pc.lane > 0 ? 1 : -1;
             r = doc_->previewGesture([&](Timeline& tl) { return tl.moveConnected(id, start, lane); });
-            if (snapped) snapLine_ = start;
+            if (snapped) snapAt = start;
             break;
         }
         default: break;
     }
+    setSnapLine(snapAt);
     if (!r.ok && !r.error.empty()) emit statusMessage(QString::fromStdString(r.error));
     update();
 }
@@ -642,7 +1124,7 @@ void TimelineWidget::mouseReleaseEvent(QMouseEvent*) {
     }
     drag_ = Drag::None;
     pendingDrag_ = Drag::None;
-    snapLine_ = -1;
+    setSnapLine(-1);
     update();
 }
 
@@ -661,6 +1143,7 @@ void TimelineWidget::mouseDoubleClickEvent(QMouseEvent* e) {
 
 void TimelineWidget::leaveEvent(QEvent*) {
     hoverX_ = -1;
+    setHoverClip(0);
     if (skimTime_ >= 0) {
         skimTime_ = -1;
         emit skimEnded();
@@ -724,8 +1207,9 @@ void TimelineWidget::paintClipBadges(QPainter& p, const PlacedClip& pc, const QR
     p.setPen(QPen(QColor(0, 0, 0, 160), 1));
     p.setBrush(theme::keyframeTick());
     const double y = body.bottom() - 5;
+    const double x0 = body.left() - 0.5;  // the clip's left edge as painted (it may be gliding)
     for (Ticks t : times) {
-        const double x = xOf(pc.range.start + (t - c.start));
+        const double x = x0 + ticksToSeconds(t - c.start) * pxPerSecond_;
         if (x < body.left() - 1 || x > body.right() + 1) continue;
         p.drawPolygon(QPolygonF({QPointF(x, y - 4), QPointF(x + 4, y), QPointF(x, y + 4), QPointF(x - 4, y)}));
     }
@@ -733,12 +1217,16 @@ void TimelineWidget::paintClipBadges(QPainter& p, const PlacedClip& pc, const QR
     p.setRenderHint(QPainter::Antialiasing, false);
 }
 
-void TimelineWidget::paintClipContents(QPainter& p, const PlacedClip& pc, const QRectF& body, const Asset& a) {
+void TimelineWidget::paintClipContents(QPainter& p, const PlacedClip& pc, const QRectF& body, const Asset& a,
+                                       bool requestThumbs, const QRect& dirty) {
     if (!cache_ || !a.online) return;
     const Clip& c = *pc.clip;
     const double secPerPx = 1.0 / pxPerSecond_;
-    QRectF visible = body.intersected(QRectF(0, 0, width(), height()));
-    if (visible.width() < 2) return;
+    const QRectF onScreen = body.intersected(QRectF(0, 0, width(), height()));
+    if (onScreen.width() < 2) return;
+    // Only the repainted part (a playhead strip during playback): same pixels, less work.
+    const QRectF visible = onScreen.intersected(QRectF(dirty));
+    if (visible.isEmpty()) return;
     p.save();
     p.setClipRect(body.adjusted(1, 1, -1, -1));
     const bool hasVideo = a.info.hasVideo, hasAudio = a.info.hasAudio;
@@ -754,7 +1242,7 @@ void TimelineWidget::paintClipContents(QPainter& p, const PlacedClip& pc, const 
         for (int i = std::max(0, first); body.left() + i * tw < visible.right(); ++i) {
             double x = body.left() + i * tw;
             Ticks src = c.start + secondsToTicks((x - body.left()) * secPerPx);
-            QImage img = cache_->thumbnail(a, src, th);
+            QImage img = cache_->thumbnail(a, src, th, requestThumbs);
             QRectF tile(x, top, tw, th);
             if (!img.isNull()) p.drawImage(tile, img);
             else p.fillRect(tile.adjusted(1, 1, -1, -1), QColor(0, 0, 0, 40));
@@ -789,23 +1277,51 @@ void TimelineWidget::setSkimming(bool on) {
     update();
 }
 
+// Trackpads (pixel deltas, scroll phases) scroll and zoom 1:1 with the fingers, momentum
+// included: the OS already animates them. A mouse-wheel notch glides over a short time.
 void TimelineWidget::wheelEvent(QWheelEvent* e) {
+    const bool continuous = !e->pixelDelta().isNull() || e->phase() != Qt::NoScrollPhase;
     if (e->modifiers() & (Qt::ControlModifier | Qt::AltModifier)) {
-        double mx = e->position().x();
-        double t = (mx + scrollX_) / pxPerSecond_;
-        double factor = e->angleDelta().y() > 0 ? 1.25 : 0.8;
-        pxPerSecond_ = std::clamp(pxPerSecond_ * factor, 0.5, 4000.0);
-        updateScrollRange();
-        hbar_->setValue(int(std::max(0.0, t * pxPerSecond_ - mx)));
-        update();
+        // Alt can turn the wheel into a horizontal one on some platforms.
+        const int angle = e->angleDelta().y() != 0 ? e->angleDelta().y() : e->angleDelta().x();
+        if (angle != 0) {
+            // One notch (120) = x1.25, as before; small high-resolution steps zoom less.
+            const bool notch = !continuous && std::abs(angle) >= 120;
+            zoomBy(std::pow(1.25, angle / 120.0), e->position().x(), notch ? motion::kZoomMs : 0);
+        }
         e->accept();
         return;
     }
-    int delta = e->pixelDelta().x() != 0 ? -e->pixelDelta().x()
-                : e->angleDelta().x() != 0 ? -e->angleDelta().x()
-                                           : -e->angleDelta().y();
-    hbar_->setValue(hbar_->value() + delta);
+    int delta = 0;
+    if (const QPoint pd = e->pixelDelta(); !pd.isNull()) {
+        delta = -(std::abs(pd.x()) >= std::abs(pd.y()) ? pd.x() : pd.y());  // pixel-precise, dominant axis
+    } else {
+        delta = e->angleDelta().x() != 0 ? -e->angleDelta().x() : -e->angleDelta().y();
+    }
+    if (delta != 0) {
+        const bool notch = !continuous && std::abs(delta) >= 120;
+        // Animated steps add to the final position, so fast wheel spins accumulate.
+        setScroll(double(hbar_->value() + delta), notch ? motion::kScrollMs : 0);
+    }
     e->accept();
+}
+
+bool TimelineWidget::event(QEvent* e) {
+    if (e->type() == QEvent::NativeGesture) {
+        auto* g = static_cast<QNativeGestureEvent*>(e);
+        switch (g->gestureType()) {
+            case Qt::ZoomNativeGesture:  // trackpad pinch (macOS): value() is the magnification step
+                zoomBy(std::clamp(1.0 + g->value(), 0.5, 2.0), g->position().x(), 0);
+                return true;
+            case Qt::SmartZoomNativeGesture:  // two-finger double tap
+                zoomToFit(true);
+                return true;
+            case Qt::BeginNativeGesture:
+            case Qt::EndNativeGesture: return true;
+            default: break;
+        }
+    }
+    return QWidget::event(e);
 }
 
 // ---------------------------------------------------------------------------------
@@ -816,12 +1332,18 @@ void TimelineWidget::dragEnterEvent(QDragEnterEvent* e) {
     if (e->mimeData()->hasFormat(kAssetMime)) {
         e->acceptProposedAction();
         dropActive_ = true;
+        // The storyline opens a gap as long as the dragged media (as dropEvent inserts it).
+        dropGapSec_ = 0;
+        for (ObjectId aid : decodeIds(e->mimeData()->data(kAssetMime)))
+            if (const Asset* a = doc_->project().findAsset(aid))
+                dropGapSec_ += a->info.isStill ? 5.0 : ticksToSeconds(a->info.duration);
     }
 }
 
 void TimelineWidget::dragMoveEvent(QDragMoveEvent* e) {
     if (!e->mimeData()->hasFormat(kAssetMime)) return;
     QPointF pos = e->position();
+    const int lastLane = dropLane_;
     dropLane_ = laneAt(int(pos.y()));
     Ticks t = frameSnap(timeAt(pos.x()));
     if (dropLane_ == 0) {
@@ -840,20 +1362,26 @@ void TimelineWidget::dragMoveEvent(QDragMoveEvent* e) {
     } else {
         t = snapTime(t, 0);
     }
+    const bool moved = t != dropTime_ || dropLane_ != lastLane;
     dropTime_ = t;
     e->acceptProposedAction();
+    if (moved) syncLayout();  // the gap glides to the new insertion point
     update();
 }
 
 void TimelineWidget::dragLeaveEvent(QDragLeaveEvent*) {
     dropActive_ = false;
+    syncLayout();  // the gap closes
     update();
 }
 
 void TimelineWidget::dropEvent(QDropEvent* e) {
     dropActive_ = false;
     auto ids = decodeIds(e->mimeData()->data(kAssetMime));
-    if (ids.empty()) return;
+    if (ids.empty()) {
+        syncLayout();
+        return;
+    }
     Ticks at = dropTime_;
     int lane = dropLane_;
     auto r = doc_->edit(lane == 0 ? tr("Insert") : tr("Connect"), [&](Timeline& tl) -> EditResult {
@@ -872,6 +1400,7 @@ void TimelineWidget::dropEvent(QDropEvent* e) {
         return {};
     });
     if (!r) emit statusMessage(QString::fromStdString(r.error));
+    syncLayout();  // nothing inserted (error): the gap closes; otherwise already in sync
     e->acceptProposedAction();
     update();
 }

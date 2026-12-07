@@ -23,6 +23,8 @@ curl -fsSL https://raw.githubusercontent.com/jiwon2885/vela-editor/main/scripts/
 - **Edits:** Append (E), Insert (W), Connect (Q), Overwrite (D), Blade (Ctrl+B / B tool),
   Delete (ripple), Replace with Gap (Shift+Del), and ripple trim, roll, slip and slide (T tool).
 - **Timeline:** snapping (N), zoom, markers (M), and undo/redo for every edit.
+- **Interface motion:** after edits clips glide to their new place (painting only: clicks and keys always use
+  the final layout), smooth zoom/scroll, trackpad pinch and pixel scrolling; View > Interface Animations turns it off.
 - **Compound clips:** New Compound Clip (Alt+G) from storyline or connected clips, double-click to open and
   edit the contents (Back button / Ctrl+[ returns), shared by every instance; Reference New Parent Clip;
   Break Apart Clip Items (Ctrl+Shift+G, also for storylines). Exported/imported as FCPXML `ref-clip`.

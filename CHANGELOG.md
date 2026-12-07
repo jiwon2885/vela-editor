@@ -1,5 +1,30 @@
 # CHANGELOG
 
+## [Unreleased]
+
+### Added — Interface motion (T2-MOTION)
+- Timeline motion: after any edit (delete, insert, append, trim, blade, undo/redo, speed change, drags of
+  neighbours) clips glide from where they were painted to their new place (ease-out cubic, 190 ms); inserted
+  clips fade in, deleted clips fade out where they were; a new edit during a glide retargets from the painted
+  position. The model, hit-testing, snapping, selection and keyboard edits always use the final layout; only
+  painting interpolates (offsets per clip id that decay to zero). Trim/roll/slip/slide drags stay 1:1 with the
+  pointer; a blade (and its undo) changes clips in place.
+- Smooth zoom (Zoom In/Out, Zoom to Fit, Ctrl+wheel notches) around the playhead or mouse position; mouse-wheel
+  steps glide (130 ms); trackpads scroll 1:1 with pixel deltas and the OS momentum (no extra smoothing); macOS
+  pinch zoom (`QNativeGestureEvent`), two-finger double tap = Zoom to Fit. Playback follow turns pages smoothly.
+- Hover highlight, selection outline and the snap guide fade (100–120 ms); dragging media over the storyline
+  opens a gap for it (up to 40 % of the view) that the drop fills.
+- View > Interface Animations (persisted, default on). macOS: also off while System Settings > Accessibility >
+  Display > Reduce motion is on (`Motion_mac.mm`). Always instant in automation (offscreen platform,
+  `--smoke-test`, `--bench-*`), so existing tests and benchmarks are unchanged.
+- `src/app/Motion.h/.cpp`: shared durations, easing, injectable clock, global switch, a frame ticker that runs at
+  the screen's refresh rate only while something animates. `Vela --bench-edits` reports an `animated` section.
+
+### Changed
+- During playback the timeline repaints only the strips under the old and new playhead (timeline paint per
+  frame 1.09 → 0.43 ms, PERFORMANCE.md).
+- Ctrl+wheel zoom scales with the wheel delta (one notch = ×1.25 as before; high-resolution steps zoom less).
+
 ## [0.1.0] — 2026-12-07
 First complete build for personal use: Development Complete + macOS Build Complete (FINAL_REPORT.md).
 245 tests green three consecutive times locally and on CI run 47761217133 (Windows x64, macOS arm64).

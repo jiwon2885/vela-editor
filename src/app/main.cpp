@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "Motion.h"
 #include "Playback.h"
 #include "Theme.h"
 #include "TimelineWidget.h"
@@ -180,6 +181,49 @@ void benchEdits(vela::MainWindow& w, const QString& project, int runs, const QSt
         return t.insert(t.makeMediaClip(*a, 0, kTicksPerSecond), midTime() + rate.frameToTicks(7));
     });
     measure("rippleDelete", [&](Timeline& t) { return t.remove({midId()}); });
+
+    // The same edits with interface animations on (automation normally turns them off): the
+    // edit includes the layout diff; then every paint of the glide until the timer stops.
+    {
+        const bool userOn = motion::userEnabled();
+        motion::setUserEnabled(true);
+        motion::setAutomationOverride(true);
+        QJsonObject animated;
+        auto measureAnimated = [&](const char* name, const std::function<EditResult(Timeline&)>& op) {
+            std::vector<double> edit, total, frame, glide;
+            for (int r = 0; r < runs; ++r) {
+                bench::Stopwatch sw;
+                const EditResult res = doc->edit(name, op);
+                edit.push_back(sw.ms());
+                tl->repaint();
+                total.push_back(sw.ms());
+                if (!res) break;
+                bench::Stopwatch g;
+                while (tl->isAnimating() && g.ms() < 2000) {
+                    bench::Stopwatch f;
+                    tl->repaint();
+                    frame.push_back(f.ms());
+                    QApplication::processEvents();
+                }
+                glide.push_back(g.ms());
+                doc->undo();
+                tl->finishAnimations();
+                tl->repaint();
+                QApplication::processEvents();
+            }
+            animated[name] = QJsonObject{{"editMs", summaryJson(edit)}, {"editPlusPaintMs", summaryJson(total)},
+                                         {"glideFramePaintMs", summaryJson(frame)}, {"glideMs", summaryJson(glide)}};
+        };
+        measureAnimated("rippleDelete", [&](Timeline& t) { return t.remove({midId()}); });
+        measureAnimated("insert", [&](Timeline& t) {
+            const Asset* a = doc->project().findAsset(assetId);
+            if (!a) return EditResult::fail("no asset");
+            return t.insert(t.makeMediaClip(*a, 0, kTicksPerSecond), midTime() + rate.frameToTicks(7));
+        });
+        result["animated"] = animated;
+        motion::setAutomationOverride(false);
+        motion::setUserEnabled(userOn);
+    }
     result["clips"] = qint64(layoutSequence(doc->sequence()).size());
     result["process"] = processJson();
     w.openFile(QFileInfo(project).absoluteFilePath());  // back to the saved state: nothing to save or autosave
