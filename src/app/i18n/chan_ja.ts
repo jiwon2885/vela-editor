@@ -2946,6 +2946,26 @@ Click to reset the clip indicators.</source>
             <translation>10フレーム右へナッジ</translation>
         </message>
         <message>
+            <source>Change Duration…</source>
+            <translation>継続時間を変更…</translation>
+        </message>
+        <message>
+            <source>Extend Edit to Playhead</source>
+            <translation>再生ヘッドまで編集を延長</translation>
+        </message>
+        <message>
+            <source>Reveal in Browser</source>
+            <translation>ブラウザで表示</translation>
+        </message>
+        <message>
+            <source>The clip's media is not in the browser</source>
+            <translation>クリップのメディアがブラウザにありません</translation>
+        </message>
+        <message>
+            <source>Select a media clip</source>
+            <translation>メディアクリップを選択してください</translation>
+        </message>
+        <message>
             <source>Add Marker</source>
             <translation>マーカーを追加</translation>
         </message>
@@ -3516,6 +3536,30 @@ Click to reset the clip indicators.</source>
         <message>
             <source>Source range %1 – %2</source>
             <translation>ソース範囲 %1 – %2</translation>
+        </message>
+        <message>
+            <source>Select a clip</source>
+            <translation>クリップを選択してください</translation>
+        </message>
+        <message>
+            <source>Change Duration</source>
+            <translation>継続時間を変更</translation>
+        </message>
+        <message>
+            <source>New duration (timecode or seconds):</source>
+            <translation>新しい継続時間（タイムコードまたは秒）:</translation>
+        </message>
+        <message>
+            <source>Not a duration: %1</source>
+            <translation>継続時間として正しくありません: %1</translation>
+        </message>
+        <message>
+            <source>The duration must be at least one frame</source>
+            <translation>継続時間は 1 フレーム以上にしてください</translation>
+        </message>
+        <message>
+            <source>Extend Edit</source>
+            <translation>編集を延長</translation>
         </message>
         <message>
             <source>Select clips to copy</source>

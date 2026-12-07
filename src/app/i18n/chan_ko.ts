@@ -2946,6 +2946,26 @@ Click to reset the clip indicators.</source>
             <translation>오른쪽으로 10프레임 이동</translation>
         </message>
         <message>
+            <source>Change Duration…</source>
+            <translation>길이 변경…</translation>
+        </message>
+        <message>
+            <source>Extend Edit to Playhead</source>
+            <translation>재생헤드까지 편집 확장</translation>
+        </message>
+        <message>
+            <source>Reveal in Browser</source>
+            <translation>브라우저에서 보기</translation>
+        </message>
+        <message>
+            <source>The clip's media is not in the browser</source>
+            <translation>클립의 미디어가 브라우저에 없습니다</translation>
+        </message>
+        <message>
+            <source>Select a media clip</source>
+            <translation>미디어 클립을 선택하십시오</translation>
+        </message>
+        <message>
             <source>Add Marker</source>
             <translation>마커 추가</translation>
         </message>
@@ -3516,6 +3536,30 @@ Click to reset the clip indicators.</source>
         <message>
             <source>Source range %1 – %2</source>
             <translation>소스 범위 %1 – %2</translation>
+        </message>
+        <message>
+            <source>Select a clip</source>
+            <translation>클립을 선택하십시오</translation>
+        </message>
+        <message>
+            <source>Change Duration</source>
+            <translation>길이 변경</translation>
+        </message>
+        <message>
+            <source>New duration (timecode or seconds):</source>
+            <translation>새 길이(타임코드 또는 초):</translation>
+        </message>
+        <message>
+            <source>Not a duration: %1</source>
+            <translation>올바른 길이가 아닙니다: %1</translation>
+        </message>
+        <message>
+            <source>The duration must be at least one frame</source>
+            <translation>길이는 최소 1프레임이어야 합니다</translation>
+        </message>
+        <message>
+            <source>Extend Edit</source>
+            <translation>편집 확장</translation>
         </message>
         <message>
             <source>Select clips to copy</source>

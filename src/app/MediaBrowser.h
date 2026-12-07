@@ -19,6 +19,8 @@ public:
     explicit MediaBrowser(Document* doc, QWidget* parent = nullptr);
     ~MediaBrowser() override;
     std::vector<ObjectId> selectedAssets() const;
+    // Selects and scrolls to the asset (Reveal in Browser); clears the search when it hides it.
+    bool revealAsset(ObjectId id);
 
 signals:
     void importRequested();

@@ -107,6 +107,8 @@ private:
     void setColorBarVisible(bool on);  // View > Color Adjustments
     void updateTransformBox();         // on-screen transform box for the selected clip (View > Transform)
     bool copySelection();                // Edit > Copy (in-app clipboard of this project)
+    void changeDuration();               // Clip > Change Duration (Ctrl+D)
+    void extendToPlayhead();             // Clip > Extend Edit to Playhead (Shift+X)
     void paste(bool connected);          // Edit > Paste / Paste as Connected Clip
     void toggleClipsEnabled();           // Clip > Enable/Disable Clip (V)
     void showTimelineMenu(const QPoint& globalPos, bool onClip);

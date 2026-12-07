@@ -3340,6 +3340,22 @@ TEST_CASE("GUI: lanes that do not fit scroll vertically (Shift+wheel, vertical t
     CHECK(g.timeline->clipRectFor(primary).top() > top1);
 }
 
+TEST_CASE("GUI: Extend Edit moves the selected clip's nearer edge to the playhead") {
+    Gui g;
+    g.w.importPaths({makeMedia("gui-a.mp4", 1)});
+    selectAsset(g.w, 0);
+    action(g.w, "Append to Storyline")->trigger();
+    noSkimmer(g);
+    g.doc->setSelection({g.seq().primary[0].id});
+    g.play->seek(g.rate().frameToTicks(70));  // nearer the end: the end comes to the playhead
+    action(g.w, "Extend Edit to Playhead")->trigger();
+    CHECK(g.seq().primary[0].duration == g.rate().frameToTicks(70));
+    g.play->seek(g.rate().frameToTicks(10));  // nearer the start: the start does
+    action(g.w, "Extend Edit to Playhead")->trigger();
+    CHECK(g.seq().primary[0].duration == g.rate().frameToTicks(60));
+    CHECK(g.doc->undoLabel() == "Extend Edit");
+}
+
 TEST_CASE("GUI: Korean and Japanese interfaces load; shortcut ids stay English") {
     const std::pair<const char*, const char*> langs[] = {{"ko", "파일(&F)"}, {"ja", "ファイル(&F)"}};
     for (const auto& [code, file] : langs) {

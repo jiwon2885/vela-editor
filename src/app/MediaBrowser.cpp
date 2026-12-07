@@ -175,6 +175,23 @@ MediaBrowser::~MediaBrowser() {
     pool_->waitForDone();
 }
 
+bool MediaBrowser::revealAsset(ObjectId id) {
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < list_->count(); ++i) {
+            QListWidgetItem* it = list_->item(i);
+            if (it->data(kRoleAssetId).toULongLong() != id) continue;
+            list_->clearSelection();
+            it->setSelected(true);
+            list_->setCurrentItem(it);
+            list_->scrollToItem(it);
+            return true;
+        }
+        if (search_->text().isEmpty()) break;
+        search_->clear();  // the search hid it: show everything and look again
+    }
+    return false;
+}
+
 std::vector<ObjectId> MediaBrowser::selectedAssets() const {
     std::vector<ObjectId> ids;
     for (auto* it : list_->selectedItems()) ids.push_back(it->data(kRoleAssetId).toULongLong());

@@ -155,7 +155,7 @@ private:
     std::atomic<double> playScale_{1.0};  // adaptive playback scale (video worker)
     double renderEmaMs_ = 0;              // video worker: smoothed playback render time
     int framesAtScale_ = 0;               // video worker: frames rendered since the last scale change
-    double shuttleFps_ = 60.0;            // video worker: frames rendered per second while shuttling (> 1x)
+    double shuttleFps_ = 60.0;            // frames rendered per second while shuttling (> 1x); guarded by mutex_
     uint64_t shuttleGen_ = UINT64_MAX;    // video worker: play session shuttleFps_ belongs to
     std::atomic<bool> useProxies_{false};
     bool quit_ = false;

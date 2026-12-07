@@ -614,6 +614,19 @@ void MainWindow::buildActions() {
     add(clip, tr("Nudge Left 10 Frames"), QKeySequence("Shift+,"), [this] { nudge(-10); });
     add(clip, tr("Nudge Right 10 Frames"), QKeySequence("Shift+."), [this] { nudge(10); });
     clip->addSeparator();
+    add(clip, tr("Change Duration…"), QKeySequence("Ctrl+D"), [this] { changeDuration(); });
+    add(clip, tr("Extend Edit to Playhead"), QKeySequence("Shift+X"), [this] { extendToPlayhead(); });
+    add(clip, tr("Reveal in Browser"), QKeySequence("Shift+F"), [this] {
+        ObjectId id = clipUnderPlayhead();
+        for (const auto& pc : layoutSequence(doc_->sequence()))
+            if (pc.clip->id == id && pc.clip->kind == ClipKind::Media) {
+                setPanelVisible(leftTabs_, browserAct_, true);
+                leftTabs_->setCurrentWidget(browser_);
+                if (!browser_->revealAsset(pc.clip->assetId)) statusBar()->showMessage(tr("The clip's media is not in the browser"), 3000);
+                return;
+            }
+        statusBar()->showMessage(tr("Select a media clip"), 3000);
+    });
     add(clip, tr("Add Marker"), QKeySequence(Qt::Key_M), [this] {
         Ticks at = editTime();
         report(doc_->edit(tr("Add Marker"), [at](Timeline& t) { return t.addMarker(at, "Marker"); }));
@@ -1540,6 +1553,57 @@ void MainWindow::markClipRange() {
 Ticks MainWindow::editTime() const {
     Ticks s = timeline_->skimTime();
     return s >= 0 ? s : playback_->position();
+}
+
+void MainWindow::changeDuration() {
+    const ObjectId id = clipUnderPlayhead();
+    const Clip* clip = nullptr;
+    for (const auto& pc : layoutSequence(doc_->sequence()))
+        if (pc.clip->id == id && !pc.clip->isStoryline()) clip = pc.clip;
+    if (!clip) {
+        statusBar()->showMessage(tr("Select a clip"), 3000);
+        return;
+    }
+    const FrameRate rate = doc_->sequence().format.frameRate;
+    bool ok = false;
+    const QString text = QInputDialog::getText(this, tr("Change Duration"), tr("New duration (timecode or seconds):"), QLineEdit::Normal,
+                                               QString::fromStdString(formatTimecode(clip->duration, rate)), &ok)
+                             .trimmed();
+    if (!ok || text.isEmpty()) return;
+    Ticks d = 0;
+    bool secondsOk = false;
+    const double secs = text.toDouble(&secondsOk);
+    if (secondsOk) d = rate.roundToFrame(secondsToTicks(secs));
+    else if (!parseTimecode(text.toStdString(), rate, d)) {
+        statusBar()->showMessage(tr("Not a duration: %1").arg(text), 4000);
+        return;
+    }
+    if (d < rate.frameDuration()) {
+        statusBar()->showMessage(tr("The duration must be at least one frame"), 4000);
+        return;
+    }
+    const Ticks delta = d - clip->duration;  // ripples, like Final Cut Pro's Change Duration
+    report(doc_->edit(tr("Change Duration"), [id, delta](Timeline& t) { return t.rippleTrimEnd(id, delta); }));
+}
+
+void MainWindow::extendToPlayhead() {
+    // The selected clip's nearer edge moves to the playhead (ripple trim), so the clip
+    // reaches it: Final Cut Pro's Extend Edit for a selected clip.
+    const ObjectId id = clipUnderPlayhead();
+    const Ticks t = doc_->sequence().format.frameRate.floorToFrame(editTime());
+    for (const auto& pc : layoutSequence(doc_->sequence())) {
+        if (pc.clip->id != id || pc.clip->isGap() || pc.clip->isStoryline()) continue;
+        if (t > pc.range.end())
+            report(doc_->edit(tr("Extend Edit"), [id, d = t - pc.range.end()](Timeline& tl) { return tl.rippleTrimEnd(id, d); }));
+        else if (t < pc.range.start)
+            report(doc_->edit(tr("Extend Edit"), [id, d = t - pc.range.start](Timeline& tl) { return tl.rippleTrimStart(id, d); }));
+        else if (t - pc.range.start < pc.range.end() - t)
+            report(doc_->edit(tr("Extend Edit"), [id, d = t - pc.range.start](Timeline& tl) { return tl.rippleTrimStart(id, d); }));
+        else
+            report(doc_->edit(tr("Extend Edit"), [id, d = t - pc.range.end()](Timeline& tl) { return tl.rippleTrimEnd(id, d); }));
+        return;
+    }
+    statusBar()->showMessage(tr("Select a clip"), 3000);
 }
 
 bool MainWindow::copySelection() {

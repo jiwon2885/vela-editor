@@ -419,7 +419,12 @@ void PlaybackEngine::onTick() {
         }
         lastTickClock_ = now;
         while (!queue_.empty() && (direction_ > 0 ? queue_.front().time <= now : queue_.front().time >= now)) {
-            if (show.index >= 0) ++dropped_;
+            if (show.index >= 0) {
+                ++dropped_;
+                // Shuttle: the viewer cannot show frames this fast (slow main thread); render
+                // fewer of them.
+                if (std::abs(playRate_) > 1.0) shuttleFps_ = std::max(kMinShuttleFps, shuttleFps_ * 0.9);
+            }
             show = std::move(queue_.front());
             queue_.pop_front();
         }
@@ -543,14 +548,15 @@ void PlaybackEngine::videoLoop() {
                 nextRenderIndex_ = due;
                 if (shuttle) shuttleFps_ = std::max(kMinShuttleFps, shuttleFps_ * 0.85);  // late: fewer frames
             } else if (shuttle && queue_.size() + 1 >= kMaxQueue) {
-                shuttleFps_ = std::min(kMaxShuttleFps, shuttleFps_ * 1.03);  // well ahead: more frames
+                shuttleFps_ = std::min(kMaxShuttleFps, shuttleFps_ * 1.01);  // well ahead: slowly more frames
             }
             int64_t idx = nextRenderIndex_;
             // Shuttle faster than the display can show (e.g. 8x of 30 fps = 240 frames/s):
             // render every n-th frame so at most kMaxShuttleFps are rendered; the skipped
             // ones could never be seen and are not counted as dropped. When frames cannot be
             // rendered and shown that fast (slow machine or viewer), every late frame lowers the
-            // rate by 15 % and a full queue raises it again, so the picture moves in even steps
+            // rate by 15 % (a frame skipped at presentation by 10 %) and a full queue raises it
+            // by 1 %, so the picture moves in even steps
             // instead of rendering late and jumping. 1x is unchanged.
             int64_t stride = 1;
             if (shuttle)
