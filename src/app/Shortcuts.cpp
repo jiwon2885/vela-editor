@@ -1,5 +1,7 @@
 #include "Shortcuts.h"
 
+#include "Language.h"
+
 #include <QAction>
 #include <QDialogButtonBox>
 #include <QFile>
@@ -15,6 +17,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QSettings>
 #include <QStandardPaths>
@@ -31,6 +34,8 @@ namespace {
 constexpr const char* kSettingsKey = "shortcuts/overrides";
 
 QString cleanText(QString t) {
+    static const QRegularExpression cjkMnemonic(QStringLiteral(R"(\(&[^)]\))"));  // "파일(&F)"
+    t.remove(cjkMnemonic);
     t.remove('&');
     t.remove(QStringLiteral("…"));  // "…"
     if (t.endsWith("...")) t.chop(3);
@@ -70,12 +75,14 @@ ShortcutManager::ShortcutManager(QObject* parent) : QObject(parent) {}
 
 void ShortcutManager::registerMenu(QMenu* menu, const QList<QMenu*>& skip) {
     if (!menu || skip.contains(menu)) return;
-    // Menu path: titles of this menu and its parent menus.
-    QStringList path;
+    // Menu path: titles of this menu and its parent menus, as shown and in English (ids are
+    // stored in settings and shortcut files, so they must not depend on the interface language).
+    QStringList path, idPath;
     for (QWidget* w = menu; w; w = w->parentWidget()) {
         auto* m = qobject_cast<QMenu*>(w);
         if (!m) break;
         path.prepend(cleanText(m->title()));
+        idPath.prepend(cleanText(i18n::sourceText(m->title())));
     }
     const QString menuPath = path.join('/');
     for (QAction* a : menu->actions()) {
@@ -84,16 +91,17 @@ void ShortcutManager::registerMenu(QMenu* menu, const QList<QMenu*>& skip) {
             registerMenu(a->menu(), skip);
             continue;
         }
-        registerAction(a, menuPath);
+        registerAction(a, menuPath, idPath.join('/'));
     }
 }
 
-void ShortcutManager::registerAction(QAction* a, const QString& menuPath) {
+void ShortcutManager::registerAction(QAction* a, const QString& menuPath, const QString& idPath) {
     ShortcutEntry e;
     e.text = cleanText(a->text());
     e.menuPath = menuPath;
-    e.id = menuPath + "/" + e.text;
-    for (int n = 2; entry(e.id); ++n) e.id = menuPath + "/" + e.text + "#" + QString::number(n);
+    const QString base = (idPath.isEmpty() ? menuPath : idPath) + "/" + cleanText(i18n::sourceText(a->text()));
+    e.id = base;
+    for (int n = 2; entry(e.id); ++n) e.id = base + "#" + QString::number(n);
     e.action = a;
     e.defaults = a->shortcuts();
     entries_.push_back(std::move(e));

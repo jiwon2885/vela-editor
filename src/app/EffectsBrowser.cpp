@@ -1,4 +1,5 @@
 #include "EffectsBrowser.h"
+#include "Language.h"
 
 #include "Presets.h"
 
@@ -211,16 +212,16 @@ EffectsBrowser::EffectsBrowser(Document* doc, std::function<Ticks()> playhead, Q
     for (const auto& spec : videoEffects()) {
         QTreeWidgetItem*& cat = categories[spec.category];
         if (!cat) {
-            cat = new QTreeWidgetItem(effects_, {QString::fromStdString(spec.category)});
+            cat = new QTreeWidgetItem(effects_, {i18n::effectText(spec.category)});
             cat->setFlags(Qt::ItemIsEnabled);
             QFont f = cat->font(0);
             f.setBold(true);
             cat->setFont(0, f);
         }
-        auto* it = new QTreeWidgetItem(cat, {QString::fromStdString(spec.name)});
+        auto* it = new QTreeWidgetItem(cat, {i18n::effectText(spec.name)});
         it->setData(0, kIdRole, QString::fromStdString(spec.type));
-        it->setToolTip(0, spec.needsData ? tr("%1 — choose a .cube file in the Inspector after applying").arg(QString::fromStdString(spec.name))
-                                          : QString::fromStdString(spec.name));
+        it->setToolTip(0, spec.needsData ? tr("%1 — choose a .cube file in the Inspector after applying").arg(i18n::effectText(spec.name))
+                                          : i18n::effectText(spec.name));
     }
     // Audio effects: one "Audio" category; applied to the selected clips' audio.
     {
@@ -230,10 +231,10 @@ EffectsBrowser::EffectsBrowser(Document* doc, std::function<Ticks()> playhead, Q
         f.setBold(true);
         cat->setFont(0, f);
         for (const auto& spec : audioEffectSpecs()) {
-            auto* it = new QTreeWidgetItem(cat, {QString::fromStdString(spec.name)});
+            auto* it = new QTreeWidgetItem(cat, {i18n::effectText(spec.name)});
             it->setData(0, kIdRole, kAudioPrefix + QString::fromStdString(spec.type));
             it->setToolTip(0, tr("%1 (%2) — adds the audio effect to the selected clips with audio")
-                                  .arg(QString::fromStdString(spec.name), QString::fromStdString(spec.category)));
+                                  .arg(i18n::effectText(spec.name), i18n::effectText(spec.category)));
         }
     }
     // User effect presets (saved effect chains): "Presets" category, filled by rebuildPresets().
@@ -339,9 +340,9 @@ void EffectsBrowser::rebuildPresets() {
         it->setData(0, kIdRole, kPresetPrefix + p.name);
         QStringList parts;
         for (const auto& e : p.video)
-            if (const EffectSpec* spec = findEffect(e.type)) parts << QString::fromStdString(spec->name);
+            if (const EffectSpec* spec = findEffect(e.type)) parts << i18n::effectText(spec->name);
         for (const auto& e : p.audio)
-            if (const AudioEffectSpec* spec = findAudioEffect(e.type)) parts << QString::fromStdString(spec->name);
+            if (const AudioEffectSpec* spec = findAudioEffect(e.type)) parts << i18n::effectText(spec->name);
         it->setToolTip(0, tr("Preset: %1 — adds these effects to the selected clips").arg(parts.join(", ")));
         if (keep == kPresetPrefix + p.name) effects_->setCurrentItem(it);
     }
@@ -386,7 +387,7 @@ bool EffectsBrowser::applyPreset(const QString& name) {
     if (!p) return false;
     EditResult r = applyEffectPreset(*doc_, *p, effectTargets(*doc_), audioEffectTargets(*doc_));
     if (!r) {
-        emit statusMessage(QString::fromStdString(r.error));
+        emit statusMessage(i18n::errorText(r.error));
         return false;
     }
     emit statusMessage(tr("Applied preset %1").arg(name));
@@ -442,7 +443,7 @@ bool EffectsBrowser::applyEffect(const std::string& type) {
         emit statusMessage(tr("Select one or more video clips or titles first"));
         return false;
     }
-    EditResult r = doc_->edit(tr("Add %1").arg(QString::fromStdString(spec->name)), [&](Timeline& tl) -> EditResult {
+    EditResult r = doc_->edit(tr("Add %1").arg(i18n::effectText(spec->name)), [&](Timeline& tl) -> EditResult {
         for (ObjectId id : ids) {
             auto pc = tl.find(id);
             if (!pc) continue;
@@ -453,11 +454,11 @@ bool EffectsBrowser::applyEffect(const std::string& type) {
         return {};
     });
     if (!r) {
-        emit statusMessage(QString::fromStdString(r.error));
+        emit statusMessage(i18n::errorText(r.error));
         return false;
     }
-    emit statusMessage(spec->needsData ? tr("Added %1 — choose a .cube file in the Inspector").arg(QString::fromStdString(spec->name))
-                                       : tr("Added %1").arg(QString::fromStdString(spec->name)));
+    emit statusMessage(spec->needsData ? tr("Added %1 — choose a .cube file in the Inspector").arg(i18n::effectText(spec->name))
+                                       : tr("Added %1").arg(i18n::effectText(spec->name)));
     return true;
 }
 
@@ -468,7 +469,7 @@ bool EffectsBrowser::applyAudioEffect(const std::string& type) {
         emit statusMessage(tr("Select one or more clips with audio first"));
         return false;
     }
-    EditResult r = doc_->edit(tr("Add %1").arg(QString::fromStdString(spec->name)), [&](Timeline& tl) -> EditResult {
+    EditResult r = doc_->edit(tr("Add %1").arg(i18n::effectText(spec->name)), [&](Timeline& tl) -> EditResult {
         for (ObjectId id : ids) {
             auto pc = tl.find(id);
             if (!pc) continue;
@@ -479,10 +480,10 @@ bool EffectsBrowser::applyAudioEffect(const std::string& type) {
         return {};
     });
     if (!r) {
-        emit statusMessage(QString::fromStdString(r.error));
+        emit statusMessage(i18n::errorText(r.error));
         return false;
     }
-    emit statusMessage(tr("Added %1").arg(QString::fromStdString(spec->name)));
+    emit statusMessage(tr("Added %1").arg(i18n::effectText(spec->name)));
     return true;
 }
 
@@ -491,7 +492,7 @@ bool EffectsBrowser::applyTransitionType(const std::string& type) {
     QString note;
     EditResult r = applyTransition(*doc_, left, kTicksPerSecond, type, &note);
     if (!r) {
-        emit statusMessage(QString::fromStdString(r.error));
+        emit statusMessage(i18n::errorText(r.error));
         return false;
     }
     emit statusMessage(note.isEmpty() ? tr("Added %1").arg(transitionName(type)) : note);
@@ -502,7 +503,7 @@ bool EffectsBrowser::applyTitle(int preset) {
     if (preset < 0 || preset >= int(titlePresets().size())) return false;
     EditResult r = addTitleClip(*doc_, playhead_ ? playhead_() : 0, titlePresets()[size_t(preset)].second);
     if (!r) {
-        emit statusMessage(QString::fromStdString(r.error));
+        emit statusMessage(i18n::errorText(r.error));
         return false;
     }
     return true;

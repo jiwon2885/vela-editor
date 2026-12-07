@@ -1,4 +1,5 @@
 #include "Document.h"
+#include "Language.h"
 
 #include "vela/media/Media.h"
 
@@ -82,7 +83,7 @@ bool Document::open(const QString& path, QString* error) {
     Project p;
     auto r = loadProject(pathFromUtf8(path.toStdString()), p);
     if (!r) {
-        if (error) *error = QString::fromStdString(r.error);
+        if (error) *error = i18n::errorText(r.error);
         return false;
     }
     ++projectEpoch_;
@@ -118,7 +119,7 @@ bool Document::saveAs(const QString& path, QString* error) {
     if (project_.name == "Untitled Project") project_.name = QFileInfo(path).completeBaseName().toStdString();
     auto r = saveProject(project_, pathFromUtf8(path.toStdString()));
     if (!r) {
-        if (error) *error = QString::fromStdString(r.error);
+        if (error) *error = i18n::errorText(r.error);
         return false;
     }
     filePath_ = path;
@@ -129,7 +130,7 @@ bool Document::saveAs(const QString& path, QString* error) {
 
 bool Document::saveAutosave(const QString& path, QString* error) const {
     auto r = writeFileAtomic(pathFromUtf8(path.toStdString()), projectToJson(project_));
-    if (!r && error) *error = QString::fromStdString(r.error);
+    if (!r && error) *error = i18n::errorText(r.error);
     return r.ok;
 }
 
@@ -164,7 +165,7 @@ bool Document::relinkAsset(ObjectId id, const QString& path, QString* error) {
     if (it == project_.assets.end()) return false;
     auto r = probeMedia(QFileInfo(path).absoluteFilePath().toStdString());
     if (!r.ok) {
-        if (error) *error = QString::fromStdString(r.error);
+        if (error) *error = i18n::errorText(r.error);
         return false;
     }
     const MediaInfo& old = it->second.info;
@@ -227,7 +228,7 @@ std::vector<ObjectId> Document::importFiles(const QStringList& paths, QStringLis
         if (duplicate) continue;
         auto r = probeMedia(p);
         if (!r.ok) {
-            if (errors) *errors << QString("%1: %2").arg(QFileInfo(path).fileName(), QString::fromStdString(r.error));
+            if (errors) *errors << QString("%1: %2").arg(QFileInfo(path).fileName(), i18n::errorText(r.error));
             continue;
         }
         Asset a;

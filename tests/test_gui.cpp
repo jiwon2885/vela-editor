@@ -9,6 +9,7 @@
 #include "EffectsBrowser.h"
 #include "ModelManager.h"
 #include "Inspector.h"
+#include "Language.h"
 #include "ScopesWidget.h"
 #include "MainWindow.h"
 #include "Motion.h"
@@ -56,6 +57,7 @@
 #include <QToolButton>
 #include <QListWidget>
 #include <QMenu>
+#include <QMenuBar>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QStatusBar>
@@ -3000,6 +3002,39 @@ TEST_CASE("GUI: cancelling audio sync creates no multicam clip (B-037)") {
     CHECK(msg.contains("cancelled"));
     CHECK(g.seq().primary.empty());
     CHECK(g.doc->project().multicams.empty());
+}
+
+TEST_CASE("GUI: Korean and Japanese interfaces load; shortcut ids stay English") {
+    const std::pair<const char*, const char*> langs[] = {{"ko", "파일(&F)"}, {"ja", "ファイル(&F)"}};
+    for (const auto& [code, file] : langs) {
+        INFO(code);
+        QSettings().setValue(i18n::kSettingsKey, QString::fromLatin1(code));
+        i18n::install(*qApp);
+        CHECK(i18n::current() == QLatin1String(code));
+        {
+            Gui g;
+            QStringList titles;
+            for (QAction* m : g.w.menuBar()->actions()) titles << m->text();
+            CHECK(titles.contains(QString::fromUtf8(file)));
+            CHECK_FALSE(titles.contains("&File"));
+            // Saved shortcuts and shortcut files keep working in every language.
+            ShortcutManager* sm = g.w.shortcutManager();
+            REQUIRE(sm->entry("Clip/Blade"));
+            CHECK(sm->entry("Clip/Blade")->text != "Blade");
+            CHECK(sm->entry("Edit/Undo"));
+            CHECK(sm->shortcuts("Clip/Blade") == QList<QKeySequence>{QKeySequence("Ctrl+B")});
+            // Messages and effect names from the UI-free libraries.
+            CHECK(i18n::errorText("Select a clip") != "Select a clip");
+            CHECK(i18n::effectText("Gaussian Blur") != "Gaussian Blur");
+            CHECK(i18n::effectText("plug-in effect name") == "plug-in effect name");  // unknown: unchanged
+        }
+        i18n::uninstall(*qApp);
+        QSettings().remove(i18n::kSettingsKey);
+    }
+    CHECK(i18n::current() == "en");
+    CHECK(i18n::errorText("Select a clip") == "Select a clip");
+    CHECK(i18n::translateTo("ja", "vela::MainWindow", "Restart Now") == QString::fromUtf8("今すぐ再起動"));
+    CHECK(i18n::translateTo("en", "vela::MainWindow", "Restart Now") == "Restart Now");
 }
 
 int main(int argc, char** argv) {

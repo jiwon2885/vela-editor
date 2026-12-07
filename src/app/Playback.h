@@ -68,6 +68,7 @@ struct PlaybackStats {
     double clockStepMaxMs = 0;  // largest single advance of the clock between ticks
     int clockStepsOverFrame = 0;  // advances longer than one frame (each can drop a frame)
     int queueEmptyTicks = 0;    // ticks with no rendered frame waiting (renderer behind)
+    double minPlayScale = 1.0;  // lowest adaptive playback resolution used (1 = preview size)
 };
 
 class PlaybackEngine : public QObject {
@@ -78,6 +79,12 @@ public:
 
     void setSnapshot(SnapshotPtr s);
     void setPreviewSize(int w, int h);  // render resolution for the viewer
+    // Adaptive playback resolution (default on): when frames take longer to render than the
+    // frame rate allows (4K/60p, HDR, effects), playback renders at a lower resolution until it
+    // keeps up, and steps back up when there is headroom. Paused and skimmed frames always use
+    // the full preview size. Like Final Cut Pro's "Better Performance", but only when needed.
+    void setAdaptiveResolution(bool on) { adaptive_ = on; }
+    double playScale() const { return playScale_.load(); }
     // Proxy preview: video is decoded from Asset::proxyPath where available (missing proxies
     // fall back to the original). Audio and export always use the originals.
     void setUseProxies(bool on);
@@ -127,6 +134,7 @@ private:
         QImage image;
     };
     void videoLoop();
+    void adaptPlayScale(double renderMs, double budgetMs);  // video worker
     void audioLoop();
     void onTick();
     Ticks clockNow() const;
@@ -143,6 +151,10 @@ private:
     std::condition_variable cv_;
     SnapshotPtr snapshot_;
     int previewW_ = 960, previewH_ = 540;
+    std::atomic<bool> adaptive_{true};
+    std::atomic<double> playScale_{1.0};  // adaptive playback scale (video worker)
+    double renderEmaMs_ = 0;              // video worker: smoothed playback render time
+    int framesAtScale_ = 0;               // video worker: frames rendered since the last scale change
     std::atomic<bool> useProxies_{false};
     bool quit_ = false;
     bool scrubPending_ = false;
@@ -185,6 +197,7 @@ private:
     mutable qint64 smoothAudioNs_ = 0;
     mutable Ticks smoothStep_ = 0;
     mutable Ticks smoothLast_ = INT64_MIN;
+    mutable qint64 smoothLastNs_ = 0;  // wall time of smoothLast_
 
     // Level metering (blocks written by the audio worker, read by the main thread).
     struct MeterBlock {

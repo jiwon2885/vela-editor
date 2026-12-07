@@ -1,4 +1,5 @@
 #include "Inspector.h"
+#include "Language.h"
 
 #include "CurveEditor.h"
 #include "EffectsBrowser.h"
@@ -125,9 +126,9 @@ struct FxSpecView {
 };
 std::optional<FxSpecView> fxSpec(bool audio, const std::string& type) {
     if (audio) {
-        if (const AudioEffectSpec* s = findAudioEffect(type)) return FxSpecView{QString::fromStdString(s->name), &s->params, false};
+        if (const AudioEffectSpec* s = findAudioEffect(type)) return FxSpecView{i18n::effectText(s->name), &s->params, false};
     } else if (const EffectSpec* s = findEffect(type)) {
-        return FxSpecView{QString::fromStdString(s->name), &s->params, s->needsData};
+        return FxSpecView{i18n::effectText(s->name), &s->params, s->needsData};
     }
     return std::nullopt;
 }
@@ -379,7 +380,7 @@ Inspector::Inspector(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc
             EditResult r = doc_->edit(which == AngleSwitch::Video ? tr("Switch Video Angle") : tr("Switch Audio Angle"),
                                       [&](Timeline& tl) { return tl.switchAngle(id, angle, which); });
             if (!r) {
-                emit statusMessage(QString::fromStdString(r.error));
+                emit statusMessage(i18n::errorText(r.error));
                 refreshValues(false);
             }
         });
@@ -398,7 +399,7 @@ Inspector::Inspector(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc
         auto pc = placed();
         if (!pc) return;
         EditResult r = applyTransition(*doc_, id, 0, pc->clip->transitionType);
-        if (!r) emit statusMessage(QString::fromStdString(r.error));
+        if (!r) emit statusMessage(i18n::errorText(r.error));
     });
     connect(transType_, &QComboBox::activated, this, [this] { setTransitionFromUi(false); });
     connect(transDur_, &QDoubleSpinBox::valueChanged, this, [this] {
@@ -487,9 +488,9 @@ void Inspector::buildFxSection(FxSection& sec, bool audio, QVBoxLayout* parentLa
     auto addItem = [&](const std::string& cat, const std::string& type, const std::string& name) {
         if (cat != category) {
             category = cat;
-            menu->addSection(QString::fromStdString(cat));
+            menu->addSection(i18n::effectText(cat));
         }
-        QAction* a = menu->addAction(QString::fromStdString(name));
+        QAction* a = menu->addAction(i18n::effectText(name));
         a->setData(QString::fromStdString(type));
         connect(a, &QAction::triggered, this, [this, audio, type] { addEffect(audio, type); });
     };
@@ -555,7 +556,7 @@ void Inspector::apply(const QString& label, const std::function<void(ClipSetting
         change(s);
         return tl.setClipSettings(id, s);
     });
-    if (!r) emit statusMessage(QString::fromStdString(r.error));
+    if (!r) emit statusMessage(i18n::errorText(r.error));
 }
 
 void Inspector::setProp(const PropRow& row, double uiValue) {
@@ -611,7 +612,7 @@ void Inspector::editEffects(bool audio, const QString& label, const std::functio
         return audio ? tl.setAudioEffects(id, std::move(fx)) : tl.setEffects(id, std::move(fx));
     };
     EditResult r = preview && doc_->inGesture() ? doc_->previewGesture(op) : doc_->edit(label, op);
-    if (!r) emit statusMessage(QString::fromStdString(r.error));
+    if (!r) emit statusMessage(i18n::errorText(r.error));
 }
 
 void Inspector::setParam(const ParamRow& row, double v, bool preview) {
@@ -728,7 +729,7 @@ void Inspector::editTitle(const QString& label, const std::function<void(TitleSe
         change(t);
         return tl.setTitle(id, t);
     });
-    if (!r) emit statusMessage(QString::fromStdString(r.error));
+    if (!r) emit statusMessage(i18n::errorText(r.error));
 }
 
 void Inspector::commitTitleText() {
@@ -743,7 +744,7 @@ void Inspector::commitTitleText() {
         t.text = text;
         return tl.setTitle(id, t);
     });
-    if (!r) emit statusMessage(QString::fromStdString(r.error));
+    if (!r) emit statusMessage(i18n::errorText(r.error));
 }
 
 void Inspector::pickColor(bool outline) {
@@ -765,7 +766,7 @@ void Inspector::setSpeed(int index) {
     const Rational s = kSpeeds[index].speed;
     EditResult r = doc_->edit(tr("Retime"), [&](Timeline& tl) { return tl.setSpeed(id, s); });
     if (!r) {
-        emit statusMessage(QString::fromStdString(r.error));
+        emit statusMessage(i18n::errorText(r.error));
         refreshValues(false);  // show the unchanged speed again
     }
 }
@@ -777,7 +778,7 @@ void Inspector::setPreservePitch(bool on) {
     EditResult r = doc_->edit(on ? tr("Preserve Pitch On") : tr("Preserve Pitch Off"),
                               [&](Timeline& tl) { return tl.setPreservePitch(id, on); });
     if (!r) {
-        emit statusMessage(QString::fromStdString(r.error));
+        emit statusMessage(i18n::errorText(r.error));
         refreshValues(false);
     }
 }
@@ -802,7 +803,7 @@ void Inspector::setSpeedMode(int index) {
     if (s.num == 0) s = {1, 1};
     EditResult r = doc_->edit(tr("Constant Speed"), [&](Timeline& tl) { return tl.setSpeed(id, s); });
     if (!r) {
-        emit statusMessage(QString::fromStdString(r.error));
+        emit statusMessage(i18n::errorText(r.error));
         refreshValues(false);
     }
 }
@@ -855,7 +856,7 @@ void Inspector::setSegmentSpeed(size_t segment, Rational speed) {
     if (!id) return;
     EditResult r = doc_->edit(tr("Change Segment Speed"), [&](Timeline& tl) { return tl.setSegmentSpeed(id, segment, speed); });
     if (!r) {
-        emit statusMessage(QString::fromStdString(r.error));
+        emit statusMessage(i18n::errorText(r.error));
         segmentsShown_.clear();
         refreshValues(false);
     }
@@ -871,7 +872,7 @@ void Inspector::addSpeedSegmentAtPlayhead() {
     const ObjectId id = pc->clip->id;
     const Ticks local = localTime(*pc);
     EditResult r = doc_->edit(tr("Blade Speed"), [&](Timeline& tl) { return tl.addSpeedSegment(id, local); });
-    if (!r) emit statusMessage(QString::fromStdString(r.error));
+    if (!r) emit statusMessage(i18n::errorText(r.error));
 }
 
 void Inspector::setTransitionFromUi(bool add) {
@@ -883,7 +884,7 @@ void Inspector::setTransitionFromUi(bool add) {
     QString note;
     EditResult r = applyTransition(*doc_, id, d, type, &note);
     if (!r) {
-        emit statusMessage(QString::fromStdString(r.error));
+        emit statusMessage(i18n::errorText(r.error));
         refreshValues(false);
     } else if (!note.isEmpty()) {
         emit statusMessage(note);
@@ -1308,7 +1309,7 @@ void Inspector::rebuildEffects(FxSection& sec, const Clip& c) {
                 row.spin->setObjectName(px + "-" + base);
                 row.spin->setFixedWidth(72);
                 row.key = keyButton(px + "Key-" + base);
-                grid->addWidget(new QLabel(QString::fromStdString(ps.label)), gr, 0);
+                grid->addWidget(new QLabel(i18n::effectText(ps.label)), gr, 0);
                 grid->addWidget(row.slider, gr, 1);
                 grid->addWidget(row.spin, gr, 2);
                 grid->addWidget(row.key, gr, 3);

@@ -9,6 +9,7 @@
 #include <QMetaObject>
 
 #include <algorithm>
+#include <iterator>
 #include <cmath>
 #include <cstring>
 
@@ -144,6 +145,7 @@ void PlaybackEngine::setPreviewSize(int w, int h) {
         if (w == previewW_ && h == previewH_) return;
         previewW_ = w;
         previewH_ = h;
+        playScale_ = 1.0;  // re-learn for the new size
         if (!playing_) {
             scrubPending_ = true;
             scrubTime_ = position_;
@@ -228,6 +230,7 @@ void PlaybackEngine::play() {
     smoothAudioNs_ = 0;
     smoothStep_ = 0;
     smoothLast_ = INT64_MIN;
+    smoothLastNs_ = 0;
     presentClock_.start();
     {
         std::lock_guard l(meterMutex_);
@@ -357,11 +360,9 @@ Ticks PlaybackEngine::heardTicks() const {
         int64_t heard = std::max<int64_t>(0, ring_->consumedFrames() - queuedFrames);
         const Ticks audio = samplesToTicks(heard, kRate);
         // The device position only moves when the audio backend processes a period (measured
-        // on Windows/WASAPI: 2048 samples = 42.7 ms steps), so a 30 fps picture following
-        // it directly showed two frames on some steps and dropped one (~1 in 5). Between
-        // updates, advance with the wall clock from the moment the audio position last
-        // changed, by at most ~1.25 observed steps (an underrun still stops the clock), and
-        // never backwards. Each update re-anchors on the audio position: audio stays master.
+        // on Windows/WASAPI: 2048 samples = 42.7 ms steps, irregular). Between updates the
+        // estimate advances with the wall clock from the moment the audio position last
+        // changed, by at most ~1.25 observed steps (an underrun still stops it).
         const qint64 nowNs = wallClock_.nsecsElapsed();
         if (audio != smoothAudio_) {
             if (smoothAudio_ != INT64_MIN && audio > smoothAudio_) smoothStep_ = audio - smoothAudio_;
@@ -369,9 +370,21 @@ Ticks PlaybackEngine::heardTicks() const {
             smoothAudioNs_ = nowNs;
         }
         const Ticks maxLead = std::clamp<Ticks>(smoothStep_ + smoothStep_ / 4, kTicksPerSecond / 100, kTicksPerSecond / 10);
-        Ticks t = smoothAudio_ + std::min<Ticks>(Ticks(double(nowNs - smoothAudioNs_) * 0.7056), maxLead);
+        const Ticks estimate = smoothAudio_ + std::min<Ticks>(Ticks(double(nowNs - smoothAudioNs_) * 0.7056), maxLead);
+        // Following that estimate directly still jumps by up to two frames when an update comes
+        // late, which drops frames of 50/60p media. So the clock runs at wall-clock speed and
+        // slews toward the estimate by at most 10 % of its speed (a soft phase lock); a large
+        // error (start, underrun, device change) re-syncs. Never backwards: audio stays master.
+        Ticks t = estimate;
+        if (smoothLast_ != INT64_MIN) {
+            const Ticks advance = Ticks(double(nowNs - smoothLastNs_) * 0.7056);
+            const Ticks predicted = smoothLast_ + advance;
+            const Ticks err = estimate - predicted;
+            if (std::abs(err) < kTicksPerSecond / 8) t = predicted + std::clamp<Ticks>(err / 8, -advance / 10, advance / 10);
+        }
         t = std::max(t, smoothLast_);
         smoothLast_ = t;
+        smoothLastNs_ = nowNs;
         return t;
     }
     return Ticks(double(wallClock_.nsecsElapsed()) * 0.7056);
@@ -442,9 +455,32 @@ void PlaybackEngine::onTick() {
     }
 }
 
+void PlaybackEngine::adaptPlayScale(double renderMs, double budgetMs) {
+    renderEmaMs_ = renderEmaMs_ <= 0 ? renderMs : renderEmaMs_ * 0.8 + renderMs * 0.2;
+    ++framesAtScale_;
+    if (!adaptive_ || framesAtScale_ < 4) return;
+    static constexpr double kSteps[] = {1.0, 0.75, 0.5, 0.375, 0.25};
+    constexpr int kLast = int(std::size(kSteps)) - 1;
+    const double cur = playScale_.load();
+    int i = 0;
+    while (i < kLast && kSteps[i] > cur + 1e-9) ++i;
+    int next = i;
+    // Render time grows with the pixel count (one step up costs up to ~1.8x): step down as
+    // soon as frames are late, step up only with clear headroom, so the scale does not oscillate.
+    if (renderEmaMs_ > budgetMs * 0.85 && i < kLast) next = i + 1;
+    else if (renderEmaMs_ < budgetMs * 0.4 && i > 0 && framesAtScale_ >= 30) next = i - 1;
+    if (next != i) {
+        playScale_ = kSteps[next];
+        renderEmaMs_ = 0;
+        framesAtScale_ = 0;
+    }
+}
+
 void PlaybackEngine::videoLoop() {
     FrameRenderer renderer;
     uint64_t epoch = UINT64_MAX;
+    uint64_t adaptGen = UINT64_MAX;  // play session the adaptive scale statistics belong to
+    int warmup = 0;
     auto renderSafe = [&](const Snapshot& snap, Ticks t, int w, int h) -> QImage {
         try {
             return toQImage(renderer.render(snap.project, snap.sequence(), t, w, h));
@@ -507,12 +543,23 @@ void PlaybackEngine::videoLoop() {
                 renderExhausted_ = true;
                 continue;
             }
+            const double scale = adaptive_ ? playScale_.load() : 1.0;
+            const int pw = std::max(16, int(rw * scale) & ~1), ph = std::max(16, int(rh * scale) & ~1);
             l.unlock();
             QElapsedTimer rt;
             rt.start();
-            QImage q = renderSafe(*snap, t, rw, rh);
+            QImage q = renderSafe(*snap, t, pw, ph);
             const double renderMs = double(rt.nsecsElapsed()) * 1e-6;
+            if (gen != adaptGen) {  // new play session or seek: skip the decoder warm-up frames
+                adaptGen = gen;
+                warmup = 3;
+                renderEmaMs_ = 0;
+                framesAtScale_ = 0;
+            }
+            if (warmup > 0) --warmup;
+            else adaptPlayScale(renderMs, 1000.0 / std::max(1.0, seq.format.frameRate.toDouble() * std::abs(playRate_) / double(stride)));
             l.lock();
+            stats_.minPlayScale = std::min(stats_.minPlayScale, scale);
             ++stats_.rendered;
             stats_.renderSumMs += renderMs;
             stats_.renderMaxMs = std::max(stats_.renderMaxMs, renderMs);

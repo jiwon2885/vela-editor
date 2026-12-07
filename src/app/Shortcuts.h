@@ -31,7 +31,7 @@ class QTreeWidget;
 namespace vela {
 
 struct ShortcutEntry {
-    QString id;        // "Clip/Blade"
+    QString id;        // "Clip/Blade" (English in every interface language)
     QString menuPath;  // "Clip" or "Clip/Retime"
     QString text;      // "Blade"
     QPointer<QAction> action;
@@ -46,7 +46,8 @@ public:
     // Registers every action of `menu` and its submenus (recursively) with its current
     // shortcuts as the defaults. Separators, submenu actions and `skip` menus are ignored.
     void registerMenu(QMenu* menu, const QList<QMenu*>& skip = {});
-    void registerAction(QAction* a, const QString& menuPath);
+    // `idPath` is the English menu path used for the id (defaults to `menuPath`).
+    void registerAction(QAction* a, const QString& menuPath, const QString& idPath = {});
     // Applies the overrides stored in QSettings (call once after registering).
     void loadSettings();
 

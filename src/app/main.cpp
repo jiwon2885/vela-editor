@@ -1,4 +1,5 @@
 #include "AngleViewer.h"
+#include "Language.h"
 #include "MainWindow.h"
 #include "Motion.h"
 #include "Playback.h"
@@ -113,6 +114,7 @@ void benchPlayback(vela::MainWindow& w, const QString& project, double seconds, 
             result["avgFrameIntervalMs"] = s.intervals ? s.intervalSumMs / s.intervals : 0;
             result["maxFrameIntervalMs"] = s.intervalMaxMs;
             result["longFrameIntervals"] = s.longIntervals;
+            result["minPlayScale"] = s.minPlayScale;
             result["renderedFrames"] = s.rendered;
             result["avgRenderMs"] = s.rendered ? s.renderSumMs / s.rendered : 0;
             result["maxRenderMs"] = s.renderMaxMs;
@@ -254,11 +256,13 @@ void benchEdits(vela::MainWindow& w, const QString& project, int runs, const QSt
 
 int main(int argc, char** argv) {
     const double atMain = vela::bench::secondsSinceProcessStart();
-    QApplication app(argc, argv);
-    QApplication::setWindowIcon(QIcon(QStringLiteral(":/chan-256.png")));
     QApplication::setApplicationName("Chan");
     QApplication::setOrganizationName("Chan");
+    vela::i18n::prepareNativeLanguage();  // before the platform UI initialises
+    QApplication app(argc, argv);
+    QApplication::setWindowIcon(QIcon(QStringLiteral(":/chan-256.png")));
     QApplication::setApplicationVersion(VELA_VERSION);
+    vela::i18n::install(app);  // View > Language (needs the settings names above)
     vela::initMediaLibrary();
     vela::installTitleRasterizer();
     vela::theme::apply(app);

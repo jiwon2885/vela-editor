@@ -3,6 +3,7 @@
 #include "vela/media/Media.h"
 
 #include <QPointer>
+#include <QThread>
 #include <QThreadPool>
 
 #include <algorithm>
@@ -13,6 +14,13 @@ namespace vela {
 
 namespace {
 
+// More pixels per second than 1080p30: decoding a GOP per thumbnail would keep the CPU busy
+// for minutes after an import (4K and 60p phone video).
+bool isHeavyForThumbnails(const MediaInfo& info) {
+    const double fps = info.frameRate.num > 0 && info.frameRate.den > 0 ? double(info.frameRate.num) / info.frameRate.den : 30.0;
+    return !info.isStill && double(info.width) * info.height * fps > 1920.0 * 1080.0 * 30.0 * 1.05;
+}
+
 
 
 }  // namespace
@@ -20,10 +28,25 @@ namespace {
 MediaCache::MediaCache(QObject* parent, size_t maxThumbBytes) : QObject(parent), maxBytes_(maxThumbBytes) {
     pool_ = new QThreadPool(this);
     pool_->setMaxThreadCount(2);
+    pool_->setThreadPriority(QThread::LowPriority);  // background work yields to playback and the UI
+}
+
+void MediaCache::setPlaying(bool playing) {
+    {
+        std::lock_guard l(pauseMutex_);
+        playing_ = playing;
+    }
+    pauseCv_.notify_all();
+}
+
+void MediaCache::waitWhilePlaying() {
+    std::unique_lock l(pauseMutex_);
+    pauseCv_.wait(l, [this] { return !playing_ || stopping_.load(); });
 }
 
 MediaCache::~MediaCache() {
     stopping_ = true;  // long waveform jobs bail out; the destructor waits for running jobs
+    setPlaying(false);  // wake paused jobs (they see stopping_)
     pool_->clear();
     pool_->waitForDone();
     // Decoders are freed here on the main thread. (They must never live in thread_local
@@ -45,7 +68,12 @@ std::unique_ptr<VideoDecoder> MediaCache::checkoutDecoder(const std::string& pat
             }
     }
     auto d = std::make_unique<VideoDecoder>();
+    // Background work: few threads. Heavy long-GOP media (4K, 60p phone video) shows the
+    // nearest earlier keyframe instead of decoding up to a whole GOP per thumbnail.
+    d->setDecoderThreads(2);
+    d->setConversionThreads(1);
     if (!d->open(path)) return nullptr;
+    if (isHeavyForThumbnails(d->info())) d->setKeyframesOnly(true);
     return d;
 }
 
@@ -107,6 +135,8 @@ QImage MediaCache::thumbnail(const Asset& asset, Ticks t, int h, bool request) {
     uint64_t epoch = epoch_;
     double aspect = asset.info.height > 0 ? double(asset.info.width) / asset.info.height : 16.0 / 9.0;
     pool_->start([this, self, key, path, when, h, aspect, epoch] {
+        waitWhilePlaying();
+        if (stopping_) return;
         QImage result;
         if (std::unique_ptr<VideoDecoder> dec = checkoutDecoder(path)) {
             int w = std::max(2, int(std::lround(h * aspect)));
@@ -148,7 +178,9 @@ WaveformPtr MediaCache::waveform(const Asset& asset) {
     Ticks duration = asset.info.duration;
     uint64_t epoch = epoch_;
     std::atomic<bool>* stopping = &stopping_;  // valid until the pool is drained in ~MediaCache
-    pool_->start([self, stopping, path, id, duration, epoch] {
+    pool_->start([this, self, stopping, path, id, duration, epoch] {
+        waitWhilePlaying();
+        if (stopping->load()) return;
         auto wf = std::make_shared<Waveform>();
         constexpr int kRate = 8000;  // envelope only: decode at a low rate to save work
         AudioDecoder dec;

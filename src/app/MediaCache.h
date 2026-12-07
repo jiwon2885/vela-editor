@@ -12,6 +12,7 @@
 #include <QSet>
 
 #include <atomic>
+#include <condition_variable>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -45,6 +46,9 @@ public:
     WaveformPtr waveform(const Asset& asset);
     void clear();  // e.g. when another project is opened
     size_t thumbnailBytes() const;
+    // While playing, queued jobs wait (a job already running finishes) so thumbnails and
+    // waveforms never take CPU from playback; they resume when playback stops.
+    void setPlaying(bool playing);
 
 signals:
     void updated();
@@ -73,6 +77,10 @@ private:
     size_t bytes_ = 0;
     uint64_t epoch_ = 0;  // bumps on clear(): results from older jobs are dropped
     std::atomic<bool> stopping_{false};
+    void waitWhilePlaying();  // job side of setPlaying()
+    std::mutex pauseMutex_;
+    std::condition_variable pauseCv_;
+    bool playing_ = false;
     std::mutex decMutex_;
     std::list<std::pair<std::string, std::unique_ptr<VideoDecoder>>> idleDecoders_;
 };

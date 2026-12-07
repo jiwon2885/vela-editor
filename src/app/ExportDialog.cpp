@@ -1,4 +1,5 @@
 #include "ExportDialog.h"
+#include "Language.h"
 
 #include <QComboBox>
 #include <QDialogButtonBox>
@@ -340,7 +341,7 @@ bool ExportDialog::runExport(SnapshotPtr snap, const ExportSettings& s, QWidget*
                            .arg(QString::fromStdString(result.encoder));
         return true;
     }
-    if (message) *message = result.cancelled ? QObject::tr("Export cancelled") : QString::fromStdString(result.error);
+    if (message) *message = result.cancelled ? QObject::tr("Export cancelled") : i18n::errorText(result.error);
     return false;
 }
 

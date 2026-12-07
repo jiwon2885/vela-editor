@@ -18,6 +18,7 @@
 #include <QPainter>
 #include <QPointer>
 #include <QPushButton>
+#include <QThread>
 #include <QThreadPool>
 #include <QVBoxLayout>
 
@@ -79,6 +80,7 @@ QIcon placeholderIcon(const Asset& a) {
 MediaBrowser::MediaBrowser(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc) {
     pool_ = new QThreadPool(this);
     pool_->setMaxThreadCount(2);  // bounded background work
+    pool_->setThreadPriority(QThread::LowPriority);  // yields to playback
     auto* lay = new QVBoxLayout(this);
     lay->setContentsMargins(6, 6, 6, 6);
     auto* top = new QHBoxLayout;
@@ -195,7 +197,11 @@ void MediaBrowser::requestThumbnail(const Asset& a) {
     Ticks at = a.info.isStill ? 0 : a.info.duration / 10;
     ObjectId id = a.id;
     pool_->start([self, path, at, id] {
+        // One picture per clip: the nearest keyframe is enough, with few threads.
         VideoDecoder dec;
+        dec.setDecoderThreads(2);
+        dec.setConversionThreads(1);
+        dec.setKeyframesOnly(true);
         if (!dec.open(path)) return;
         ImagePtr img = dec.frameAt(at, kThumb.width(), kThumb.height());
         if (!img) return;

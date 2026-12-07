@@ -1,4 +1,5 @@
 #include "AiPanel.h"
+#include "Language.h"
 
 #include "ModelManager.h"
 
@@ -464,7 +465,7 @@ bool AiPanel::removeSilence() {
     ai::RangeSummary removed;
     EditResult r = doc_->edit(tr("Remove Silence"), [&](Timeline& tl) { return ai::removeRanges(tl, ranges, &removed); });
     if (!r) {
-        log(tr("Remove Silence failed: %1").arg(QString::fromStdString(r.error)));
+        log(tr("Remove Silence failed: %1").arg(i18n::errorText(r.error)));
         return false;
     }
     log(tr("Removed %1 silent ranges (%2)").arg(removed.count).arg(seconds(removed.total)));
@@ -493,7 +494,7 @@ bool AiPanel::detectScenes() {
             res = ai::detectSceneCuts(path, {}, span, p);
             return res.ok;
         })) {
-        if (!res.cancelled) log(tr("Scene detection failed: %1").arg(QString::fromStdString(res.error)));
+        if (!res.cancelled) log(tr("Scene detection failed: %1").arg(i18n::errorText(res.error)));
         return false;
     }
     int applied = 0;
@@ -562,7 +563,7 @@ bool AiPanel::normalizeLoudness(std::optional<double> target) {
     }
     EditResult r = doc_->edit(tr("Normalize Loudness"), [&](Timeline& tl) { return ai::applyGainDb(tl, ids, plan.gainDb); });
     if (!r) {
-        log(tr("Normalize failed: %1").arg(QString::fromStdString(r.error)));
+        log(tr("Normalize failed: %1").arg(i18n::errorText(r.error)));
         return false;
     }
     QString msg = tr("Loudness %1 → %2 LUFS: %3 dB on %4 clip(s)")
@@ -585,7 +586,7 @@ bool AiPanel::createShort(std::optional<double> secs) {
             res = ai::createShort(snap->project, snap->sequence(), opt, p);
             return res.ok;
         })) {
-        if (!res.cancelled && !res.error.empty()) log(tr("Create Short failed: %1").arg(QString::fromStdString(res.error)));
+        if (!res.cancelled && !res.error.empty()) log(tr("Create Short failed: %1").arg(i18n::errorText(res.error)));
         return false;
     }
     Sequence seq = std::move(res.sequence);
@@ -639,7 +640,7 @@ bool AiPanel::addCaptions(const QString& language, std::optional<bool> translate
             res = ai::transcribeSequence(snap->project, snap->sequence(), {0, 0}, opt, useSel ? &only : nullptr, p);
             return res.ok;
         })) {
-        if (!res.cancelled && !res.error.empty()) log(tr("Speech recognition failed: %1").arg(QString::fromStdString(res.error)));
+        if (!res.cancelled && !res.error.empty()) log(tr("Speech recognition failed: %1").arg(i18n::errorText(res.error)));
         return false;
     }
     const auto cues = ai::transcriptToCues(res.transcript, snap->sequence().format.frameRate);
@@ -656,7 +657,7 @@ bool AiPanel::addCaptions(const QString& language, std::optional<bool> translate
         return vela::addCaptions(tl, cues, lane, defaultCaptionStyle(), nullptr, tag);
     });
     if (!r) {
-        log(tr("Adding captions failed: %1").arg(QString::fromStdString(r.error)));
+        log(tr("Adding captions failed: %1").arg(i18n::errorText(r.error)));
         return false;
     }
     if (res.transcript.translated)
@@ -719,7 +720,7 @@ bool AiPanel::removeFillers(const QString& language) {
             res = ai::transcribeSequence(snap->project, snap->sequence(), {0, 0}, opt, nullptr, p);
             return res.ok;
         })) {
-        if (!res.cancelled && !res.error.empty()) log(tr("Speech recognition failed: %1").arg(QString::fromStdString(res.error)));
+        if (!res.cancelled && !res.error.empty()) log(tr("Speech recognition failed: %1").arg(i18n::errorText(res.error)));
         return false;
     }
     const auto hits = ai::findFillers(res.transcript, res.transcript.language);
@@ -741,7 +742,7 @@ bool AiPanel::removeFillers(const QString& language) {
     ai::RangeSummary removed;
     EditResult r = doc_->edit(tr("Remove Filler Words"), [&](Timeline& tl) { return ai::removeRanges(tl, ranges, &removed); });
     if (!r) {
-        log(tr("Remove Filler Words failed: %1").arg(QString::fromStdString(r.error)));
+        log(tr("Remove Filler Words failed: %1").arg(i18n::errorText(r.error)));
         return false;
     }
     log(tr("Removed %1 filler word(s) (%2)").arg(chosen.size()).arg(seconds(removed.total)));
@@ -762,7 +763,7 @@ bool AiPanel::setSpeed(double factor) {
         return {};
     });
     if (!r) {
-        log(tr("Speed change failed: %1").arg(QString::fromStdString(r.error)));
+        log(tr("Speed change failed: %1").arg(i18n::errorText(r.error)));
         return false;
     }
     log(tr("%1 on %2 clip(s)").arg(label).arg(ids.size()));
@@ -802,7 +803,7 @@ bool AiPanel::fade(bool in, double secs) {
         return {};
     });
     if (!r) {
-        log(tr("Fade failed: %1").arg(QString::fromStdString(r.error)));
+        log(tr("Fade failed: %1").arg(i18n::errorText(r.error)));
         return false;
     }
     log(tr("%1 %2 s on %3 clip(s) (audio fade and opacity keyframes)").arg(in ? tr("Fade in") : tr("Fade out")).arg(secs).arg(ids.size()));

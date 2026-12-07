@@ -97,6 +97,8 @@ private:
     void updateActions();
     void updateTimecode(Ticks t);
     bool maybeSave();
+    // View > Language: stores the choice and offers to restart in that language.
+    void chooseLanguage(const QString& code);
     void newProject();
     void openProject();
     bool save();
@@ -188,6 +190,7 @@ private:
     QAction* proxyMediaAct_ = nullptr;
     QAction* cancelProxiesAct_ = nullptr;
     QMenu* workspacesMenu_ = nullptr;
+    QMenu* languageMenu_ = nullptr;
     QSplitter* centre_ = nullptr;
     QComboBox* proxyCombo_ = nullptr;
     QProgressBar* proxyProgress_ = nullptr;

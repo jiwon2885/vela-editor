@@ -1,4 +1,4 @@
-find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Multimedia Network)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Multimedia Network LinguistTools)
 qt_standard_project_setup()
 
 # All UI code lives in a static library so GUI end-to-end tests can drive the real
@@ -30,12 +30,34 @@ add_library(vela_ui STATIC
     StabilizeJob.cpp StabilizeJob.h
     AngleViewer.cpp AngleViewer.h
     Motion.cpp Motion.h
+    Language.cpp Language.h
+    i18n/LibraryStrings.cpp
 )
 set_target_properties(vela_ui PROPERTIES AUTOMOC ON)
 target_include_directories(vela_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(vela_ui PUBLIC VELA_VERSION="${PROJECT_VERSION}")
 # Qt Network (LGPL) is used only for user-initiated speech model downloads (ModelManager).
 target_link_libraries(vela_ui PUBLIC vela_media vela_qtext vela_interchange vela_ai Qt6::Widgets Qt6::Multimedia Qt6::Network)
+# Interface languages (Language.h): Korean and Japanese translations of the English UI, plus
+# Qt's own strings (standard buttons, file dialogs) for the same languages. Both are embedded as
+# :/i18n/*.qm. The .ts files are maintained with scripts/i18n.py (lupdate), lrelease runs here.
+qt_add_translations(vela_ui
+    TS_FILES i18n/chan_ko.ts i18n/chan_ja.ts
+    RESOURCE_PREFIX /i18n
+    LRELEASE_OPTIONS -silent
+    NO_GENERATE_PLURALS_TS_FILE)
+set(VELA_QT_QM_FILES)
+foreach(lang ko ja)
+    set(qm "${QT6_INSTALL_PREFIX}/${QT6_INSTALL_TRANSLATIONS}/qtbase_${lang}.qm")
+    if(EXISTS "${qm}")
+        list(APPEND VELA_QT_QM_FILES "${qm}")
+    endif()
+endforeach()
+if(VELA_QT_QM_FILES)
+    qt_add_resources(vela_ui "qt_translations" PREFIX "/i18n" BASE "${QT6_INSTALL_PREFIX}/${QT6_INSTALL_TRANSLATIONS}"
+                     FILES ${VELA_QT_QM_FILES})
+endif()
+
 if(APPLE)
     # System "Reduce motion" setting (NSWorkspace); the .mm is compiled by the C++ compiler (clang).
     target_sources(vela_ui PRIVATE Motion_mac.mm)

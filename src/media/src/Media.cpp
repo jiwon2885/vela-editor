@@ -1,5 +1,6 @@
 #include "vela/media/Media.h"
 
+#include "HdrTone.h"
 #include "ImagePool.h"
 #include "Scale.h"
 
@@ -9,6 +10,7 @@ extern "C" {
 #include <libavutil/display.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/mastering_display_metadata.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
@@ -364,12 +366,18 @@ bool VideoDecoder::open(const std::string& path, std::string* error, bool hardwa
     dec_ = openDecoder(fmt_, stream_, error, hardware, &hw_, decThreads_);
     if (!dec_ && hardware) dec_ = openDecoder(fmt_, stream_, error, false, &hw_, decThreads_);  // HW refused: software
     if (!dec_) return false;
+    if (keyframesOnly_) dec_->skip_frame = AVDISCARD_NONKEY;
     pkt_ = av_packet_alloc();
     // Containers with coarse time bases (Matroska: 1 ms) round frame times; compare with
     // half a time-base unit of slack, never more than a quarter frame.
     const AVRational tb = fmt_->streams[stream_]->time_base;
     tolerance_ = std::min(timebaseToTicks(1, tb.num, tb.den) / 2, info_.frameRate.frameDuration() / 4);
     return true;
+}
+
+void VideoDecoder::setKeyframesOnly(bool on) {
+    keyframesOnly_ = on;
+    if (dec_) dec_->skip_frame = on ? AVDISCARD_NONKEY : AVDISCARD_DEFAULT;
 }
 
 Ticks VideoDecoder::framePts(const AVFrame* f) const {
@@ -478,6 +486,25 @@ ImagePtr VideoDecoder::frameAt(Ticks t, int maxW, int maxH) {
     return current_ ? convert(current_, maxW, maxH) : nullptr;
 }
 
+namespace {
+
+// Brightest level to keep when tone mapping: HLG is display-relative (nominal 1000 cd/m²);
+// PQ uses the content light level or the mastering display peak when the file carries them.
+double hdrPeakNits(const AVFrame* f, detail::HdrTransfer t) {
+    if (t != detail::HdrTransfer::PQ) return 1000.0;
+    if (const AVFrameSideData* sd = av_frame_get_side_data(f, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL)) {
+        const auto* cll = reinterpret_cast<const AVContentLightMetadata*>(sd->data);
+        if (cll->MaxCLL > 0) return std::clamp(double(cll->MaxCLL), 200.0, 10000.0);
+    }
+    if (const AVFrameSideData* sd = av_frame_get_side_data(f, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA)) {
+        const auto* md = reinterpret_cast<const AVMasteringDisplayMetadata*>(sd->data);
+        if (md->has_luminance && md->max_luminance.den > 0) return std::clamp(av_q2d(md->max_luminance), 200.0, 10000.0);
+    }
+    return 1000.0;
+}
+
+}  // namespace
+
 ImagePtr VideoDecoder::convert(AVFrame* f, int maxW, int maxH) {
     Ticks pts = framePts(f);
     // Display size honours the sample aspect ratio.
@@ -501,14 +528,28 @@ ImagePtr VideoDecoder::convert(AVFrame* f, int maxW, int maxH) {
     if (!px) return cachedImage_;  // GPU transfer failed (device reset...): hold the last picture
     const auto t0 = ProfClock::now();
     const int threads = convThreads_ > 0 ? convThreads_ : detail::defaultConversionThreads();
-    SwsContext* sws = scaler_->prepare(px->width, px->height, px->format, w, h, AV_PIX_FMT_RGBA, SWS_BICUBIC, threads);
+    // HDR (PQ/HLG) is converted to 16-bit planar R'G'B' first and tone mapped to SDR BT.709 (HdrTone.h).
+    // Colour tags: the frame's, else the stream's (some codecs, e.g. FFV1, leave the frame's
+    // unset and only the container carries them).
+    const AVCodecParameters* par = fmt_->streams[stream_]->codecpar;
+    const int trc = f->color_trc != AVCOL_TRC_UNSPECIFIED ? f->color_trc : par->color_trc;
+    const int space = f->colorspace != AVCOL_SPC_UNSPECIFIED ? f->colorspace : par->color_space;
+    const int range = f->color_range != AVCOL_RANGE_UNSPECIFIED ? f->color_range : par->color_range;
+    const detail::HdrTransfer hdr = detail::hdrTransferOf(trc);
+    const bool toneMap = hdr != detail::HdrTransfer::None;
+    SwsContext* sws = scaler_->prepare(px->width, px->height, px->format, w, h, toneMap ? AV_PIX_FMT_GBRP16 : AV_PIX_FMT_RGBA,
+                                       SWS_BICUBIC, threads);
     if (!sws) return nullptr;
-    int cs = f->colorspace == AVCOL_SPC_BT709 || (f->colorspace == AVCOL_SPC_UNSPECIFIED && f->height >= 720)
-                 ? SWS_CS_ITU709
-                 : SWS_CS_DEFAULT;
-    if (f->colorspace == AVCOL_SPC_BT2020_NCL || f->colorspace == AVCOL_SPC_BT2020_CL) cs = SWS_CS_BT2020;
+    int cs = space == AVCOL_SPC_BT709 || (space == AVCOL_SPC_UNSPECIFIED && f->height >= 720) ? SWS_CS_ITU709 : SWS_CS_DEFAULT;
+    if (space == AVCOL_SPC_BT2020_NCL || space == AVCOL_SPC_BT2020_CL || (space == AVCOL_SPC_UNSPECIFIED && hdr != detail::HdrTransfer::None))
+        cs = SWS_CS_BT2020;
     const int* coeffs = sws_getCoefficients(cs);
-    int srcRange = f->color_range == AVCOL_RANGE_JPEG ? 1 : 0;
+    int srcRange = range == AVCOL_RANGE_JPEG ? 1 : 0;
+    switch (px->format) {  // "J" formats are full range by definition (MJPEG, some phone stills)
+    case AV_PIX_FMT_YUVJ420P: case AV_PIX_FMT_YUVJ422P: case AV_PIX_FMT_YUVJ444P: case AV_PIX_FMT_YUVJ440P:
+    case AV_PIX_FMT_YUVJ411P: srcRange = 1; break;
+    default: break;
+    }
     const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(AVPixelFormat(px->format));
     if (desc && (desc->flags & AV_PIX_FMT_FLAG_RGB)) srcRange = 1;
     sws_setColorspaceDetails(sws, coeffs, srcRange, sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
@@ -517,12 +558,26 @@ ImagePtr VideoDecoder::convert(AVFrame* f, int maxW, int maxH) {
     std::shared_ptr<Image> img = images_->acquire(w, h);
     img->pts = pts;
     img->hasAlpha = desc && (desc->flags & AV_PIX_FMT_FLAG_ALPHA);
+    const size_t plane = size_t(w) * size_t(h) * 2;
+    if (toneMap) hdrBuffer_.resize(plane * 3);
     uint8_t* dst[4] = {img->pixels.data(), nullptr, nullptr, nullptr};
-    const int dstStride[4] = {w * 4, 0, 0, 0};
-    AVFrame* view = detail::frameView(w, h, AV_PIX_FMT_RGBA, dst, dstStride);
+    int dstStride[4] = {w * 4, 0, 0, 0};
+    if (toneMap) {  // GBRP16 plane order: G, B, R
+        for (int i = 0; i < 3; ++i) {
+            dst[i] = hdrBuffer_.data() + plane * size_t(i);
+            dstStride[i] = w * 2;
+        }
+    }
+    AVFrame* view = detail::frameView(w, h, toneMap ? AV_PIX_FMT_GBRP16 : AV_PIX_FMT_RGBA, dst, dstStride);
     const bool ok = view && scaler_->run(px, view);
     av_frame_free(&view);
     if (!ok) return nullptr;
+    if (toneMap) {
+        const uint8_t* rgb[3] = {dst[2], dst[0], dst[1]};
+        const int strides[3] = {w * 2, w * 2, w * 2};
+        detail::toneMapToSdr(rgb, strides, img->pixels.data(), w * 4, w, h, hdr, hdrPeakNits(f, hdr));
+        img->hasAlpha = false;
+    }
     if (rot != 0) img = std::make_shared<Image>(rotateClockwise(*img, rot));
     timing_.convertMs += msSince(t0);
     ++timing_.conversions;

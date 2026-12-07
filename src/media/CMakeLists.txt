@@ -9,6 +9,7 @@ add_library(vela_media STATIC
     src/Proxy.cpp
     src/Bench.cpp
     src/Scale.cpp
+    src/HdrTone.cpp
     src/Parallel.cpp
     src/Stabilize.cpp
     src/Plugins.cpp

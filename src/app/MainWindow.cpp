@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "Language.h"
 #include "Motion.h"
 
 #include "AiPanel.h"
@@ -47,6 +48,7 @@
 #include <QMimeData>
 #include <QProgressBar>
 #include <QProgressDialog>
+#include <QProcess>
 #include <QPushButton>
 #include <QSettings>
 #include <QSpinBox>
@@ -160,6 +162,7 @@ MainWindow::MainWindow() {
     connect(doc_, &Document::changed, this, &MainWindow::updateAngleViewer);
     connect(doc_, &Document::selectionChanged, this, &MainWindow::updateAngleViewer);
     connect(playback_, &PlaybackEngine::playingChanged, this, [this](bool playing) {
+        cache_->setPlaying(playing);  // thumbnails/waveforms wait while playing
         playBtn_->setIcon(icons::icon(playing ? icons::Id::Pause : icons::Id::Play));
         if (!playing && playback_->droppedFrames() > 0)
             statusBar()->showMessage(tr("Playback dropped %1 frames").arg(playback_->droppedFrames()), 4000);
@@ -572,6 +575,23 @@ void MainWindow::buildActions() {
         QSettings().setValue(motion::kSettingsKey, on);
         if (!on) timeline_->finishAnimations();
     });
+    {
+        // Interface language (Language.h). The English word stays visible so a user who picked an
+        // unfamiliar language can find the way back.
+        QMenu* lang = languageMenu_ = view->addMenu(i18n::current() == QLatin1String("en") ? tr("Language")
+                                                                          : tr("Language") + QStringLiteral(" (Language)"));
+        lang->setObjectName("languageMenu");
+        auto* g = new QActionGroup(this);
+        const QString active = i18n::current();
+        for (const QString& code : i18n::languages()) {
+            QAction* a = lang->addAction(i18n::nativeName(code));
+            a->setCheckable(true);
+            a->setChecked(code == active);
+            a->setData(code);
+            g->addAction(a);
+            connect(a, &QAction::triggered, this, [this, code] { chooseLanguage(code); });
+        }
+    }
     view->addSeparator();
     scopesAct_ = add(view, tr("Video Scopes"), QKeySequence("Ctrl+7"), [this] { scopes_->setVisible(scopesAct_->isChecked()); });
     scopesAct_->setCheckable(true);
@@ -651,9 +671,9 @@ void MainWindow::buildActions() {
     });
 
     // Every menu command is customizable (Edit > Customize Shortcuts); dynamic menus
-    // (sequences, workspaces) are rebuilt at run time and are not listed.
+    // (sequences, workspaces, rebuilt at run time) and the language choice are not listed.
     for (QAction* m : menuBar()->actions())
-        if (m->menu()) shortcuts_->registerMenu(m->menu(), {sequencesMenu_, workspacesMenu_});
+        if (m->menu()) shortcuts_->registerMenu(m->menu(), {sequencesMenu_, workspacesMenu_, languageMenu_});
     shortcuts_->loadSettings();
     rebuildWorkspacesMenu();
 
@@ -839,7 +859,7 @@ void MainWindow::applyPreviewQuality() {
 }
 
 void MainWindow::report(const EditResult& r) {
-    if (!r) statusBar()->showMessage(QString::fromStdString(r.error), 4000);
+    if (!r) statusBar()->showMessage(i18n::errorText(r.error), 4000);
 }
 
 // ---------------------------------------------------------------------------------
@@ -980,7 +1000,7 @@ void MainWindow::importFcpxml() {
     Project p;
     auto r = importFcpxmlFile(f.toStdString(), p);
     if (!r.ok) {
-        QMessageBox::critical(this, tr("Import FCPXML"), QString::fromStdString(r.error));
+        QMessageBox::critical(this, tr("Import FCPXML"), i18n::errorText(r.error));
         return;
     }
     // Media info in FCPXML is partial: refresh it from the files that exist.
@@ -1008,7 +1028,7 @@ void MainWindow::exportFcpxml() {
     if (f.isEmpty()) return;
     auto r = exportFcpxmlFile(doc_->project(), doc_->sequence(), f.toStdString());
     if (!r.ok) {
-        QMessageBox::critical(this, tr("Export FCPXML"), QString::fromStdString(r.error));
+        QMessageBox::critical(this, tr("Export FCPXML"), i18n::errorText(r.error));
         return;
     }
     QStringList notes{tr("FCPXML 1.10 written. Compatibility with Final Cut Pro has not been verified yet.")};
@@ -1144,6 +1164,24 @@ void MainWindow::checkRecovery() {
         }
         break;
     }
+}
+
+void MainWindow::chooseLanguage(const QString& code) {
+    i18n::setPreferred(code);
+    if (code == i18n::current() || qApp->property("vela.nonInteractive").toBool()) return;
+    // Asked in the chosen language: that is the language the user wants to read.
+    auto text = [&](const char* source) { return i18n::translateTo(code, "vela::MainWindow", source); };
+    QMessageBox box(QMessageBox::Question, text(QT_TR_NOOP("Change Language")),
+                    text(QT_TR_NOOP("The new language is used after Chan restarts.")), QMessageBox::NoButton, this);
+    QPushButton* now = box.addButton(text(QT_TR_NOOP("Restart Now")), QMessageBox::AcceptRole);
+    box.addButton(text(QT_TR_NOOP("Later")), QMessageBox::RejectRole);
+    box.setDefaultButton(now);
+    box.exec();
+    if (box.clickedButton() != now) return;
+    if (!close()) return;  // unsaved changes or exports kept the window open; the choice stays saved
+    QStringList args;
+    if (!doc_->filePath().isEmpty()) args << doc_->filePath();
+    QProcess::startDetached(QCoreApplication::applicationFilePath(), args);
 }
 
 void MainWindow::closeEvent(QCloseEvent* e) {
@@ -1543,7 +1581,7 @@ bool MainWindow::newMulticamClip(const std::vector<ObjectId>& assetIds, Multicam
     }
     if (!sr.ok)
         return fail(sr.cancelled || sr.error.empty() ? tr("Multicam synchronisation cancelled")
-                                                     : tr("Cannot synchronise the angles: %1").arg(QString::fromStdString(sr.error)));
+                                                     : tr("Cannot synchronise the angles: %1").arg(i18n::errorText(sr.error)));
     std::vector<ObjectId> ids;
     for (const auto& a : assets) ids.push_back(a.id);
     Multicam def = buildMulticam(doc_->project(), ids, sr.offsets, name.toStdString(), doc_->project().nextId);
@@ -1551,7 +1589,7 @@ bool MainWindow::newMulticamClip(const std::vector<ObjectId>& assetIds, Multicam
     ObjectId made = 0;
     const Ticks at = editTime();
     EditResult r = doc_->edit(tr("New Multicam Clip"), [&](Timeline& t) { return t.createMulticam(def, at, &made); });
-    if (!r) return fail(QString::fromStdString(r.error));
+    if (!r) return fail(i18n::errorText(r.error));
     if (made) doc_->setSelection({made});
     QString msg = tr("Created multicam clip \"%1\" with %2 angles").arg(name).arg(angles);
     QStringList notes;

@@ -77,6 +77,10 @@ public:
     // Fewer threads hold fewer frames in flight (less memory, e.g. thumbnails). The decoded
     // frames do not depend on it.
     void setDecoderThreads(int n) { decThreads_ = n; }
+    // Decode keyframes only (before or after open()): frameAt(t) then returns the last
+    // keyframe at or before t. Approximate but far cheaper on long-GOP media (thumbnails of
+    // 4K/60p phone video would otherwise decode up to a whole GOP per picture).
+    void setKeyframesOnly(bool on);
     const MediaInfo& info() const { return info_; }
 
     // Returns the frame displayed at source-local time t (the last frame whose
@@ -108,6 +112,7 @@ private:
     std::shared_ptr<detail::ImagePool> images_;  // recycled RGBA output buffers
     int convThreads_ = 0;
     int decThreads_ = 0;
+    bool keyframesOnly_ = false;
     int stream_ = -1;
     Ticks origin_ = 0;  // stream pts (ticks) of local time 0
     MediaInfo info_;
@@ -116,6 +121,7 @@ private:
     AVFrame* pending_ = nullptr;  // decoded look-ahead frame (pts > requested time)
     AVFrame* swFrame_ = nullptr;  // downloaded copy of a hardware frame (reused buffer)
     const void* swFramesCtx_ = nullptr;  // surface pool swFrame_'s buffer was sized for
+    std::vector<uint8_t> hdrBuffer_;  // 16-bit planar R'G'B' of an HDR frame before tone mapping
     bool eof_ = false;
     ImagePtr cachedImage_;
     int cachedW_ = -1, cachedH_ = -1;

@@ -1,4 +1,5 @@
 #include "ProxyManager.h"
+#include "Language.h"
 
 #include <QCoreApplication>
 #include <QDeadlineTimer>
@@ -170,7 +171,7 @@ void ProxyManager::poll() {
     } else if (r.cancelled) {
         message = tr("Proxy creation cancelled for %1").arg(job.name);
     } else {
-        message = tr("Proxy creation failed for %1: %2").arg(job.name, QString::fromStdString(r.error));
+        message = tr("Proxy creation failed for %1: %2").arg(job.name, i18n::errorText(r.error));
     }
     emit proxyFinished(job.asset, ok, message);
     if (queue_.empty()) {
