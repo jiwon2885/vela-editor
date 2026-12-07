@@ -351,6 +351,11 @@ Ticks PlaybackEngine::clockNow() const {
 }
 
 Ticks PlaybackEngine::heardTicks() const {
+    // Above 4x the sound is a stream of short scrub grains (TransportAudio.h): there is no
+    // lip-sync to keep, and following the device position would only add its start-up and
+    // period jumps (multiplied by the rate: one 120 ms re-sync at 8x skips ~30 frames). The
+    // steady wall clock moves the picture evenly.
+    if (std::abs(playRate_) > 4.0) return Ticks(double(wallClock_.nsecsElapsed()) * 0.7056);
     if (sink_ && audioOk_ && ring_) {
         // Audio is the master clock: count only real samples consumed by the device, minus
         // what still sits in the device buffer. Startup latency and underruns therefore
