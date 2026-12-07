@@ -118,6 +118,10 @@ private:
     Ticks frameSnap(Ticks t) const;
     Ticks snapTime(Ticks t, ObjectId ignore, bool* snapped = nullptr) const;
     int laneY(int lane) const;   // top of lane row
+    int laneContentHeight() const;  // all lanes, without the ruler
+    int maxScrollY() const;         // > 0 when the lanes do not fit vertically
+    void setScrollY(int y);
+    int scrollY_ = 0;               // vertical scroll of the lanes (pixels)
     int laneHeight(int lane) const;
     int laneAt(int y) const;
     void paintClipContents(QPainter& p, const PlacedClip& pc, const QRectF& body, const Asset& a, bool requestThumbs,

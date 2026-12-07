@@ -49,7 +49,7 @@ QString describe(const Asset& a) {
     QStringList parts;
     if (m.hasVideo)
         parts << QString("%1×%2").arg(m.width).arg(m.height)
-              << (m.isStill ? QStringLiteral("still") : QString("%1 fps").arg(QString::fromStdString(m.frameRate.toString())))
+              << (m.isStill ? MediaBrowser::tr("Still image") : QString("%1 fps").arg(QString::fromStdString(m.frameRate.toString())))
               << QString::fromStdString(m.videoCodec);
     if (m.hasAudio) parts << QString("%1 Hz %2ch %3").arg(m.sampleRate).arg(m.channels).arg(QString::fromStdString(m.audioCodec));
     if (!m.isStill) parts << QString::fromStdString(formatTimecode(m.duration, m.hasVideo ? m.frameRate : FrameRate(30, 1)));
@@ -66,12 +66,34 @@ QString proxyLine(const Asset& a) {
                : QObject::tr("Proxy: missing (%1); the original is shown").arg(QString::fromStdString(a.proxyPath));
 }
 
+// Duration badge in the thumbnail's corner (like Final Cut Pro's browser).
+void paintDurationBadge(QPainter& p, const QSize& area, const Asset& a) {
+    if (a.info.isStill || a.info.duration <= 0) return;
+    // Short form: minutes:seconds (or h:mm:ss), the way clip durations read at a glance.
+    const int64_t secs = int64_t(ticksToSeconds(a.info.duration) + 0.5);
+    const QString text = secs >= 3600 ? QString("%1:%2:%3").arg(secs / 3600).arg(secs / 60 % 60, 2, 10, QChar('0')).arg(secs % 60, 2, 10, QChar('0'))
+                                      : QString("%1:%2").arg(secs / 60).arg(secs % 60, 2, 10, QChar('0'));
+    QFont f = p.font();
+    f.setPixelSize(10);
+    p.setFont(f);
+    const QFontMetrics fm(f);
+    const QRect box(area.width() - fm.horizontalAdvance(text) - 10, area.height() - fm.height() - 6, fm.horizontalAdvance(text) + 6,
+                    fm.height() + 2);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(0, 0, 0, 160));
+    p.drawRoundedRect(box, 3, 3);
+    p.setPen(QColor(235, 235, 240));
+    p.drawText(box, Qt::AlignCenter, text);
+}
+
 QIcon placeholderIcon(const Asset& a) {
     QPixmap pm(kThumb);
     pm.fill(a.info.hasVideo ? QColor(44, 52, 66) : QColor(40, 62, 52));
     QPainter p(&pm);
     p.setPen(QColor(170, 170, 180));
-    p.drawText(pm.rect(), Qt::AlignCenter, a.info.hasVideo ? QStringLiteral("…") : QStringLiteral("♪ Audio"));
+    p.drawText(pm.rect(), Qt::AlignCenter, a.info.hasVideo ? QStringLiteral("…") : QStringLiteral("♪ ") + MediaBrowser::tr("Audio"));
+    paintDurationBadge(p, pm.size(), a);
     return QIcon(pm);
 }
 
@@ -196,7 +218,8 @@ void MediaBrowser::requestThumbnail(const Asset& a) {
     std::string path = a.path;
     Ticks at = a.info.isStill ? 0 : a.info.duration / 10;
     ObjectId id = a.id;
-    pool_->start([self, path, at, id] {
+    const Asset asset = a;
+    pool_->start([self, path, at, id, asset] {
         // One picture per clip: the nearest keyframe is enough, with few threads.
         VideoDecoder dec;
         dec.setDecoderThreads(2);
@@ -212,6 +235,7 @@ void MediaBrowser::requestThumbnail(const Asset& a) {
         {
             QPainter p(&result);
             p.drawImage(QPoint((kThumb.width() - frame.width()) / 2, (kThumb.height() - frame.height()) / 2), frame);
+            paintDurationBadge(p, kThumb, asset);
         }
         QMetaObject::invokeMethod(
             qApp,

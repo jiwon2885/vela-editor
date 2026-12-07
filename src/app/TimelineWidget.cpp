@@ -113,12 +113,29 @@ void TimelineWidget::computeLaneExtents() {
 
 int TimelineWidget::laneHeight(int lane) const { return lane == 0 ? kPrimaryH : kConnH; }
 
+int TimelineWidget::laneContentHeight() const {
+    return maxLaneAbove_ * (kConnH + kLaneGap) + kPrimaryH + kLaneGap + maxLaneBelow_ * (kConnH + kLaneGap);
+}
+
+int TimelineWidget::maxScrollY() const {
+    return std::max(0, laneContentHeight() - (height() - kScrollH - kRulerH - kTopPad));
+}
+
+void TimelineWidget::setScrollY(int y) {
+    const int v = std::clamp(y, 0, maxScrollY());
+    if (v == scrollY_) return;
+    scrollY_ = v;
+    update();
+}
+
 int TimelineWidget::laneY(int lane) const {
     int top = kRulerH + kTopPad;
-    // Keep the primary storyline roughly centred when there is room.
-    int content = maxLaneAbove_ * (kConnH + kLaneGap) + kPrimaryH + kLaneGap + maxLaneBelow_ * (kConnH + kLaneGap);
+    // Keep the primary storyline roughly centred when there is room; otherwise the lanes
+    // scroll vertically (scrollY_) under the ruler.
+    int content = laneContentHeight();
     int avail = height() - kScrollH - top;
     if (content < avail) top += (avail - content) / 3;
+    else top -= std::min(scrollY_, content - avail);
     if (lane > 0) return top + (maxLaneAbove_ - lane) * (kConnH + kLaneGap);
     int primaryTop = top + maxLaneAbove_ * (kConnH + kLaneGap);
     if (lane == 0) return primaryTop;
@@ -255,6 +272,7 @@ void TimelineWidget::updateScrollRange() {
 }
 
 void TimelineWidget::resizeEvent(QResizeEvent*) {
+    scrollY_ = std::clamp(scrollY_, 0, maxScrollY());
     hbar_->setGeometry(0, height() - kScrollH, width(), kScrollH);
     updateScrollRange();
     // Lane tops depend on the height; a later edit must not animate the resize.
@@ -791,6 +809,8 @@ void TimelineWidget::paintEvent(QPaintEvent* event) {
             if (auto it = shifts.find(pc.clip->id); it != shifts.end()) shift = it->second;
         return paintRect(pc, now, shift, pxPerSecond_, scrollX_, opacity);
     };
+    // Lanes scroll under the ruler: clip their painting to the area below it.
+    p.setClipRect(QRect(0, kRulerH, width(), height() - kRulerH));
     // Deleted clips fade out where they were, under the clips gliding over them.
     for (const Ghost& g : ghosts_) {
         const double o = g.fade.value(now);
@@ -972,6 +992,7 @@ void TimelineWidget::paintEvent(QPaintEvent* event) {
         p.setPen(QPen(theme::selection(), 2));
         p.drawLine(QPointF(x, y - 3), QPointF(x, y + laneHeight(dropLane_) + 3));
     }
+    p.setClipping(false);
     // Snap guide: appears at once (precision feedback), fades out when the snap releases.
     if (snapLine_ >= 0 || fadingSnapLine_ >= 0) {
         QColor guide = theme::snapGuide();
@@ -1503,6 +1524,19 @@ void TimelineWidget::wheelEvent(QWheelEvent* e) {
         }
         e->accept();
         return;
+    }
+    // Vertical scrolling when the lanes do not fit: a vertical trackpad swipe, or Shift with
+    // a mouse wheel. Otherwise scrolling moves along the timeline.
+    if (maxScrollY() > 0) {
+        const QPoint pd = e->pixelDelta();
+        int dy = 0;
+        if (!pd.isNull() && std::abs(pd.y()) > std::abs(pd.x())) dy = -pd.y();
+        else if (pd.isNull() && (e->modifiers() & Qt::ShiftModifier)) dy = -e->angleDelta().y() / 3;
+        if (dy != 0) {
+            setScrollY(scrollY_ + dy);
+            e->accept();
+            return;
+        }
     }
     int delta = 0;
     if (const QPoint pd = e->pixelDelta(); !pd.isNull()) {

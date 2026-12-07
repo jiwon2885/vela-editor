@@ -3779,6 +3779,14 @@ About %1 s remaining</source>
     <context>
         <name>vela::MediaBrowser</name>
         <message>
+            <source>Still image</source>
+            <translation>스틸 이미지</translation>
+        </message>
+        <message>
+            <source>Audio</source>
+            <translation>오디오</translation>
+        </message>
+        <message>
             <source>Search media</source>
             <translation>미디어 검색</translation>
         </message>

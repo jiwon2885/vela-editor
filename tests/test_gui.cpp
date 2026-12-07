@@ -60,6 +60,7 @@
 #include <QToolButton>
 #include <QListWidget>
 #include <QMenu>
+#include <QWheelEvent>
 #include <QDropEvent>
 #include <QTreeWidgetItemIterator>
 #include <QTreeWidget>
@@ -3310,6 +3311,33 @@ TEST_CASE("GUI: on-screen transform moves and scales the selected clip in the vi
     CHECK(g.seq().primary[0].settings.scale == Catch::Approx(1.0));
     CHECK(g.seq().primary[0].settings.positionX == Catch::Approx(0.0));
     button->setChecked(false);
+}
+
+TEST_CASE("GUI: lanes that do not fit scroll vertically (Shift+wheel, vertical trackpad swipe)") {
+    Gui g;
+    g.w.importPaths({makeMedia("gui-a.mp4", 1)});
+    selectAsset(g.w, 0);
+    action(g.w, "Append to Storyline")->trigger();
+    // Eight connected clips stacked above the storyline.
+    for (int i = 0; i < 8; ++i) {
+        g.play->seek(0);
+        noSkimmer(g);
+        selectAsset(g.w, 0);
+        action(g.w, "Connect")->trigger();
+    }
+    g.timeline->resize(g.timeline->width(), 220);
+    QApplication::processEvents();
+    const ObjectId primary = g.seq().primary[0].id;
+    const double top0 = g.timeline->clipRectFor(primary).top();
+    QWheelEvent wheel(QPointF(50, 120), g.timeline->mapToGlobal(QPointF(50, 120)), QPoint(), QPoint(0, -360), Qt::NoButton,
+                      Qt::ShiftModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(g.timeline, &wheel);
+    const double top1 = g.timeline->clipRectFor(primary).top();
+    CHECK(top1 < top0);  // scrolled down: the storyline moved up
+    QWheelEvent back(QPointF(50, 120), g.timeline->mapToGlobal(QPointF(50, 120)), QPoint(0, 400), QPoint(), Qt::NoButton,
+                     Qt::NoModifier, Qt::ScrollUpdate, false);
+    QApplication::sendEvent(g.timeline, &back);  // trackpad swipe back up
+    CHECK(g.timeline->clipRectFor(primary).top() > top1);
 }
 
 TEST_CASE("GUI: Korean and Japanese interfaces load; shortcut ids stay English") {
