@@ -129,21 +129,36 @@ SyncResult syncByAudio(const std::vector<const Asset*>& assets, const SyncOption
         default: break;
     }
     res.confidence[0] = 1.0;
+    // B-037: a cancel at any point (also during the last angle's correlation, or for an
+    // angle without audio) cancels the whole sync; nothing is reported as synchronised.
+    auto markCancelled = [&] {
+        res = SyncResult{};
+        res.offsets.assign(n, 0);
+        res.confidence.assign(n, 0.0);
+        res.cancelled = true;
+        res.error = "Cancelled";
+    };
+    auto cancelled = [&](double p) {
+        if (!progress || progress(p)) return false;
+        markCancelled();
+        return true;
+    };
     for (size_t i = 1; i < n; ++i) {
         const double p0 = share * double(i), p1 = p0 + share * 0.9;
         const int rc = decode(assets[i], other, p0, p1);
         if (rc == 2) {
-            res.cancelled = true;
-            res.error = "Cancelled";
+            markCancelled();
             return res;
         }
         if (rc != 0) {
             res.notes.push_back(name(i) + (rc == 1 ? ": no audio, aligned at its start" : ": audio unreadable, aligned at its start"));
+            if (cancelled(p1)) return res;
             continue;
         }
         const LagEstimate e = estimateLag(ref, other, maxLag, minOverlap);
         if (!e.ok) {
             res.notes.push_back(name(i) + ": too little common audio, aligned at its start");
+            if (cancelled(p1)) return res;
             continue;
         }
         // other[n] ~ ref[n - lag]: a sound at reference time x is heard at this angle's
@@ -152,13 +167,9 @@ SyncResult syncByAudio(const std::vector<const Asset*>& assets, const SyncOption
         res.confidence[i] = e.score;
         if (e.score < 0.2 || e.score - e.runnerUp < 0.05)
             res.notes.push_back(name(i) + ": weak audio match (score " + std::to_string(e.score).substr(0, 4) + "), check the sync");
-        if (progress && !progress(p1)) {
-            res.cancelled = true;
-            res.error = "Cancelled";
-            return res;
-        }
+        if (cancelled(p1)) return res;
     }
-    if (progress) progress(1.0);
+    if (cancelled(1.0)) return res;
     res.ok = true;
     return res;
 }
@@ -188,7 +199,21 @@ SyncResult syncByTimecode(const std::vector<const Asset*>& assets) {
     }
     for (size_t i = 0; i < n; ++i)
         if (have[i]) {
-            res.offsets[i] = tc[i] - base;
+            Ticks d = tc[i] - base;
+            // B-038: time-of-day timecode wraps at midnight (23:59:50 then 00:00:10). A
+            // difference of more than 12 hours is taken across midnight: +-24 h of timecode
+            // at this asset's rate (drop-frame labels when its timecode uses them).
+            const std::string& s = assets[i]->info.timecode;
+            const bool drop = s.find(';') != std::string::npos || s.find('.') != std::string::npos;
+            Ticks day = 0, half = 0;
+            if (parseTimecode(drop ? "24:00:00;00" : "24:00:00:00", assets[i]->info.frameRate, day) && day > 0) {
+                half = day / 2;
+                if (d > half || d < -half) {
+                    d += d > 0 ? -day : day;
+                    res.notes.push_back(assets[i]->name + ": start timecode taken across midnight");
+                }
+            }
+            res.offsets[i] = d;
             res.confidence[i] = 1.0;
         }
     res.ok = true;

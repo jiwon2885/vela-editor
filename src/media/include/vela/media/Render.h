@@ -8,11 +8,13 @@
 #include "vela/core/Timeline.h"
 #include "vela/media/Media.h"
 
+#include <deque>
 #include <functional>
 #include <list>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <unordered_map>
 #include <vector>
 
@@ -70,6 +72,7 @@ struct RenderStats {
     double effectsMs = 0;     // copy for effects + applyEffects
     double compositeMs = 0;   // compositeTransformed of clips and transition results
     double transitionMs = 0;  // transition canvases and mixing (excludes the drawClip work inside)
+    uint64_t decoderOpens = 0;  // video decoders opened (each probes and opens the file)
 };
 
 class FrameRenderer {
@@ -125,6 +128,10 @@ private:
     void renderInto(Image& out, const Project& project, const Sequence& seq, Ticks t, int depth);
 
     std::list<Entry> pool_;
+    // Clips of the current top-level frame per video asset (decoder sharing, acquireFile);
+    // unknown when a compound clip is visible (its contents are resolved while drawing).
+    std::unordered_map<ObjectId, int> frameAssetUses_;
+    bool frameUsesUnknown_ = false;
     std::vector<TitleEntry> titleCache_;
     size_t max_;
     uint64_t clock_ = 0;
@@ -179,6 +186,8 @@ public:
     void clear();
     size_t effectChainCount() const { return fx_.size(); }
     size_t stretchCount() const { return stretch_.size(); }
+    // Decoders opened for pitch-preserved clips so far (tests, diagnostics).
+    uint64_t stretchDecoderOpens() const { return stretchOpens_; }
     // Random-access callers (shuttle scrub grains) may cap the pre-roll used to prime clip
     // effect chains after a seek (samples; -1 = the chain's full pre-roll, the default).
     void setPrerollLimit(int frames) { prerollLimit_ = frames; }
@@ -233,6 +242,12 @@ private:
     std::vector<LevelBuffers> levels_;
     std::unordered_map<uint64_t, FxEntry> fx_;  // key: clip id (top level) or instance path hash
     std::unordered_map<uint64_t, StretchEntry> stretch_;  // same keys
+    // Decoders of stretch entries that ended (their clip was not rendered), kept for the next
+    // pitch-preserved clip of the same file: a cut to another clip of the same recording
+    // reuses one instead of opening the file again (bounded, oldest dropped first).
+    std::deque<std::pair<ObjectId, std::unique_ptr<AudioDecoder>>> spareDecoders_;
+    static constexpr size_t kMaxSpareDecoders = 4;
+    uint64_t stretchOpens_ = 0;
     int prerollLimit_ = -1;
     double limiterEnv_ = 0;
     int64_t limiterNext_ = INT64_MIN;

@@ -44,11 +44,13 @@
 #include <QCryptographicHash>
 #include <QDoubleSpinBox>
 #include <QFile>
+#include <QFileInfo>
 #include <QLabel>
 #include <QLineEdit>
 #include <QUrl>
 #include <QPlainTextEdit>
 #include <QProgressBar>
+#include <QProgressDialog>
 #include <QPushButton>
 #include <QSlider>
 #include <QToolButton>
@@ -2719,6 +2721,280 @@ TEST_CASE("GUI: shuttle is audible: 2x plays stretched audio with the playhead a
     CHECK(speed8 > 6.5);
     CHECK(peak8 > -40.0);
     CHECK_FALSE(g.play->isPlaying());
+}
+
+TEST_CASE("GUI: fast shuttle renders no more frames than the display can show; 1x renders every frame") {
+    Gui g;
+    appendClip(g, makeMedia("gui-shuttle.mp4", 4, 300));  // 10 s at 30 fps
+    noSkimmer(g);
+    auto run = [&](double rate, int ms) {
+        g.play->seek(0);
+        g.play->setRate(rate);
+        QTest::qWait(250);  // past the start (the render-ahead queue fills at once)
+        const PlaybackStats s0 = g.play->stats();
+        QElapsedTimer clock;
+        clock.start();
+        QTest::qWait(ms);
+        const PlaybackStats s1 = g.play->stats();
+        const double secs = double(clock.elapsed()) / 1000.0;
+        g.play->pause();
+        return std::pair{double(s1.rendered - s0.rendered) / secs, s1.dropped - s0.dropped};
+    };
+    // 8x of 30 fps is 240 timeline frames per second: every 4th is rendered (<= 60 per second),
+    // the skipped ones are not drops.
+    auto [fps8, dropped8] = run(8.0, 1000);
+    INFO("8x: rendered " << fps8 << " frames/s, dropped " << dropped8);
+    CHECK(fps8 <= 66.0);
+    CHECK(fps8 >= 20.0);
+    CHECK(dropped8 < 30);
+    // 1x: every frame.
+    auto [fps1, dropped1] = run(1.0, 1500);
+    INFO("1x: rendered " << fps1 << " frames/s, dropped " << dropped1);
+    CHECK(fps1 >= 25.0);
+}
+
+// ---- Release 0.1.1 fixes: multicam and Angle Viewer (BUGS.md B-032 ... B-037) ------------------
+
+namespace {
+
+QString makePattern(const std::string& name, const TestPattern& t) {
+    auto p = workDir() / name;
+    if (!fs::exists(p)) REQUIRE(generateTestMedia(pathToUtf8(p), t));
+    return QString::fromStdString(pathToUtf8(p));
+}
+
+// A multicam clip (synced at the clip starts) of the given files, at the start of an empty
+// timeline. Returns its id.
+ObjectId makeMulticam(Gui& g, const QStringList& files) {
+    g.w.importPaths(files);
+    std::vector<ObjectId> assets;
+    for (const QString& f : files)
+        for (const auto& [id, a] : g.doc->project().assets)
+            if (QFileInfo(QString::fromStdString(a.path)) == QFileInfo(f)) assets.push_back(id);
+    REQUIRE(assets.size() == size_t(files.size()));
+    noSkimmer(g);
+    g.play->seek(0);
+    QString msg;
+    const bool made = g.w.newMulticamClip(assets, MainWindow::MulticamSync::ClipStart, "Cams", &msg);
+    INFO(msg.toStdString());
+    REQUIRE(made);
+    REQUIRE(g.seq().primary.size() == 1);
+    return g.seq().primary[0].id;
+}
+
+}  // namespace
+
+TEST_CASE("GUI: Angle Viewer thumbnails keep updating under continuous requests and while playing (B-032)") {
+    Gui g;
+    QStringList files;
+    for (int i = 0; i < 4; ++i) {
+        TestPattern t;
+        t.width = 960;
+        t.height = 540;
+        t.frames = 150;
+        t.colorSeed = i + 1;
+        files << makePattern("gui-av-" + std::to_string(i) + ".mp4", t);
+    }
+    const ObjectId mc = makeMulticam(g, files);
+    action(g.w, "Angle Viewer")->trigger();
+    AngleViewer* viewer = g.w.angleViewer();
+    REQUIRE(viewer->isVisible());
+    REQUIRE(QTest::qWaitFor([&] { return viewer->framesReceived() > 0; }, 10000));
+    REQUIRE(viewer->angleCount() == 4);
+    for (int i = 0; i < 4; ++i) CHECK(viewer->angleImageTime(i) == 0);
+
+    // A new position every millisecond (faster than a set of four 960x540 angles decodes):
+    // complete sets still arrive and show later and later frames. The old worker abandoned
+    // every set for the newer request and showed nothing new.
+    const uint64_t sets0 = viewer->framesReceived(), images0 = viewer->imagesReceived();
+    QElapsedTimer clock;
+    clock.start();
+    int64_t frame = 0;
+    QTimer spam;
+    QObject::connect(&spam, &QTimer::timeout, [&] { viewer->setTarget(mc, g.rate().frameToTicks(++frame % 140)); });
+    spam.start(1);
+    QTest::qWait(1500);
+    spam.stop();
+    INFO("requests " << frame << ", sets " << viewer->framesReceived() - sets0 << ", images " << viewer->imagesReceived() - images0);
+    CHECK(viewer->framesReceived() - sets0 >= 3);
+    CHECK(viewer->imagesReceived() - images0 >= 12);
+    // The last request is always rendered after the set in progress.
+    const Ticks last = g.rate().frameToTicks(frame % 140);
+    REQUIRE(QTest::qWaitFor([&] {
+        for (int i = 0; i < 4; ++i)
+            if (viewer->angleImageTime(i) != last) return false;
+        return true;
+    }, 10000));
+
+    // Playing: requests are throttled to <= 15 per second and every angle keeps moving.
+    g.play->seek(0);
+    QApplication::processEvents();
+    const uint64_t sets1 = viewer->framesReceived();
+    g.play->play();
+    QElapsedTimer playClock;
+    playClock.start();
+    QTest::qWait(2000);
+    const double playedMs = double(playClock.elapsed());
+    g.play->pause();
+    const uint64_t setsPlaying = viewer->framesReceived() - sets1;
+    INFO("sets while playing " << setsPlaying << " in " << playedMs << " ms");
+    CHECK(setsPlaying >= 4);
+    CHECK(double(setsPlaying) <= playedMs / AngleViewer::kPlayingIntervalMs + 3);  // throttled
+    for (int i = 0; i < 4; ++i) CHECK(viewer->angleImageTime(i) > g.rate().frameToTicks(10));
+}
+
+TEST_CASE("GUI: closing the Angle Viewer releases its decoders (B-033)") {
+    Gui g;
+    QStringList files;
+    for (int i = 0; i < 3; ++i) files << makeNoiseMedia("gui-av-close-" + std::to_string(i) + ".mp4", i + 1, 7, 0, 60);
+    makeMulticam(g, files);
+    g.w.showAngleViewer();
+    AngleViewer* viewer = g.w.angleViewer();
+    REQUIRE(QTest::qWaitFor([&] { return viewer->framesReceived() > 0; }, 10000));
+    CHECK(viewer->openDecoders() == 3);
+    CHECK(viewer->openDecoders() <= int(AngleViewer::kMaxIdleDecoders));
+    viewer->close();
+    REQUIRE(QTest::qWaitFor([&] { return viewer->openDecoders() == 0; }, 5000));
+    // Moving the playhead while it is closed opens nothing.
+    g.play->seek(g.rate().frameToTicks(30));
+    QTest::qWait(200);
+    CHECK(viewer->openDecoders() == 0);
+    // Shown again: the angles render again.
+    g.w.showAngleViewer();
+    REQUIRE(QTest::qWaitFor([&] { return viewer->angleImageTime(0) == g.rate().frameToTicks(30); }, 10000));
+    CHECK(QTest::qWaitFor([&] { return viewer->openDecoders() == 3; }, 5000));
+}
+
+TEST_CASE("GUI: a live angle cut during playback lands on the frame on screen (B-034)") {
+    Gui g;
+    const ObjectId mc = makeMulticam(g, {makeNoiseMedia("gui-live-a.mp4", 1, 7, 0, 150), makeNoiseMedia("gui-live-b.mp4", 4, 7, 0, 150)});
+    (void)mc;
+    Ticks lastShown = -1;
+    QObject::connect(g.play, &PlaybackEngine::frameReady, g.play, [&](const QImage&, qint64 t) { lastShown = t; });
+    g.play->seek(0);
+    g.play->play();
+    REQUIRE(QTest::qWaitFor([&] { return lastShown >= g.rate().frameToTicks(20); }, 10000));
+    // Same event-loop turn: what is on screen now is where the cut must go.
+    const Ticks shown = g.play->presentedTime();
+    CHECK(shown == lastShown);
+    CHECK(shown == g.rate().floorToFrame(shown));
+    CHECK(g.play->position() >= shown);  // the smoothed clock runs ahead of the picture
+    REQUIRE(g.w.switchToAngle(1, true));
+    g.play->pause();
+    REQUIRE(g.seq().primary.size() == 2);
+    CHECK(g.seq().primary[0].duration == shown);  // the cut is at the presented frame
+    CHECK(g.seq().primary[1].videoAngle != g.seq().primary[0].videoAngle);
+}
+
+TEST_CASE("GUI: Start timecode sync reads the timecode of assets from older projects (B-035)") {
+    Gui g;
+    TestPattern p1, p2;
+    p1.width = p2.width = 320;
+    p1.height = p2.height = 180;
+    p1.frames = p2.frames = 60;
+    p1.colorSeed = 1;
+    p2.colorSeed = 2;
+    p1.timecode = "10:00:00:00";
+    p2.timecode = "10:00:01:15";  // 45 frames later at 30 fps
+    const QString a = makePattern("gui-tc-a.mov", p1), b = makePattern("gui-tc-b.mov", p2);
+    g.w.importPaths({a, b});
+    REQUIRE(g.doc->project().assets.size() == 2);
+    // Save, drop the recorded timecodes (as a project saved before 0bfd4f5 has none), reopen.
+    const QString file = QString::fromStdString(pathToUtf8(workDir() / "old-timecode.vela"));
+    QString err;
+    REQUIRE(g.doc->saveAs(file, &err));
+    {
+        QFile f(file);
+        REQUIRE(f.open(QIODevice::ReadOnly));
+        QByteArray json = f.readAll();
+        f.close();
+        json.replace("\"timecode\": \"10:00:00:00\"", "\"timecode\": \"\"");
+        json.replace("\"timecode\": \"10:00:01:15\"", "\"timecode\": \"\"");
+        json.replace("\"timecode\":\"10:00:00:00\"", "\"timecode\":\"\"");
+        json.replace("\"timecode\":\"10:00:01:15\"", "\"timecode\":\"\"");
+        REQUIRE(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(json);
+    }
+    REQUIRE(g.w.openFile(file));
+    std::vector<ObjectId> ids;
+    for (const QString& path : {a, b})
+        for (const auto& [id, asset] : g.doc->project().assets)
+            if (QFileInfo(QString::fromStdString(asset.path)) == QFileInfo(path)) {
+                CHECK(asset.info.timecode.empty());
+                ids.push_back(id);
+            }
+    REQUIRE(ids.size() == 2);
+    noSkimmer(g);
+    QString msg;
+    REQUIRE(g.w.newMulticamClip(ids, MainWindow::MulticamSync::Timecode, "TC", &msg));
+    INFO(msg.toStdString());
+    const Multicam& def = g.doc->project().multicams.begin()->second;
+    REQUIRE(def.angles.size() == 2);
+    CHECK(def.angles[0].offset == 0);
+    CHECK(def.angles[1].offset == g.rate().frameToTicks(45));
+    CHECK_FALSE(msg.contains("no start timecode"));
+}
+
+TEST_CASE("GUI: relink ignores multicams no clip uses any more (B-036)") {
+    Gui g;
+    const QString longA = makeNoiseMedia("gui-relink-a.mp4", 1, 7, 0, 150), longB = makeNoiseMedia("gui-relink-b.mp4", 2, 7, 0, 150);
+    const QString shortA = makeNoiseMedia("gui-relink-short.mp4", 3, 7, 0, 60);
+    makeMulticam(g, {longA, longB});
+    ObjectId assetA = 0;
+    for (const auto& [id, a] : g.doc->project().assets)
+        if (QFileInfo(QString::fromStdString(a.path)) == QFileInfo(longA)) assetA = id;
+    REQUIRE(assetA);
+    // In use: the 2 s file is shorter than the 5 s angle.
+    QString err;
+    CHECK_FALSE(g.doc->relinkAsset(assetA, shortA, &err));
+    CHECK(err.contains("shorter"));
+    // Undo New Multicam Clip: the definition stays in the project (undo/redo) but no clip uses it.
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary.empty());
+    CHECK(g.doc->project().multicams.size() == 1);
+    err.clear();
+    CHECK(g.doc->relinkAsset(assetA, shortA, &err));
+    INFO(err.toStdString());
+    CHECK(QFileInfo(QString::fromStdString(g.doc->project().findAsset(assetA)->path)) == QFileInfo(shortA));
+}
+
+TEST_CASE("GUI: cancelling audio sync creates no multicam clip (B-037)") {
+    Gui g;
+    // Two minutes of audio each: the sync runs long enough to be cancelled from its dialog.
+    TestPattern t;
+    t.width = 160;
+    t.height = 90;
+    t.frames = 3600;
+    t.syncEvery = 0;
+    t.audioNoiseSeed = 7;
+    t.colorSeed = 1;
+    const QString a = makePattern("gui-cancel-a.mp4", t);
+    t.colorSeed = 2;
+    t.audioDelaySamples = 4800;
+    const QString b = makePattern("gui-cancel-b.mp4", t);
+    g.w.importPaths({a, b});
+    std::vector<ObjectId> ids;
+    for (const auto& [id, asset] : g.doc->project().assets) ids.push_back(id);
+    REQUIRE(ids.size() == 2);
+    bool cancelled = false;
+    QTimer poll;
+    QObject::connect(&poll, &QTimer::timeout, [&] {
+        if (auto* dlg = qobject_cast<QProgressDialog*>(QApplication::activeModalWidget())) {
+            dlg->cancel();
+            cancelled = true;
+        }
+    });
+    poll.start(1);
+    noSkimmer(g);
+    QString msg;
+    const bool made = g.w.newMulticamClip(ids, MainWindow::MulticamSync::Audio, "Cancelled", &msg);
+    poll.stop();
+    INFO(msg.toStdString());
+    REQUIRE(cancelled);  // the dialog was shown and cancelled
+    CHECK_FALSE(made);
+    CHECK(msg.contains("cancelled"));
+    CHECK(g.seq().primary.empty());
+    CHECK(g.doc->project().multicams.empty());
 }
 
 int main(int argc, char** argv) {

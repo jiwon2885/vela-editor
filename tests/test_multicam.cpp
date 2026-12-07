@@ -181,6 +181,61 @@ TEST_CASE("sync: start timecodes from .mov files give the offsets") {
     CHECK_FALSE(syncByTimecode({&c}).ok);
 }
 
+TEST_CASE("B-038: timecode sync across midnight wraps by 24 hours (with a note)") {
+    Project proj;
+    TestPattern p1 = pattern(1, 30, 0, 0), p2 = pattern(2, 30, 0, 0), p3 = pattern(3, 30, 0, 0);
+    p1.audio = p2.audio = p3.audio = false;
+    p1.timecode = "23:59:50:00";  // started 20 s before the second camera, across midnight
+    p2.timecode = "00:00:10:00";
+    p3.timecode = "11:00:00:00";  // 11 h later than p1's day: no wrap below 12 h
+    const Asset a = importAsset(proj, gen("tc-night-a.mov", p1));
+    const Asset b = importAsset(proj, gen("tc-night-b.mov", p2));
+    const Asset c = importAsset(proj, gen("tc-night-c.mov", p3));
+    REQUIRE(a.info.timecode == "23:59:50:00");
+    SyncResult r = syncByTimecode({&a, &b});
+    REQUIRE(r.ok);
+    CHECK(r.offsets[1] == 20 * kTicksPerSecond);
+    bool noted = false;
+    for (const auto& n : r.notes) noted |= n.find("midnight") != std::string::npos;
+    CHECK(noted);
+    // The other way round: the first camera is 20 s later.
+    r = syncByTimecode({&b, &a});
+    REQUIRE(r.ok);
+    CHECK(r.offsets[1] == -20 * kTicksPerSecond);
+    // 00:00:10 -> 11:00:00 is less than 12 h: taken as is, no note.
+    r = syncByTimecode({&b, &c});
+    REQUIRE(r.ok);
+    CHECK(r.offsets[1] == 11 * 3600 * kTicksPerSecond - 10 * kTicksPerSecond);
+    CHECK(r.notes.empty());
+}
+
+TEST_CASE("B-037: a cancel reported at the very end of audio sync cancels it") {
+    Project proj;
+    const Asset a = importAsset(proj, gen("sync-a.mp4", pattern(1, 150, 7, 0)));
+    const Asset b = importAsset(proj, gen("sync-b.mp4", pattern(4, 150, 7, 24000)));
+    TestPattern dp = pattern(6, 60, 0, 0);
+    dp.audio = false;
+    const Asset d = importAsset(proj, gen("sync-d.mp4", dp));
+    SyncOptions opt;
+    opt.maxLagSeconds = 3;
+    opt.windowSeconds = 5;
+    // Cancelled while the last angle was being correlated: the next report says so.
+    SyncResult r = syncByAudio({&a, &b}, opt, [](double p) { return p < 0.94; });
+    CHECK(r.cancelled);
+    CHECK_FALSE(r.ok);
+    // Only the final report (1.0) sees the cancel: still cancelled (it used to be ignored).
+    r = syncByAudio({&a, &b}, opt, [](double p) { return p < 1.0; });
+    CHECK(r.cancelled);
+    CHECK_FALSE(r.ok);
+    // The last angle has no audio (no correlation step): the cancel is still honoured.
+    r = syncByAudio({&a, &d}, opt, [](double p) { return p < 0.94; });
+    CHECK(r.cancelled);
+    CHECK_FALSE(r.ok);
+    // Never cancelled: ok.
+    r = syncByAudio({&a, &b, &d}, opt, [](double) { return true; });
+    CHECK(r.ok);
+}
+
 // ---- multicam rendering and mixing ----------------------------------------------------------------
 
 namespace {
@@ -264,6 +319,116 @@ TEST_CASE("multicam: the active angle renders at multicam time minus its sync of
     // Export path == preview path: a fresh renderer (as an export uses) agrees.
     FrameRenderer fresh;
     CHECK(readFrameCode(*fresh.render(m.proj, m.seq, F(60), 320, 180)) == 45);
+}
+
+TEST_CASE("renderer: cutting between angles or parts of one file reuses (seeks) its decoders; layers still get their own") {
+    {
+        // Two 10 s angles cut A, B, A, B every 70 frames (more than the 2 s a decoder may
+        // decode forward instead of seeking).
+        Project p;
+        const Asset a = importAsset(p, gen("reuse-cam-a.mp4", pattern(1, 300, 3, 0)));
+        const Asset b = importAsset(p, gen("reuse-cam-b.mp4", pattern(4, 300, 3, 0)));
+        Sequence s;
+        s.id = p.allocateId();
+        s.format = {320, 180, kRate};
+        Timeline t(s, p.nextId, {}, &p.compounds, &p.multicams);
+        ObjectId clip = 0;
+        REQUIRE(t.createMulticam(buildMulticam(p, {a.id, b.id}, {0, 0}, "Cams", p.nextId), 0, &clip));
+        const Multicam& def = p.multicams.begin()->second;
+        for (int64_t f = 70, k = 1; f < 300; f += 70, ++k) {
+            ObjectId under = 0;
+            for (const auto& pc : layoutSequence(s))
+                if (pc.range.contains(F(f))) under = pc.clip->id;
+            REQUIRE(t.cutAndSwitchAngle(under, F(f), def.angles[size_t(k % 2)].id));
+        }
+        FrameRenderer fr;
+        for (int64_t f = 0; f < 300; ++f) {
+            ImagePtr img = fr.render(p, s, F(f), 320, 180);
+            REQUIRE(img);
+            CHECK(readFrameCode(*img) == f);  // both angles show their frame f
+            if (f % 35 == 0) {
+                FrameRenderer one;  // a fresh renderer (as an export or a seek uses) agrees exactly
+                ImagePtr ref = one.render(p, s, F(f), 320, 180);
+                REQUIRE(ref);
+                CHECK(img->pixels == ref->pixels);
+            }
+        }
+        // One decoder per angle file (it used to open another at each cut back, up to six).
+        CHECK(fr.decoderCount() == 2);
+        CHECK(fr.stats().decoderOpens == 2);
+    }
+    // Many cuts within one file (2 s clips from different places): one decoder.
+    {
+        Project p;
+        const Asset a = importAsset(p, gen("reuse-long.mp4", pattern(2, 300, 3, 0)));
+        Sequence s;
+        s.id = p.allocateId();
+        s.format = {320, 180, kRate};
+        Timeline t(s, p.nextId);
+        for (int64_t in : {200, 30, 150, 60, 240}) REQUIRE(t.append(t.makeMediaClip(a, F(in), F(20))));
+        FrameRenderer r;
+        for (int64_t f = 0; f < 100; ++f) {
+            ImagePtr img = r.render(p, s, F(f), 320, 180);
+            const int64_t clipIn[] = {200, 30, 150, 60, 240};
+            REQUIRE(img);
+            CHECK(readFrameCode(*img) == clipIn[f / 20] + f % 20);
+        }
+        CHECK(r.stats().decoderOpens == 1);
+        // Two layers of the same file at different times keep one sequential decoder each.
+        Clip top = t.makeMediaClip(a, F(100), F(60));
+        top.settings.scale = 0.5;
+        REQUIRE(t.connect(top, 0, 1));
+        FrameRenderer layered;
+        for (int64_t f = 0; f < 60; ++f) layered.render(p, s, F(f), 320, 180);
+        CHECK(layered.decoderCount() >= 2);  // never one decoder seeking between the layers
+    }
+}
+
+TEST_CASE("mixer: a pitch-preserved clip after another of the same file reuses its decoder with identical samples") {
+    Project p;
+    const Asset a = importAsset(p, gen("reuse-audio.mp4", pattern(3, 300, 5, 0)));
+    Sequence s;
+    s.id = p.allocateId();
+    s.format = {320, 180, kRate};
+    s.masterLimiter = false;
+    Timeline t(s, p.nextId);
+    Clip c1 = t.makeMediaClip(a, F(0), F(60)), c2 = t.makeMediaClip(a, F(120), F(90)), c3 = t.makeMediaClip(a, F(60), F(60));
+    const ObjectId id1 = c1.id, id2 = c2.id, id3 = c3.id;
+    REQUIRE(t.append(c1));
+    REQUIRE(t.append(c2));
+    REQUIRE(t.append(c3));
+    REQUIRE(t.setSpeed(id1, {3, 2}));  // 40 frames
+    REQUIRE(t.setSpeed(id2, {3, 2}));  // 60 frames from 40
+    REQUIRE(t.setSpeed(id3, {3, 2}));  // 40 frames from 100
+    REQUIRE(usesPitchPreservingRetime(s.primary[2]));
+    const int64_t boundary = ticksToSamples(F(100), 48000), n = ticksToSamples(F(40), 48000);
+    // Continuous playback through the cuts (1024-sample chunks): clip 3's stretcher takes the
+    // decoder clip 1 used (clip 1 ended two calls before clip 3 starts).
+    AudioMixer playing(48000, 2);
+    std::vector<float> through(size_t(boundary + n) * 2), chunk(1024 * 2);
+    for (int64_t pos = 0; pos < boundary + n; pos += 1024) {
+        const int m = int(std::min<int64_t>(1024, boundary + n - pos));
+        playing.mix(p, s, pos, m, chunk.data());
+        std::copy(chunk.begin(), chunk.begin() + m * 2, through.begin() + pos * 2);
+    }
+    // A fresh mixer started at the cut (newly opened decoder), same chunking.
+    AudioMixer fresh(48000, 2);
+    std::vector<float> ref(size_t(n) * 2);
+    for (int64_t pos = 0; pos < n; pos += 1024) {
+        const int m = int(std::min<int64_t>(1024, n - pos));
+        fresh.mix(p, s, boundary + pos, m, chunk.data());
+        std::copy(chunk.begin(), chunk.begin() + m * 2, ref.begin() + pos * 2);
+    }
+    float peak = 0;
+    bool same = true;
+    for (int64_t i = 0; i < n * 2; ++i) {
+        peak = std::max(peak, std::abs(ref[size_t(i)]));
+        same = same && through[size_t(boundary * 2 + i)] == ref[size_t(i)];
+    }
+    CHECK(peak > 0.05f);
+    CHECK(same);  // bit-identical
+    CHECK(playing.stretchDecoderOpens() == 2);  // clips 1 and 2; clip 3 took clip 1's decoder
+    CHECK(fresh.stretchDecoderOpens() == 1);
 }
 
 TEST_CASE("multicam: audio comes from the audio angle at multicam time minus its offset") {

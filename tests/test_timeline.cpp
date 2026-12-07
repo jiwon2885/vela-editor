@@ -1146,6 +1146,21 @@ TEST_CASE("multicam: cut and switch blades at the playhead; switch changes a who
     CHECK(m.seq == original);
 }
 
+TEST_CASE("B-034: cut and switch uses the frame containing the time, never the next one or the clip end") {
+    McFixture m;
+    const ObjectId id = m.make({0, 0, 0});  // 400 frames
+    // 0.75 of the way into frame 100: the cut is at frame 100 (rounding gave 101).
+    REQUIRE(m.tl.cutAndSwitchAngle(id, F(100) + F(1) * 3 / 4, m.angle(1)));
+    CHECK(m.clipAt(F(99)).videoAngle == m.angle(0));
+    CHECK(m.clipAt(F(100)).videoAngle == m.angle(1));
+    // Inside the last frame (rounding reached the clip end and the cut failed).
+    const ObjectId right = m.clipAt(F(399)).id;
+    REQUIRE(m.tl.cutAndSwitchAngle(right, F(400) - 1, m.angle(0)));
+    CHECK(m.clipAt(F(399)).videoAngle == m.angle(0));
+    CHECK(m.clipAt(F(399)).duration == F(1));
+    CHECK(m.tl.validate().empty());
+}
+
 TEST_CASE("multicam: unused definitions are pruned; nested in a compound they stay") {
     McFixture m;
     const ObjectId id = m.make({0, 0, 0});

@@ -75,6 +75,12 @@ main() {
     local version
     version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$dest/Vela.app/Contents/Info.plist")"
     say "Vela $version 설치 완료: $dest/Vela.app"
+    # /Applications was not writable, so the update went to ~/Applications: an older copy in
+    # /Applications would still be the one Launchpad and Spotlight open.
+    if [ "$dest" != /Applications ] && [ -z "${VELA_APP_DIR:-}" ] && [ -d /Applications/Vela.app ]; then
+        printf '\033[33m주의: 이전 버전이 /Applications/Vela.app에 남아 있습니다 (쓰기 권한이 없어 %s에 설치했습니다).\n' "$dest"
+        printf '      Launchpad/Spotlight가 이전 버전을 열 수 있으니 /Applications/Vela.app을 직접 삭제하세요.\033[0m\n'
+    fi
     if [ -z "${VELA_NO_OPEN:-}" ]; then
         open "$dest/Vela.app"
         echo "Vela를 실행했습니다. 다음부터는 Launchpad나 응용 프로그램 폴더에서 여세요."

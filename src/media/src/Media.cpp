@@ -144,7 +144,7 @@ AVPixelFormat pickFormat(AVCodecContext* ctx, const AVPixelFormat* fmts) {
 }
 
 AVCodecContext* openDecoder(AVFormatContext* fmt, int stream, std::string* error, bool hardware = false,
-                            bool* usingHw = nullptr) {
+                            bool* usingHw = nullptr, int threads = 0) {
     if (usingHw) *usingHw = false;
     AVStream* st = fmt->streams[stream];
     const AVCodec* codec = avcodec_find_decoder(st->codecpar->codec_id);
@@ -172,7 +172,7 @@ AVCodecContext* openDecoder(AVFormatContext* fmt, int stream, std::string* error
         }
     }
     ctx->pkt_timebase = st->time_base;
-    ctx->thread_count = threadCount();
+    ctx->thread_count = threads > 0 ? std::min(threads, threadCount()) : threadCount();
     ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
     int rc = avcodec_open2(ctx, codec, nullptr);
     if (rc < 0) {
@@ -361,8 +361,8 @@ bool VideoDecoder::open(const std::string& path, std::string* error, bool hardwa
     if (openInput(path, &fmt_, error) < 0) return false;
     stream_ = findStream(fmt_, AVMEDIA_TYPE_VIDEO);
     origin_ = mediaTimeOrigin(fmt_);
-    dec_ = openDecoder(fmt_, stream_, error, hardware, &hw_);
-    if (!dec_ && hardware) dec_ = openDecoder(fmt_, stream_, error, false, &hw_);  // HW refused: software
+    dec_ = openDecoder(fmt_, stream_, error, hardware, &hw_, decThreads_);
+    if (!dec_ && hardware) dec_ = openDecoder(fmt_, stream_, error, false, &hw_, decThreads_);  // HW refused: software
     if (!dec_) return false;
     pkt_ = av_packet_alloc();
     // Containers with coarse time bases (Matroska: 1 ms) round frame times; compare with
@@ -583,6 +583,17 @@ bool AudioDecoder::open(const std::string& path, int outRate, int outChannels, s
         return false;
     }
     origin_ = mediaTimeOrigin(fmt_);
+    if (!openCodec(error)) return false;
+    pkt_ = av_packet_alloc();
+    frame_ = av_frame_alloc();
+    return true;
+}
+
+// Decoder and resampler in their initial state (open(), forgetPosition()).
+bool AudioDecoder::openCodec(std::string* error) {
+    avcodec_free_context(&dec_);
+    swr_free(&swr_);
+    av_channel_layout_uninit(&inLayout_);
     dec_ = openDecoder(fmt_, stream_, error);
     if (!dec_) return false;
     if (dec_->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
@@ -603,9 +614,21 @@ bool AudioDecoder::open(const std::string& path, int outRate, int outChannels, s
     inRate_ = dec_->sample_rate;
     inFormat_ = dec_->sample_fmt;
     av_channel_layout_copy(&inLayout_, &dec_->ch_layout);
-    pkt_ = av_packet_alloc();
-    frame_ = av_frame_alloc();
     return true;
+}
+
+void AudioDecoder::forgetPosition() {
+    // A fresh codec state too: decoders keep state across a flush (e.g. AAC's noise
+    // substitution generator), so only a new codec context decodes exactly like a newly
+    // opened decoder. Cheap next to opening the file (no probing, no stream info).
+    if (fmt_ && !openCodec(nullptr)) {
+        avcodec_free_context(&dec_);
+        swr_free(&swr_);
+    }
+    fifo_.clear();
+    fifoStart_ = 0;
+    positioned_ = false;
+    eof_ = false;
 }
 
 bool AudioDecoder::seekTo(int64_t sample) {

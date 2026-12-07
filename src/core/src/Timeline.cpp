@@ -1467,7 +1467,7 @@ Multicam buildMulticam(const Project& p, const std::vector<ObjectId>& assets, st
     return m;
 }
 
-void pruneUnusedMulticams(Project& p) {
+std::set<ObjectId> referencedMulticams(const Project& p) {
     std::set<ObjectId> used;
     std::function<void(const std::vector<Clip>&)> scan = [&](const std::vector<Clip>& v) {
         for (const auto& c : v) {
@@ -1478,6 +1478,11 @@ void pruneUnusedMulticams(Project& p) {
     };
     for (const auto& s : p.sequences) scan(s.primary);
     for (const auto& [id, def] : p.compounds) scan(def.primary);
+    return used;
+}
+
+void pruneUnusedMulticams(Project& p) {
+    const std::set<ObjectId> used = referencedMulticams(p);
     for (auto it = p.multicams.begin(); it != p.multicams.end();) it = used.count(it->first) ? std::next(it) : p.multicams.erase(it);
 }
 
@@ -1543,7 +1548,9 @@ EditResult Timeline::switchAngle(ObjectId clipId, ObjectId angleId, AngleSwitch 
 }
 
 EditResult Timeline::cutAndSwitchAngle(ObjectId clipId, Ticks at, ObjectId angleId, AngleSwitch which) {
-    at = seq_.format.frameRate.roundToFrame(at);
+    // The frame containing `at` (B-034: rounding could cut a frame late, or land on the
+    // clip's end and fail).
+    at = seq_.format.frameRate.floorToFrame(at);
     auto placed = find(clipId);
     if (!placed || !placed->clip->isMulticam()) return EditResult::fail("Select a multicam clip");
     if (!placed->range.contains(at)) return EditResult::fail("The playhead is not over the multicam clip");

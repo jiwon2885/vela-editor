@@ -492,3 +492,113 @@ TEST_CASE("multicam clips round-trip as <media><multicam> resources and <mc-clip
     Timeline qt(const_cast<Sequence&>(qs), q.nextId, {}, &q.compounds, &q.multicams);
     CHECK(qt.validate().empty());
 }
+
+TEST_CASE("B-031: an mc-angle with two recordings keeps its full length; mc-clips stay inside their multicam") {
+    // Angle B: gap, recording B1 (5-15 s), gap, recording B2 (35-45 s). Angle A is 20 s long.
+    // Vela imports B1 only (one asset per angle) but the multicam spans all 45 s, so the
+    // mc-clip that uses B2's time stays valid (black/silent there) instead of exceeding it.
+    const char* xml = R"(<fcpxml version="1.10"><resources>
+      <format id="r1" frameDuration="1/25s" width="1920" height="1080"/>
+      <asset id="r2" name="CamA" start="0s" duration="20s" hasVideo="1" hasAudio="1" format="r1">
+        <media-rep kind="original-media" src="file:///a.mov"/></asset>
+      <asset id="r3" name="CamB1" start="0s" duration="10s" hasVideo="1" hasAudio="1" format="r1">
+        <media-rep kind="original-media" src="file:///b1.mov"/></asset>
+      <asset id="r4" name="CamB2" start="0s" duration="10s" hasVideo="1" hasAudio="1" format="r1">
+        <media-rep kind="original-media" src="file:///b2.mov"/></asset>
+      <asset id="r5" name="After" start="0s" duration="10s" hasVideo="1" hasAudio="1" format="r1">
+        <media-rep kind="original-media" src="file:///c.mov"/></asset>
+      <media id="r9" name="Show"><multicam format="r1" tcStart="0s">
+        <mc-angle name="A" angleID="a"><asset-clip ref="r2" offset="0s" start="0s" duration="20s"/></mc-angle>
+        <mc-angle name="B" angleID="b">
+          <gap offset="0s" start="0s" duration="5s"/>
+          <asset-clip ref="r3" offset="5s" start="0s" duration="10s"/>
+          <gap offset="15s" start="0s" duration="20s"/>
+          <asset-clip ref="r4" offset="35s" start="0s" duration="10s"/>
+        </mc-angle>
+      </multicam></media></resources>
+      <library><event name="e"><project name="P"><sequence format="r1" tcStart="0s"><spine>
+        <mc-clip ref="r9" name="Cut1" offset="0s" start="0s" duration="20s"><mc-source angleID="a" srcEnable="all"/></mc-clip>
+        <mc-clip ref="r9" name="Cut2" offset="20s" start="20s" duration="20s"><mc-source angleID="b" srcEnable="all"/></mc-clip>
+        <mc-clip ref="r9" name="Cut3" offset="40s" start="40s" duration="10s"><mc-source angleID="b" srcEnable="all"/></mc-clip>
+        <asset-clip ref="r5" name="After" offset="50s" start="0s" duration="5s"/>
+      </spine></sequence></project></event></library></fcpxml>)";
+    Project p;
+    auto r = importFcpxml(xml, p);
+    REQUIRE(r.ok);
+    REQUIRE(p.multicams.size() == 1);
+    const Multicam& d = p.multicams.begin()->second;
+    REQUIRE(d.angles.size() == 2);
+    CHECK(d.duration == 45 * kTicksPerSecond);  // was 20 s (first recordings only)
+    CHECK(d.angles[0].offset == 0);
+    CHECK(d.angles[1].offset == 5 * kTicksPerSecond);  // B1's local 0 at 5 s
+    bool warnedAngle = false, warnedClip = false;
+    for (const auto& w : r.warnings) {
+        warnedAngle |= w.find("'B' has 2 clips") != std::string::npos;
+        warnedClip |= w.find("'Cut3'") != std::string::npos;
+    }
+    CHECK(warnedAngle);
+    CHECK(warnedClip);
+    const Sequence& s = p.sequences.at(0);
+    auto cut2 = byName(s, "Cut2");
+    REQUIRE(cut2);
+    CHECK(cut2->clip->isMulticam());
+    CHECK(cut2->clip->start == 20 * kTicksPerSecond);
+    CHECK(cut2->clip->duration == 20 * kTicksPerSecond);  // unchanged: inside the 45 s
+    // Cut3 asks for 40-50 s: shortened to the multicam's end (45 s); a gap keeps "After" at 50 s.
+    auto cut3 = byName(s, "Cut3");
+    REQUIRE(cut3);
+    CHECK(cut3->range.start == 40 * kTicksPerSecond);
+    CHECK(cut3->clip->duration == 5 * kTicksPerSecond);
+    auto after = byName(s, "After");
+    REQUIRE(after);
+    CHECK(after->range.start == 50 * kTicksPerSecond);
+    Sequence copy = s;
+    Timeline tl(copy, p.nextId, {}, &p.compounds, &p.multicams);
+    CHECK(tl.validate().empty());
+    // Trimming the end of Cut2 by a frame works (it used to be refused: clip exceeds media).
+    REQUIRE(tl.rippleTrimEnd(cut2->clip->id, -FrameRate(25, 1).frameDuration()));
+
+    // Every angle starts with a gap: multicam time 0 is the storylines' start, so an mc-clip
+    // from 0 keeps its timing (no clamp). An mc-clip past the end followed by a transition is
+    // shortened too (the transition is dropped) and the next clip keeps its place.
+    const char* xml2 = R"(<fcpxml version="1.10"><resources>
+      <format id="r1" frameDuration="1/25s" width="1920" height="1080"/>
+      <asset id="r2" name="CamA" start="0s" duration="10s" hasVideo="1" hasAudio="1" format="r1">
+        <media-rep kind="original-media" src="file:///a.mov"/></asset>
+      <asset id="r3" name="CamB" start="0s" duration="10s" hasVideo="1" hasAudio="1" format="r1">
+        <media-rep kind="original-media" src="file:///b.mov"/></asset>
+      <asset id="r5" name="After" start="0s" duration="10s" hasVideo="1" hasAudio="1" format="r1">
+        <media-rep kind="original-media" src="file:///c.mov"/></asset>
+      <media id="r9" name="Late"><multicam format="r1" tcStart="0s">
+        <mc-angle name="A" angleID="a"><gap offset="0s" start="0s" duration="3s"/><asset-clip ref="r2" offset="3s" start="0s" duration="10s"/></mc-angle>
+        <mc-angle name="B" angleID="b"><gap offset="0s" start="0s" duration="5s"/><asset-clip ref="r3" offset="5s" start="0s" duration="10s"/></mc-angle>
+      </multicam></media></resources>
+      <library><event name="e"><project name="P"><sequence format="r1" tcStart="0s"><spine>
+        <mc-clip ref="r9" name="Open" offset="0s" start="0s" duration="10s"><mc-source angleID="a" srcEnable="all"/></mc-clip>
+        <mc-clip ref="r9" name="Over" offset="10s" start="10s" duration="8s"><mc-source angleID="b" srcEnable="all"/></mc-clip>
+        <transition name="Cross Dissolve" offset="17s" duration="2s"/>
+        <asset-clip ref="r5" name="After" offset="17s" start="0s" duration="5s"/>
+      </spine></sequence></project></event></library></fcpxml>)";
+    Project p2;
+    auto r2 = importFcpxml(xml2, p2);
+    REQUIRE(r2.ok);
+    const Multicam& d2 = p2.multicams.begin()->second;
+    CHECK(d2.angles[0].offset == 3 * kTicksPerSecond);
+    CHECK(d2.angles[1].offset == 5 * kTicksPerSecond);
+    CHECK(d2.duration == 15 * kTicksPerSecond);
+    const Sequence& s2 = p2.sequences.at(0);
+    auto open = byName(s2, "Open");
+    REQUIRE(open);
+    CHECK(open->clip->start == 0);
+    CHECK(open->clip->duration == 10 * kTicksPerSecond);
+    auto over = byName(s2, "Over");
+    REQUIRE(over);
+    CHECK(over->clip->duration == 5 * kTicksPerSecond);  // 10-15 s of the multicam
+    CHECK(over->clip->transitionOut == 0);
+    auto after2 = byName(s2, "After");
+    REQUIRE(after2);
+    CHECK(after2->range.start == 18 * kTicksPerSecond);  // the cut (17 s + half the transition)
+    Sequence copy2 = s2;
+    Timeline tl2(copy2, p2.nextId, {}, &p2.compounds, &p2.multicams);
+    CHECK(tl2.validate().empty());
+}

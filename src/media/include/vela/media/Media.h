@@ -73,6 +73,10 @@ public:
     // Threads used for colour conversion/scaling (0 = default: one per hardware thread, up
     // to 8). The output does not depend on it.
     void setConversionThreads(int n) { convThreads_ = n; }
+    // Decoder threads (0 = default: one per hardware thread, up to 8). Set before open().
+    // Fewer threads hold fewer frames in flight (less memory, e.g. thumbnails). The decoded
+    // frames do not depend on it.
+    void setDecoderThreads(int n) { decThreads_ = n; }
     const MediaInfo& info() const { return info_; }
 
     // Returns the frame displayed at source-local time t (the last frame whose
@@ -103,6 +107,7 @@ private:
     std::unique_ptr<detail::Scaler> scaler_;
     std::shared_ptr<detail::ImagePool> images_;  // recycled RGBA output buffers
     int convThreads_ = 0;
+    int decThreads_ = 0;
     int stream_ = -1;
     Ticks origin_ = 0;  // stream pts (ticks) of local time 0
     MediaInfo info_;
@@ -135,8 +140,13 @@ public:
     // `startSample` (at outRate). Missing audio is filled with silence.
     void read(int64_t startSample, int frames, float* out);
     int seekCount() const { return seeks_; }
+    // Forgets the decoded position and resets the codec: the next read() seeks and decodes
+    // exactly like the first read of a newly opened decoder (same samples), without opening
+    // and probing the file again.
+    void forgetPosition();
 
 private:
+    bool openCodec(std::string* error);
     bool seekTo(int64_t sample);
     bool decodeMore();  // appends to fifo_; false at EOF
 

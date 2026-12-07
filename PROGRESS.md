@@ -10,7 +10,7 @@
 - **Install:** v0.1.0 GitHub Release (Vela-arm64.dmg); one-command install `scripts/install-macos.sh`, verified on CI
   (run 47767934135: downloads the latest release, installs without quarantine, packaged smoke passes).
 - **Final verification loop:** local Windows full suite 245/245 three consecutive times on 0bfd4f5.
-- **Open bugs:** none (B-001…B-030 fixed). See BUGS.md.
+- **Open bugs:** none (B-001…B-038 fixed; B-031…B-038 in the 0.1.1 pass, not committed yet). See BUGS.md.
 - **Deferred:** T3-BGREMOVE (background removal; needs an ML runtime + segmentation model).
 - **Next steps (user side):** real-Mac checklist (FINAL_REPORT.md §7 / BUILD.md §5). Optional follow-ups:
   background removal, smooth speed-ramp transitions, Angle Editor, GPU compositing. (Pitch-corrected retime
@@ -53,3 +53,16 @@
   Clip > Retime > Preserve Pitch, playback clock = start + rate × heard output. Local: ctest 273/273 twice
   (4 opt-in skips), `dev.ps1 smoke` passes, bench numbers in PERFORMANCE.md, jfk.wav inspection in TASKS.md.
   Next: review, commit, CI (macOS build + no-audio-device clock path), listening on real material and a real Mac.
+### 2026-12-07 — Release 0.1.1 pass (review-3 fixes + measured optimization), not committed yet
+- Fixed B-031…B-038 (FCPXML multicam angle length/clamp, Angle Viewer freeze + decoder release, live cut at the
+  presented frame, timecode re-probe, relink of unused multicams, sync cancel, midnight wrap) and the
+  `install-macos.sh` ~/Applications warning. 13 new tests (see TASKS.md R-0.1.1).
+- Optimizations (PERFORMANCE.md "Release 0.1.1 pass", interleaved A/B vs e0e0df4 + tooling): pitch-preserved clips
+  reuse audio decoders (retimed project mix 13x → 72x realtime, 8x shuttle 1.8x → 20x), renderer seeks idle
+  decoders (multicam memory −110 MB / −770 MB with 4K Angle Viewer), shuttle frame cap (8x CPU 250 → 177 %),
+  Angle Viewer hardware decoding (4 × 1080p: 191 → 103 % CPU; 4 × 4K: 0 → 9.7 sets/s). Render checksums and FFV1
+  exports identical.
+- Local: ctest 286/286 three consecutive runs (4 opt-in skips), `dev.ps1 smoke` passes. Unpushed local commits
+  702bf2f and e0e0df4 are still ahead of origin.
+- Next: review the diff, commit, push, CI (Windows + macOS), then tag v0.1.1. Command:
+  `git -C "E:\파이널 컷" status` then commit; real-Mac checks for the Angle Viewer (VideoToolbox) and the install warning.

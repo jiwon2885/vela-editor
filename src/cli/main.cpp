@@ -46,6 +46,8 @@ int usage() {
                  "  gen-test <out> [--frames N] [--fps N|N/D] [--size WxH] [--seed K]\n"
                  "                 [--codec mpeg4|ffv1|h264|hevc] [--no-audio] [--sync N] [--detail]\n"
                  "  new-project <out.vela> [--fps N|N/D] [--size WxH] <media>...   append media to a new project\n"
+                 "  new-multicam <out.vela> [--cut-every S] <angle media>...    one multicam clip (angles synced\n"
+                 "                 at their starts), cut to the next angle every S seconds\n"
                  "  export <project.vela> <out> [--codec h264|hevc|prores|proreshq|mpeg4|ffv1]\n"
                  "                 [--encoder NAME] [--size WxH] [--bitrate BPS]\n"
                  "  verify <media>                      decode every frame and report embedded frame codes\n"
@@ -193,6 +195,69 @@ int cmdNewProject(std::vector<std::string> a) {
     }
     std::cout << "wrote " << out << " (" << media.size() << " clips, " << ticksToSeconds(sequenceDuration(seq))
               << " s)\n";
+    return 0;
+}
+
+// A project with one multicam clip of the given angle files (synchronised at their starts),
+// cut to the next angle every --cut-every seconds (benchmarks: multicam playback and the
+// Angle Viewer, PERFORMANCE.md).
+int cmdNewMulticam(std::vector<std::string> a) {
+    Project proj;
+    Sequence seq;
+    seq.id = proj.allocateId();
+    seq.name = "Multicam";
+    const std::string out = a.at(0);
+    double cutEvery = 0;
+    std::vector<std::string> media;
+    for (size_t i = 1; i < a.size(); ++i) {
+        if (a[i] == "--cut-every" && i + 1 < a.size()) cutEvery = std::stod(a[++i]);
+        else media.push_back(a[i]);
+    }
+    if (media.size() < 2) return usage();
+    std::vector<ObjectId> ids;
+    for (const auto& m : media) {
+        auto r = probeMedia(m);
+        if (!r.ok) {
+            std::cerr << "error: " << m << ": " << r.error << "\n";
+            return 1;
+        }
+        Asset asset;
+        asset.id = proj.allocateId();
+        asset.path = pathToUtf8(std::filesystem::absolute(pathFromUtf8(m)).lexically_normal());
+        asset.name = pathToUtf8(pathFromUtf8(m).filename());
+        asset.info = r.info;
+        if (proj.assets.empty() && r.info.hasVideo) seq.format = {r.info.width, r.info.height, r.info.frameRate};
+        proj.assets[asset.id] = asset;
+        ids.push_back(asset.id);
+    }
+    Timeline tl(seq, proj.nextId, {}, &proj.compounds, &proj.multicams);
+    Multicam def = buildMulticam(proj, ids, std::vector<Ticks>(ids.size(), 0), "Multicam", proj.nextId);
+    const std::vector<MulticamAngle> angles = def.angles;
+    ObjectId clip = 0;
+    if (auto r = tl.createMulticam(std::move(def), 0, &clip); !r) {
+        std::cerr << "error: " << r.error << "\n";
+        return 1;
+    }
+    int cuts = 0;
+    if (cutEvery > 0) {
+        const FrameRate rate = seq.format.frameRate;
+        const Ticks step = std::max(rate.frameDuration(), rate.floorToFrame(Ticks(cutEvery * double(kTicksPerSecond))));
+        for (Ticks t = step; t < sequenceDuration(seq); t += step) {
+            ObjectId under = 0;
+            for (const auto& pc : tl.layout())
+                if (pc.clip->isMulticam() && pc.range.contains(t)) under = pc.clip->id;
+            if (under && tl.cutAndSwitchAngle(under, t, angles[size_t(++cuts) % angles.size()].id)) continue;
+            --cuts;
+        }
+    }
+    proj.sequences.push_back(seq);
+    auto io = saveProject(proj, pathFromUtf8(out));
+    if (!io) {
+        std::cerr << "error: " << io.error << "\n";
+        return 1;
+    }
+    std::cout << "wrote " << out << " (" << angles.size() << " angles, " << cuts << " cuts, "
+              << ticksToSeconds(sequenceDuration(seq)) << " s)\n";
     return 0;
 }
 
@@ -535,13 +600,14 @@ int run(std::vector<std::string> args) {
     std::vector<std::string> rest(args.begin() + 1, args.end());
     try {
         if (cmd == "version") {
-            std::cout << "Vela 0.1.0 - " << ffmpegVersionString() << "\n";
+            std::cout << "Vela " VELA_VERSION " - " << ffmpegVersionString() << "\n";
             return 0;
         }
         if (cmd == "probe" && rest.size() == 1) return cmdProbe(rest[0]);
         if (cmd == "encoders") return cmdEncoders();
         if (cmd == "gen-test" && !rest.empty()) return cmdGenTest(rest);
         if (cmd == "new-project" && !rest.empty()) return cmdNewProject(rest);
+        if (cmd == "new-multicam" && rest.size() >= 3) return cmdNewMulticam(rest);
         if (cmd == "export" && rest.size() >= 2) return cmdExport(rest);
         if (cmd == "verify" && rest.size() == 1) return cmdVerify(rest[0]);
         if (cmd == "render-frame" && rest.size() >= 3) return cmdRenderFrame(rest);

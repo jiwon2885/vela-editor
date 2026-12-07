@@ -180,10 +180,13 @@ bool Document::relinkAsset(ObjectId id, const QString& path, QString* error) {
     };
     for (const auto& seq : project_.sequences) scan(seq);
     for (const auto& [cid, def] : project_.compounds) scan(def);
-    // Multicam angles play the asset for its whole length (sync offsets are fixed).
+    // Multicam angles play the asset for its whole length (sync offsets are fixed). B-036:
+    // only multicams some clip uses (an undone New Multicam Clip leaves its definition).
+    const std::set<ObjectId> usedMulticams = referencedMulticams(project_);
     for (const auto& [mid, mc] : project_.multicams)
-        for (const auto& ang : mc.angles)
-            if (ang.assetId == id) needed = std::max(needed, old.isStill ? Ticks(0) : old.duration);
+        if (usedMulticams.count(mid))
+            for (const auto& ang : mc.angles)
+                if (ang.assetId == id) needed = std::max(needed, old.isStill ? Ticks(0) : old.duration);
     if (!r.info.isStill && r.info.duration + r.info.frameRate.frameDuration() < needed) {
         if (error) *error = tr("The file is shorter than the clips that use it.");
         return false;

@@ -206,6 +206,7 @@ void PlaybackEngine::play() {
         if (rate_ > 0 && position_ >= end - r.frameDuration()) position_ = 0;  // play again from the start
         if (rate_ < 0 && position_ <= 0) position_ = r.floorToFrame(end - 1);  // reverse from the end
         playStart_ = position_;
+        presented_ = r.floorToFrame(position_);
         playRate_ = rate_;
         direction_ = rate_ < 0 ? -1 : 1;
         renderExhausted_ = false;
@@ -420,6 +421,7 @@ void PlaybackEngine::onTick() {
             }
         }
         lastPresentNs_ = ns;
+        presented_ = show.time;
         emit frameReady(show.image, show.time);
     }
     position_ = std::clamp<Ticks>(now, 0, end);
@@ -492,7 +494,14 @@ void PlaybackEngine::videoLoop() {
                 nextRenderIndex_ = due;
             }
             int64_t idx = nextRenderIndex_;
-            nextRenderIndex_ += dir;
+            // Shuttle faster than the display can show (e.g. 8x of 30 fps = 240 frames/s):
+            // render every n-th frame so at most kMaxShuttleFps are rendered; the skipped
+            // ones could never be seen and are not counted as dropped. 1x is unchanged.
+            int64_t stride = 1;
+            if (std::abs(playRate_) > 1.0)
+                stride = std::max<int64_t>(
+                    1, int64_t(std::ceil(std::abs(playRate_) * seq.format.frameRate.toDouble() / kMaxShuttleFps - 1e-9)));
+            nextRenderIndex_ += dir * stride;
             Ticks t = seq.format.frameRate.frameToTicks(idx);
             if (idx < 0 || t >= sequenceDuration(seq)) {  // ran off either end: wait for onTick to stop
                 renderExhausted_ = true;

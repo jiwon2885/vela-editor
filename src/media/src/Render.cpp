@@ -376,8 +376,18 @@ VideoDecoder* FrameRenderer::acquireFile(const Asset& asset, const std::string& 
             bestDist = d;
         }
     }
-    if (!best || (bestDist > 2 * kTicksPerSecond && pool_.size() < max_)) {
+    // The candidate is far from t (> 2 s, or behind it). If it served a clip in the previous
+    // frame and another clip of this frame uses the same file (layers, the other side of a
+    // dissolve), that clip probably continues its stream: open another decoder. Otherwise
+    // (a cut to another part of the same recording, a multicam angle or an A/B edit cutting
+    // back to a camera) it seeks instead: opening a new decoder costs that seek plus probing
+    // and opening the file, and holds more memory. The frames decoded are identical either way.
+    const bool busy = best && best->frameStamp + 1 == frame_;
+    const auto uses = frameAssetUses_.find(asset.id);
+    const bool shared = frameUsesUnknown_ || (uses != frameAssetUses_.end() && uses->second > 1);
+    if (!best || (bestDist > 2 * kTicksPerSecond && busy && shared && pool_.size() < max_)) {
         auto dec = std::make_unique<VideoDecoder>();
+        ++stats_.decoderOpens;
         if (!dec->open(path, nullptr, /*hardware=*/true)) return best ? best->decoder.get() : nullptr;
         if (pool_.size() >= max_) {
             auto lru = std::min_element(pool_.begin(), pool_.end(),
@@ -546,6 +556,25 @@ void FrameRenderer::renderInto(Image& out, const Project& project, const Sequenc
     std::stable_sort(layers.begin(), layers.end(), [](const Layer& x, const Layer& y) {
         return x.lane != y.lane ? x.lane < y.lane : x.order < y.order;
     });
+    if (depth == 0) {  // which files this frame reads, and how many clips read each
+        frameAssetUses_.clear();
+        frameUsesUnknown_ = false;
+        auto count = [&](const Clip* c) {
+            if (!c) return;
+            if (c->isCompound()) {
+                frameUsesUnknown_ = true;
+            } else if (c->isMulticam()) {
+                const Asset* a = nullptr;
+                if (multicamAngle(*c, project, false, &a) && a) ++frameAssetUses_[a->id];
+            } else if (const Asset* a = videoAsset(*c, project)) {
+                ++frameAssetUses_[a->id];
+            }
+        };
+        for (const auto& L : layers) {
+            count(L.clip);
+            count(L.partner);
+        }
+    }
     stats_.setupMs += msSince(t0);
 
     for (const auto& L : layers) {
@@ -628,6 +657,7 @@ void AudioMixer::clear() {
     pool_.clear();
     fx_.clear();
     stretch_.clear();
+    spareDecoders_.clear();
     limiterEnv_ = 0;
     limiterNext_ = INT64_MIN;
 }
@@ -744,8 +774,21 @@ void AudioMixer::readStretched(const Asset& asset, const Clip& c, uint64_t key, 
     e.lastCall = call_;
     if (!e.stretcher) e.stretcher = std::make_unique<TimeStretcher>(rate_, ch_);
     if (!e.decoder || e.assetId != asset.id) {
-        e.decoder = std::make_unique<AudioDecoder>();
-        if (!e.decoder->open(asset.path, rate_, ch_)) e.decoder.reset();
+        // A decoder of the same file left by a clip that ended: reading from a forgotten
+        // position seeks exactly like a newly opened decoder (same samples), minus the open.
+        e.decoder.reset();
+        for (auto it = spareDecoders_.begin(); it != spareDecoders_.end(); ++it)
+            if (it->first == asset.id) {
+                e.decoder = std::move(it->second);
+                spareDecoders_.erase(it);
+                e.decoder->forgetPosition();
+                break;
+            }
+        if (!e.decoder) {
+            ++stretchOpens_;
+            e.decoder = std::make_unique<AudioDecoder>();
+            if (!e.decoder->open(asset.path, rate_, ch_)) e.decoder.reset();
+        }
         e.assetId = asset.id;
         e.nextLocal = INT64_MIN;
     }
@@ -869,7 +912,17 @@ void AudioMixer::mix(const Project& project, const Sequence& seq, int64_t startS
     // Chains of clips that were not rendered in this call are stale (a continuing stream
     // renders its clip in every call): drop them so memory stays bounded.
     for (auto it = fx_.begin(); it != fx_.end();) it = it->second.lastCall == call_ ? std::next(it) : fx_.erase(it);
-    for (auto it = stretch_.begin(); it != stretch_.end();) it = it->second.lastCall == call_ ? std::next(it) : stretch_.erase(it);
+    for (auto it = stretch_.begin(); it != stretch_.end();) {
+        if (it->second.lastCall == call_) {
+            ++it;
+            continue;
+        }
+        if (it->second.decoder) {  // keep the opened file for the next clip of the same media
+            spareDecoders_.emplace_back(it->second.assetId, std::move(it->second.decoder));
+            if (spareDecoders_.size() > kMaxSpareDecoders) spareDecoders_.pop_front();
+        }
+        it = stretch_.erase(it);
+    }
     if (seq.masterLimiter) masterLimit(startSample, frames, out);
     else limiterNext_ = INT64_MIN;
     // Hard clip to the legal range: the final safety in every case.

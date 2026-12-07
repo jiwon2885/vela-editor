@@ -1,3 +1,4 @@
+#include "AngleViewer.h"
 #include "MainWindow.h"
 #include "Motion.h"
 #include "Playback.h"
@@ -59,28 +60,46 @@ void finishBench(QJsonObject result, const QString& outPath) {
 
 // Plays `seconds` of the project through the real PlaybackEngine (audio device clock when
 // there is one) after the window has settled, then reports presentation statistics.
+// `rate` != 1 plays at a shuttle speed (J/K/L); `angleViewer` opens the Angle Viewer first
+// and reports how often its thumbnails were updated.
 void benchPlayback(vela::MainWindow& w, const QString& project, double seconds, double quality, int settleMs,
-                   const QString& out) {
-    QJsonObject result{{"mode", "bench-playback"}, {"project", project}, {"seconds", seconds}, {"quality", quality}};
+                   double rate, bool angleViewer, const QString& out) {
+    QJsonObject result{{"mode", "bench-playback"}, {"project", project}, {"seconds", seconds}, {"quality", quality},
+                       {"rate", rate},           {"angleViewer", angleViewer}};
     if (!w.openFile(QFileInfo(project).absoluteFilePath())) {
         result["error"] = "cannot open project";
         return finishBench(result, out);
     }
     w.setPreviewQuality(quality);
-    QTimer::singleShot(settleMs, &w, [&w, result, seconds, out]() mutable {
+    if (angleViewer) {
+        w.playbackEngine()->seek(0);
+        w.showAngleViewer();
+    }
+    QTimer::singleShot(settleMs, &w, [&w, result, seconds, rate, angleViewer, out]() mutable {
         vela::PlaybackEngine* pb = w.playbackEngine();
         pb->seek(0);
         const auto before = vela::bench::processStats();
         auto wall = std::make_shared<vela::bench::Stopwatch>();
         w.viewerWidget()->resetPaintStats();
         w.timelineWidget()->resetPaintStats();
-        pb->play();  // resets the playback statistics
-        QTimer::singleShot(int(seconds * 1000), &w, [&w, result, before, wall, out]() mutable {
+        const uint64_t setsBefore = angleViewer ? w.angleViewer()->framesReceived() : 0;
+        const uint64_t imagesBefore = angleViewer ? w.angleViewer()->imagesReceived() : 0;
+        if (rate != 1.0) pb->setRate(rate);  // starts playing at that speed
+        else pb->play();                     // resets the playback statistics
+        QTimer::singleShot(int(seconds * 1000), &w, [&w, result, before, wall, angleViewer, setsBefore, imagesBefore, out]() mutable {
             vela::PlaybackEngine* pb = w.playbackEngine();
             const double elapsed = wall->seconds();
             const vela::PlaybackStats s = pb->stats();
             const bool audio = pb->hasAudioOutput();
             pb->pause();
+            if (angleViewer) {
+                vela::AngleViewer* v = w.angleViewer();
+                const double sets = double(v->framesReceived() - setsBefore), images = double(v->imagesReceived() - imagesBefore);
+                result["angleCount"] = v->angleCount();
+                result["angleSetsPerSecond"] = elapsed > 0 ? sets / elapsed : 0;
+                result["angleImagesPerSecond"] = elapsed > 0 ? images / elapsed : 0;
+                result["angleDecodersOpen"] = v->openDecoders();
+            }
             const auto after = vela::bench::processStats();
             const auto vp = w.viewerWidget()->paintStats();
             const auto tp = w.timelineWidget()->paintStats();
@@ -260,8 +279,10 @@ int main(int argc, char** argv) {
     QCommandLineOption runs("runs", "Repetitions for --bench-edits.", "N", "10");
     QCommandLineOption benchOut("bench-out", "Also write benchmark JSON to this file.", "file");
     QCommandLineOption maximized("maximized", "Show the main window maximized (benchmarks).");
+    QCommandLineOption playRate("rate", "Playback speed for --bench-playback (shuttle, e.g. 2 or 8).", "r", "1");
+    QCommandLineOption benchAngles("angle-viewer", "Open the Angle Viewer during --bench-playback.");
     for (const auto* o : {&smoke, &benchStartup, &idleMs, &benchPlay, &seconds, &quality, &settle, &benchEdit, &runs, &benchOut,
-                          &maximized})
+                          &maximized, &playRate, &benchAngles})
         parser.addOption(*o);
     parser.process(app);
     // Automated modes must never block on a modal dialog (missing media, recovery prompt).
@@ -320,8 +341,9 @@ int main(int argc, char** argv) {
     if (parser.isSet(benchPlay)) {
         const QString q = parser.value(quality);
         const double factor = q == "quarter" ? 0.25 : q == "half" ? 0.5 : 1.0;
+        const double r = parser.value(playRate).toDouble();
         benchPlayback(w, parser.value(benchPlay), parser.value(seconds).toDouble(), factor, parser.value(settle).toInt(),
-                      out);
+                      r != 0 ? r : 1.0, parser.isSet(benchAngles), out);
         return app.exec();
     }
     if (parser.isSet(benchEdit)) {

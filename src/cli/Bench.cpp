@@ -170,10 +170,44 @@ std::vector<Scenario> mediaScenarios(const std::string& path, const MediaInfo& i
     return out;
 }
 
+// Many retimed clips with Preserve Pitch (WSOLA in the mixer): 2 s primary clips from
+// different source ranges cycling through 50/75/125/150/200/80 %, each with a 1 s connected
+// clip below at 125 %, so two stretchers run at once and re-anchor at every clip boundary.
+Project retimedScenario(const std::string& path, const MediaInfo& info) {
+    MediaProject m = makeProject(path, info);
+    Timeline tl(m.seq(), m.proj.nextId);
+    const Rational speeds[] = {{1, 2}, {3, 4}, {5, 4}, {3, 2}, {2, 1}, {4, 5}};
+    const FrameRate rate = info.frameRate;
+    const Ticks len = 2 * kTicksPerSecond;
+    const Ticks room = std::max<Ticks>(1, info.duration - 5 * kTicksPerSecond);
+    for (int i = 0; i < 30; ++i) {
+        const Rational sp = speeds[i % 6];
+        const Ticks in = rate.floorToFrame((Ticks(i) * 7 * kTicksPerSecond / 3) % room);
+        Clip c = tl.makeMediaClip(m.asset, in, rate.floorToFrame(mulDivRound(len, sp.num, sp.den)));
+        const ObjectId id = c.id;
+        tl.append(std::move(c));
+        tl.setSpeed(id, sp);
+    }
+    Ticks pos = 0;
+    std::vector<std::pair<ObjectId, Ticks>> starts;
+    for (const auto& c : m.seq().primary) {
+        starts.push_back({c.id, pos});
+        pos += c.duration;
+    }
+    for (const auto& [id, at] : starts) {
+        Clip c = tl.makeMediaClip(m.asset, kTicksPerSecond, rate.floorToFrame(kTicksPerSecond * 5 / 4));
+        const ObjectId cid = c.id;
+        if (tl.connect(std::move(c), at + kTicksPerSecond / 4, -1)) tl.setSpeed(cid, {5, 4});
+    }
+    tl.finish();
+    return m.proj;
+}
+
 json renderBreakdown(const RenderStats& s) {
     const double n = s.frames ? double(s.frames) : 1.0;
     return {{"totalMs", s.totalMs / n},     {"setupMs", s.setupMs / n},         {"decodeMs", s.decodeMs / n},
-            {"effectsMs", s.effectsMs / n}, {"compositeMs", s.compositeMs / n}, {"transitionMs", s.transitionMs / n}};
+            {"effectsMs", s.effectsMs / n}, {"compositeMs", s.compositeMs / n}, {"transitionMs", s.transitionMs / n},
+            {"decoderOpens", s.decoderOpens}};
 }
 
 // Sequential render of `frames` frames per run from `start`; frames continue across runs
@@ -418,7 +452,29 @@ int cmdBench(const std::vector<std::string>& a) {
             }
             out["render"] = {{"project", r}};
         }
-        if (o.wants("audio")) out["audio"] = {{"project", benchAudio(proj, seq, sequenceDuration(seq), o)}};
+        if (o.wants("checksum")) {
+            json c;
+            // 10 sequential frames at 0, 1/3 and 2/3 of the sequence (e.g. several multicam angles).
+            const Ticks dur = sequenceDuration(seq);
+            for (auto [w, h] : sizes)
+                for (int k = 0; k < 3; ++k) {
+                    const Ticks at = seq.format.frameRate.floorToFrame(dur * k / 3);
+                    c["project@" + std::to_string(k) + "/3 " + std::to_string(w) + "x" + std::to_string(h)] =
+                        renderChecksum(proj, seq, at, w, h, 10);
+                }
+            out["checksums"] = c;
+        }
+        if (o.wants("audio")) {
+            std::cerr << "audio project ...\n";
+            json au{{"project", benchAudio(proj, seq, sequenceDuration(seq), o)}};
+            json tp;
+            for (double rate : {2.0, 8.0}) {
+                std::cerr << "transport " << rate << "x ...\n";
+                tp[std::to_string(rate).substr(0, std::to_string(rate).find('.') + 2) + "x"] = benchTransport(proj, seq, rate, o);
+            }
+            au["transport"] = tp;
+            out["audio"] = au;
+        }
         if (o.wants("export")) out["export"] = exportAll(proj, seq, o);
         out["process"] = processJson();
         writeJson(out, o.json);
@@ -441,6 +497,11 @@ int cmdBench(const std::vector<std::string>& a) {
             const fs::path f = pathFromUtf8(o.saveScenarios) / pathFromUtf8(pathToUtf8(pathFromUtf8(input).stem()) + "_" +
                                                                               (sc.name == "color+blur" ? std::string("colorblur") : sc.name) + ".vela");
             auto io = saveProject(sc.proj, f);
+            std::cerr << (io ? "wrote " : "error: ") << pathToUtf8(f) << "\n";
+        }
+        if (info.hasAudio && info.duration > 20 * kTicksPerSecond) {
+            const fs::path f = pathFromUtf8(o.saveScenarios) / pathFromUtf8(pathToUtf8(pathFromUtf8(input).stem()) + "_retimed.vela");
+            auto io = saveProject(retimedScenario(input, info), f);
             std::cerr << (io ? "wrote " : "error: ") << pathToUtf8(f) << "\n";
         }
     }

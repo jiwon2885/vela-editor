@@ -101,6 +101,10 @@ public:
     void endPreview();
     bool isPlaying() const { return playing_; }
     Ticks position() const { return position_; }
+    // While playing: the time of the frame on screen (the last presented frame; before the
+    // first one, the play start). position() is the smoothed clock, which runs up to a frame
+    // ahead of the picture. When stopped, position().
+    Ticks presentedTime() const { return playing_ ? presented_ : position_; }
     int droppedFrames() const { return dropped_; }
     PlaybackStats stats();
     void resetStats();
@@ -149,6 +153,7 @@ private:
     int64_t playStartIndex_ = 0;
     std::deque<Frame> queue_;
     static constexpr size_t kMaxQueue = 8;
+    static constexpr double kMaxShuttleFps = 60.0;  // frames rendered per second above 1x (display rate)
 
     std::thread videoThread_, audioThread_;
     std::unique_ptr<AudioRing> ring_;
@@ -165,6 +170,7 @@ private:
     bool renderExhausted_ = false;  // guarded by mutex_
     Ticks playStart_ = 0;
     Ticks position_ = 0;
+    Ticks presented_ = 0;  // main thread: time of the last presented frame while playing
     std::atomic<int> dropped_{0};
     std::atomic<Ticks> clockShared_{0};  // latest clock, read by the video worker
     // Measurements (render fields guarded by mutex_; presentation fields main thread only).

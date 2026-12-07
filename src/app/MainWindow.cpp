@@ -24,6 +24,7 @@
 
 #include "vela/interchange/Fcpxml.h"
 #include "vela/media/Effects.h"
+#include "vela/media/Media.h"
 #include "vela/media/Sync.h"
 #include "vela/interchange/Srt.h"
 
@@ -1524,12 +1525,21 @@ bool MainWindow::newMulticamClip(const std::vector<ObjectId>& assetIds, Multicam
         sr.ok = true;
         sr.offsets.assign(assets.size(), 0);
     } else if (sync == MulticamSync::Timecode) {
+        // B-035: assets imported before start timecodes were probed (projects saved by older
+        // builds) have none recorded: read it from the file now.
+        for (auto& a : assets)
+            if (a.info.timecode.empty() && a.online)
+                if (auto pr = probeMedia(a.path); pr.ok) a.info.timecode = pr.info.timecode;
         sr = syncByTimecode(ptrs);
     } else {
-        runWithProgress(this, tr("Synchronising angles by audio…"), [&](const std::function<bool(double)>& p) {
-            sr = syncByAudio(ptrs, SyncOptions{}, p);
-            return sr.ok;
-        });
+        // B-037: Cancel wins even if the worker had already finished the last angle.
+        if (!runWithProgress(this, tr("Synchronising angles by audio…"), [&](const std::function<bool(double)>& p) {
+                sr = syncByAudio(ptrs, SyncOptions{}, p);
+                return sr.ok;
+            }) && sr.ok) {
+            sr.ok = false;
+            sr.cancelled = true;
+        }
     }
     if (!sr.ok)
         return fail(sr.cancelled || sr.error.empty() ? tr("Multicam synchronisation cancelled")
@@ -1592,7 +1602,9 @@ void MainWindow::newMulticamFromBrowser() {
 
 bool MainWindow::switchToAngle(int index, bool cut) {
     if (sourceAsset_) return false;
-    const Ticks t = playback_->isPlaying() ? playback_->position() : editTime();
+    // B-034: while playing, cut at the frame the user sees (the smoothed clock runs up to a
+    // frame ahead of it, and rounding it could land on the next frame or past the clip end).
+    const Ticks t = playback_->isPlaying() ? playback_->presentedTime() : editTime();
     const ObjectId id = multicamAt(t);
     if (!id) {
         statusBar()->showMessage(tr("Move the playhead over a multicam clip to switch angles"), 3000);
@@ -1621,6 +1633,8 @@ AngleViewer* MainWindow::angleViewer() {
         angleViewer_ = new AngleViewer(doc_, this);
         connect(angleViewer_, &AngleViewer::angleActivated, this, [this](int i, bool cut) { switchToAngle(i, cut); });
         connect(angleViewer_, &AngleViewer::playPauseRequested, playback_, [this] { playback_->togglePlay(); });
+        connect(playback_, &PlaybackEngine::playingChanged, angleViewer_, &AngleViewer::setPlaying);
+        angleViewer_->setPlaying(playback_->isPlaying());
     }
     return angleViewer_;
 }
@@ -1634,7 +1648,7 @@ void MainWindow::showAngleViewer() {
 
 void MainWindow::updateAngleViewer() {
     if (!angleViewer_ || !angleViewer_->isVisible() || sourceAsset_) return;
-    const Ticks t = playback_->position();
+    const Ticks t = playback_->presentedTime();  // the frame on screen (B-034), not the clock ahead of it
     angleViewer_->setTarget(multicamAt(t), t);
 }
 

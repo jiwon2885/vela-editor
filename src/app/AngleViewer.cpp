@@ -15,6 +15,7 @@
 #include <cmath>
 #include <map>
 #include <memory>
+#include <string>
 
 namespace vela {
 
@@ -45,6 +46,8 @@ AngleViewer::AngleViewer(Document* doc, QWidget* parent) : QWidget(parent, Qt::W
     h->addWidget(mode_);
     h->addWidget(info_, 1);
     header->setGeometry(0, 0, width(), kHeader);
+    throttle_.setSingleShot(true);
+    connect(&throttle_, &QTimer::timeout, this, &AngleViewer::sendRequest);
     worker_ = std::thread([this] { run(); });
     setTarget(0, 0);
 }
@@ -70,6 +73,16 @@ QImage AngleViewer::angleImage(int index) const {
     return index >= 0 && index < int(images_.size()) ? images_[size_t(index)] : QImage();
 }
 
+Ticks AngleViewer::angleImageTime(int index) const {
+    return index >= 0 && index < int(imageTime_.size()) ? imageTime_[size_t(index)] : INT64_MIN;
+}
+
+void AngleViewer::setPlaying(bool playing) {
+    if (playing_ == playing) return;
+    playing_ = playing;
+    if (!playing && throttle_.isActive()) sendRequest();  // the frame playback stopped on, now
+}
+
 void AngleViewer::setTarget(ObjectId clipId, Ticks t) {
     const Clip* clip = nullptr;
     Ticks local = 0;
@@ -86,6 +99,8 @@ void AngleViewer::setTarget(ObjectId clipId, Ticks t) {
         angleIds_.clear();
         names_.clear();
         images_.clear();
+        imageGen_.clear();
+        imageTime_.clear();
         videoAngle_ = audioAngle_ = 0;
         info_->setText(tr("Move the playhead over a multicam clip (Clip > New Multicam Clip)."));
         lastMulticam_ = 0;
@@ -104,7 +119,12 @@ void AngleViewer::setTarget(ObjectId clipId, Ticks t) {
         angleIds_.push_back(a.id);
         names_.push_back(QString::fromStdString(a.name));
     }
-    if (newClip || images_.size() != names_.size()) images_.assign(names_.size(), QImage());
+    if (newClip || images_.size() != names_.size()) {
+        images_.assign(names_.size(), QImage());
+        imageGen_.assign(names_.size(), 0);
+        imageTime_.assign(names_.size(), INT64_MIN);
+        minGen_ = generation_ + 1;  // late images of the previous clip's requests are ignored
+    }
     info_->setText(tr("%1 — %2 angles").arg(QString::fromStdString(mc->name)).arg(mc->angles.size()));
     requestFrames();
     update();
@@ -120,6 +140,22 @@ QSize AngleViewer::thumbSize() const {
 
 void AngleViewer::requestFrames() {
     if (!multicamId_ || names_.empty()) return;
+    // While playing, at most one request per kPlayingIntervalMs; the newest position is sent
+    // when the interval has passed (B-032: one request per presented frame kept the worker
+    // restarting).
+    if (playing_ && sinceSend_.isValid()) {
+        const qint64 elapsed = sinceSend_.elapsed();
+        if (elapsed < kPlayingIntervalMs) {
+            if (!throttle_.isActive()) throttle_.start(int(kPlayingIntervalMs - elapsed));
+            return;
+        }
+    }
+    sendRequest();
+}
+
+void AngleViewer::sendRequest() {
+    throttle_.stop();
+    if (!multicamId_ || names_.empty() || !isVisible() || isMinimized()) return;  // hidden: no work
     const SnapshotPtr snap = doc_->snapshot();
     const QSize sz = thumbSize();
     if (multicamId_ == lastMulticam_ && local_ == lastLocal_ && sz == lastSize_ && snap.get() == lastSnap_) return;
@@ -127,6 +163,7 @@ void AngleViewer::requestFrames() {
     lastLocal_ = local_;
     lastSize_ = sz;
     lastSnap_ = snap.get();
+    sinceSend_.start();
     {
         std::lock_guard l(mutex_);
         pending_ = Request{snap, multicamId_, local_, sz.width(), sz.height(), ++generation_};
@@ -135,16 +172,31 @@ void AngleViewer::requestFrames() {
 }
 
 void AngleViewer::run() {
-    // Decoders keyed by file path (original or proxy), reset when another project is loaded.
-    std::map<std::string, std::unique_ptr<VideoDecoder>> decoders;
+    // Decoders keyed by file path (original or proxy), reset when another project is loaded
+    // and released when the viewer is hidden. Bounded: max(kMaxIdleDecoders, decoders the
+    // current set uses) in all; decoders the current set did not use are closed first (LRU).
+    struct Entry {
+        std::unique_ptr<VideoDecoder> dec;
+        uint64_t used = 0;  // set counter of the last use
+    };
+    std::map<std::string, Entry> decoders;
     std::map<std::string, bool> unusable;
-    uint64_t epoch = 0;
+    uint64_t epoch = 0, setCounter = 0;
+    auto countDecoders = [&] { openDecoders_ = int(decoders.size()); };
     for (;;) {
         Request req;
         {
             std::unique_lock l(mutex_);
-            cv_.wait(l, [&] { return quit_ || pending_.has_value(); });
+            cv_.wait(l, [&] { return quit_ || flush_ || pending_.has_value(); });
             if (quit_) return;
+            if (flush_) {
+                flush_ = false;
+                l.unlock();
+                decoders.clear();
+                unusable.clear();
+                countDecoders();
+                continue;
+            }
             req = std::move(*pending_);
             pending_.reset();
         }
@@ -152,55 +204,84 @@ void AngleViewer::run() {
             decoders.clear();
             unusable.clear();
             epoch = req.snap->projectEpoch;
+            countDecoders();
         }
         const Multicam* mc = req.snap->project.findMulticam(req.multicamId);
         if (!mc) continue;
-        std::vector<QImage> out(mc->angles.size());
+        ++setCounter;
+        bool abandoned = false;
+        // The whole set is rendered (a newer request waits until it is done), and each angle is
+        // published as soon as it is ready.
         for (size_t i = 0; i < mc->angles.size(); ++i) {
             {
                 std::lock_guard l(mutex_);
                 if (quit_) return;
-                if (pending_) break;  // a newer request: drop this one
+                if (flush_) {  // hidden: nobody sees the rest
+                    abandoned = true;
+                    break;
+                }
             }
             const MulticamAngle& ang = mc->angles[i];
-            const Asset* a = req.snap->project.findAsset(ang.assetId);
-            if (!a || !a->online || !a->info.hasVideo) continue;
             const Ticks media = req.local - ang.offset;
-            if (media < 0 || (!a->info.isStill && media >= a->info.duration)) continue;  // not recording here
-            // Low-resolution preview: a proxy file serves when it exists and opens.
-            VideoDecoder* dec = nullptr;
-            for (const std::string& path : {a->proxyPath, a->path}) {
-                if (path.empty() || unusable[path]) continue;
-                auto it = decoders.find(path);
-                if (it == decoders.end()) {
-                    if (decoders.size() >= 32) decoders.clear();  // bounded (16 angles, original + proxy)
-                    auto d = std::make_unique<VideoDecoder>();
-                    if (!d->open(path)) {
-                        unusable[path] = true;
-                        continue;
+            QImage out;
+            const Asset* a = req.snap->project.findAsset(ang.assetId);
+            const bool recording = a && a->online && a->info.hasVideo && media >= 0 && (a->info.isStill || media < a->info.duration);
+            if (recording) {
+                // Low-resolution preview: a proxy file serves when it exists and opens.
+                VideoDecoder* dec = nullptr;
+                for (const std::string& path : {a->proxyPath, a->path}) {
+                    if (path.empty() || unusable[path]) continue;
+                    auto it = decoders.find(path);
+                    if (it == decoders.end()) {
+                        auto d = std::make_unique<VideoDecoder>();
+                        d->setDecoderThreads(kDecoderThreads);
+                        if (!d->open(path, nullptr, /*hardware=*/true)) {
+                            unusable[path] = true;
+                            continue;
+                        }
+                        it = decoders.emplace(path, Entry{std::move(d), 0}).first;
+                        countDecoders();
                     }
-                    it = decoders.emplace(path, std::move(d)).first;
+                    it->second.used = setCounter;
+                    dec = it->second.dec.get();
+                    break;
                 }
-                dec = it->second.get();
-                break;
+                if (dec)
+                    if (ImagePtr img = dec->frameAt(media, req.w, req.h))
+                        out = QImage(img->pixels.data(), img->width, img->height, img->width * 4, QImage::Format_RGBA8888).copy();
             }
-            if (!dec) continue;
-            if (ImagePtr img = dec->frameAt(media, req.w, req.h))
-                out[i] = QImage(img->pixels.data(), img->width, img->height, img->width * 4, QImage::Format_RGBA8888).copy();
+            const uint64_t gen = req.generation;
+            const ObjectId mcId = req.multicamId;
+            QMetaObject::invokeMethod(
+                this,
+                [this, gen, mcId, i, media, out = std::move(out)]() mutable {
+                    if (mcId != multicamId_ || gen < minGen_ || i >= images_.size() || gen < imageGen_[i]) return;
+                    images_[i] = std::move(out);
+                    imageGen_[i] = gen;
+                    imageTime_[i] = media;
+                    if (!images_[i].isNull()) ++imagesReceived_;
+                    update(cellRect(int(i)));
+                },
+                Qt::QueuedConnection);
         }
-        {
-            std::lock_guard l(mutex_);
-            if (quit_) return;
-            if (pending_) continue;  // superseded: render the newer one instead
+        if (abandoned) continue;
+        // Bound the pool: close decoders this set did not use, oldest first.
+        size_t inUse = 0;
+        for (const auto& [path, e] : decoders) inUse += e.used == setCounter ? 1 : 0;
+        while (decoders.size() > std::max(kMaxIdleDecoders, inUse)) {
+            auto oldest = decoders.end();
+            for (auto it = decoders.begin(); it != decoders.end(); ++it)
+                if (it->second.used != setCounter && (oldest == decoders.end() || it->second.used < oldest->second.used)) oldest = it;
+            if (oldest == decoders.end()) break;
+            decoders.erase(oldest);
         }
+        countDecoders();
         const uint64_t gen = req.generation;
+        const ObjectId mcId = req.multicamId;
         QMetaObject::invokeMethod(
             this,
-            [this, gen, out = std::move(out)]() mutable {
-                if (gen != generation_) return;  // a newer request is on its way
-                images_ = std::move(out);
-                ++received_;
-                update();
+            [this, gen, mcId] {
+                if (mcId == multicamId_ && gen >= minGen_) ++received_;
             },
             Qt::QueuedConnection);
     }
@@ -278,6 +359,24 @@ void AngleViewer::resizeEvent(QResizeEvent* e) {
     if (auto* header = findChild<QWidget*>("angleViewerHeader")) header->setGeometry(0, 0, width(), kHeader);
     QWidget::resizeEvent(e);
     requestFrames();
+}
+
+void AngleViewer::showEvent(QShowEvent* e) {
+    QWidget::showEvent(e);
+    requestFrames();
+}
+
+void AngleViewer::hideEvent(QHideEvent* e) {
+    // B-033: a closed viewer keeps no decoders (and starts no new work).
+    throttle_.stop();
+    {
+        std::lock_guard l(mutex_);
+        pending_.reset();
+        flush_ = true;
+    }
+    cv_.notify_all();
+    lastLocal_ = INT64_MIN;  // showing again requests fresh frames
+    QWidget::hideEvent(e);
 }
 
 }  // namespace vela

@@ -249,6 +249,113 @@ Measured and not changed:
   that decode every frame (inter-frame codecs), multiplying decode work; with items 3–6 a single
   renderer has 2.5–7× headroom at 30 fps for the measured cases.
 
+## Release 0.1.1 pass (WIN-DEV, 2026-12-07)
+
+**Builds.** *Base* = commit e0e0df4 plus only the new measurement tooling (`vela-cli new-multicam`, the retimed
+scenario, project checksums/transport in `bench <project>`, `Vela --bench-playback … --rate R --angle-viewer`,
+`AngleViewer::imagesReceived/openDecoders`), built and copied to `E:\dev\vela-baseline-bin`. *New* = this pass
+(B-031…B-038 fixes + the optimizations below), copied to `E:\dev\vela-new-bin`. Both run alternately (base, new,
+base, …) on the same files; app runs `--maximized`, audio device clock, 3 runs each, medians [min–max].
+The app matrix ran before three late changes: the review fixes to FCPXML import, the Angle Viewer requesting the
+presented frame time and skipping work while minimized, and the codec reset in `AudioDecoder::forgetPosition`
+(see 3 below). None of them is on the measured video paths; the audio numbers below were re-measured with the
+final build.
+
+**New test data.** 3 more 60 s 1080p30 H.264 angles (`gen-test … --detail --seed 2|3|4`), 4K angles as hard links
+of `h264_2160p30.mp4`:
+```
+vela-cli new-multicam mc4.vela --cut-every 2 h264_1080p30.mp4 h264_1080p30_s2.mp4 h264_1080p30_s3.mp4 h264_1080p30_s4.mp4
+vela-cli new-multicam mc4_4k.vela --cut-every 2 uhd_1.mp4 uhd_2.mp4 uhd_3.mp4 uhd_4.mp4     # 4 angles, 29 cuts, 60 s
+vela-cli bench h264_1080p30.mp4 --save-scenarios .     # + h264_1080p30_retimed.vela: 30 x 2 s clips at
+                                                       #   50/75/125/150/200/80 % + 30 connected 1 s clips at 125 %,
+                                                       #   all Preserve Pitch (two stretchers at once, re-anchored every second)
+Vela --maximized --bench-playback <p> --seconds 20 [--rate 2|8] [--angle-viewer] --bench-out f.json
+Vela --bench-startup --idle-ms 3000;  Vela --maximized --bench-edits p_1000.vela --runs 10
+vela-cli bench h264_1080p30.mp4 --only audio,export,render --encoders h264_nvenc   # 2 runs each build
+vela-cli bench h264_1080p30_retimed.vela --only audio,render;  vela-cli bench mc4.vela --only render
+```
+
+### Playback (`--bench-playback`, 20 s unless noted)
+| Scenario | fps base → new | Dropped base → new | CPU % of one core base → new | Private MB base → new | Notes |
+|---|---|---|---|---|---|
+| 1080p30 H.264 (`p_1080`) | 29.7 → 29.7 | 0 → 0 | 70 [69–71] → 66 [63–69] | 356 → 349 | unchanged path |
+| 4K30 H.264 (`p_2160`) | 29.3 → 29.2 | 0 → 0 | 286 [280–287] → 299 [296–303] | 859 → 866 | unchanged path; within the 4K spread seen before |
+| 1080p 3 layers | 29.4 → 29.4 | 0 → 0 | 104 → 106 | 505 → 507 | layers keep separate decoders |
+| 1080p colour + blur | 29.7 → 29.7 | 0 → 0 | 181 → 177 | 371 → 367 | |
+| **Multicam 4 × 1080p**, cut every 2 s (`mc4`) | 29.8 → 29.8 | 0 → 0 | 53 [51–57] → 57 [53–57] | **509 → 399** | max render at a cut 176 → 180 ms (a 2 s GOP seek) |
+| **Multicam 4 × 1080p + Angle Viewer** | 29.8 → 29.8 | 0 → 0 | **191 [190–193] → 103 [100–110]** | **764 → 545** | thumbnail sets/s 31.2 → 14.8 (throttled), 4 decoders |
+| **Multicam 4 × 4K + Angle Viewer** (12 s) | 23.9 → 26.3 | 51 → 32 | **404 [375–442] → 204 [200–205]** | **2095 → 1328** | thumbnail sets/s **0.0 → 9.7** (B-032: frozen before) |
+| **Shuttle 2x** (`p_1080`, 15 s) | 58.5 → 57.8 | 9 → 22 | 115 → 113 | 345 → 347 | every frame is still rendered at 2x (60/s) |
+| **Shuttle 8x** (`p_1080`, 5 s) | 104.7 → 51.8 presented/s | **509 → 2** | **250 [250–255] → 177 [176–188]** | 356 → 358 | rendered/s 110 → 54 (60 cap) |
+| **60 retimed Preserve-Pitch clips** 1x | 29.6 → 29.6 | 5 → 5 | 187 → 186 | **681 → 567** | |
+| 60 retimed clips, shuttle 2x (12 s) | 49.3 → 52.1 | 110 → 81 | 335 → 320 | 685 → 570 | cut seeks (≈ 350 ms max render) remain the limit |
+
+Startup (3 runs): first paint 0.741 [0.731–0.756] → 0.766 [0.739–0.841] s, idle RSS 113.8 → 113.9 MB (private
+56.9 → 57.1). Edits on `p_1000.vela` (edit + repaint, median of 10 per run, median of 3 runs, ms): blade 5.53 →
+5.60, insert 5.94 → 6.38, ripple delete 5.68 → 5.69, ripple trim end 5.60 → 5.47, undo 4.88 → 4.90, repaint 2.03 →
+1.93. Startup and edits do not touch changed code; the differences are within their spread.
+
+### Engine (`vela-cli bench`, 2 runs per build, medians)
+| Measurement | Base | New |
+|---|---|---|
+| AudioMixer, 1080p file: plain / EQ+comp+NR | 208 / 37.6 × realtime | 210 / 36.8 |
+| Preserve Pitch 200 % / 50 % / resampled 200 % / 4 tracks at 150 % | 115 / 146 / 349 / 32.5 | 116 / 142 / 326 / 32.8 |
+| Transport on the 1080p file: 2x / 4x / 8x / 32x / −1x / −4x | 46 / 41 / 110 / 51 / 36 / 112 | 46 / 40 / 113 / 51 / 36 / 117 |
+| **Retimed project (60 Preserve-Pitch clips), mix** | **13.0 × realtime** | **71.6** (final build, 2 runs: 71.1, 72.1) |
+| **Retimed project, transport 2x / 8x** | **6.0 / 1.8** | **28.4 / 19.7** |
+| Retimed project render 1920 / 960 fps | 105 / 156 | 107 / 146 |
+| **Multicam `mc4` render 1920 / 960 fps** (150 frames × 3) | **146 / 207** (private 198 MB) | **163 / 248** (166 MB; 3 decoder opens) |
+| Render single / 3 layers / colour+blur / dissolve at 1920 | 225 / 71 / 34 / 89 | 214 / 72 / 34 / 88 |
+| Export h264_nvenc 1080p | 109 fps | 113 fps |
+
+The single-clip render difference (225 vs 214 fps) is run-to-run spread (base runs 224–226, new 200–228); the
+code path of a single clip only adds the per-frame asset count (≤ a few map inserts).
+
+### What was changed and why
+1. **Pitch-preserved clips reuse audio decoders** (`AudioMixer::spareDecoders_`, `AudioDecoder::forgetPosition`).
+   Measured: the retimed project mixed at 13x realtime although one stretched clip mixes at 115x; with Preserve
+   Pitch off the same project mixed at 220x. The WSOLA search was not the cost: every clip instance opened its own
+   `AudioDecoder` (`avformat_open_input` + `avformat_find_stream_info` on a 1080p H.264 file) at each cut, and at 8x
+   shuttle a cut passes every 0.25 s of output (1.8x realtime: close to underrunning). Ended entries now leave their
+   decoder in a bounded spare list (4) for the next clip of the same file. `forgetPosition` also rebuilds the codec
+   context and resampler: a merely flushed AAC decoder keeps its noise-substitution generator state, which changed
+   samples (found by the export comparison below, max difference 1e-3, before the codec reset was added).
+2. **Renderer seeks an idle decoder instead of opening another** (`FrameRenderer::acquireFile`). A candidate more
+   than 2 s away used to trigger a new decoder (up to 6 hardware decoders) at every cut back to a file: multicam
+   angle changes, A/B edits, many cuts from one recording. Now a new decoder is opened only if the candidate served a
+   clip in the previous frame *and* another clip of this frame reads the same file (layers, a dissolve of the same
+   file; compound contents count as unknown → old rule). `mc4` CLI: 3 decoder opens instead of one per cut back.
+3. **Shuttle renders at most 60 frames/s** (`PlaybackEngine::kMaxShuttleFps`). At 8x of 30 fps the video worker
+   rendered ~110 frames/s (the viewer repaints at 60 Hz) and caught up by skipping ~100 "dropped" frames/s. Above 1x
+   it now renders every n-th frame (n = ⌈|rate| × fps / 60⌉); 1x is unchanged.
+4. **Angle Viewer** (with B-032/B-033): complete sets, ≤ 15 requests/s while playing, decoders released on hide,
+   hardware decoding (same policy as playback; falls back to software), 2 decoder threads. 4 × 4K angles were
+   impossible in software on this CPU (each set fell further behind until every request seeked: 0.36 sets/s in a
+   software trial vs 8.8 with hardware decoding). Cost: a hardware decoder holds its surface pool (~70 MB at
+   1080p), still less in total than before because of 2.
+
+Measured and not changed: the WSOLA correlation search (one stretched stereo clip 115x realtime, < 1 % of a core;
+coarse-to-fine search would change splice points for no measurable gain), the multicam cut stall (≈ 180 ms at
+1080p, 650 ms at 4K: the seek decodes up to a 2 s GOP; the 8-frame render-ahead hides it at 1080p, at 4K the cut
+drops ~5 frames — decoding the next angle ahead of a cut, or proxies, would be the fix), 4K playback with the
+Angle Viewer open still drops frames (GPU decode of 5 × 4K streams + downloads).
+
+### Output identity
+- Render checksums (FNV-1a, 30 frames × 4 scenarios × 2 sizes) of `h264_1080p30`, `h264_2160p30`, `hevc_1080p30`:
+  24/24 identical base vs new. Project checksums (10 frames at 0, 1/3, 2/3 × 2 sizes) of `mc4`, `mc4_4k`,
+  `retimed`, `layers3`, `dissolve`: 30/30 identical.
+- Exports (`vela-cli export … --codec ffv1 --size 960x540`, 60 s) of `mc4.vela` and `h264_1080p30_retimed.vela`:
+  `ffmpeg -f framemd5` 1800/1800 frames identical; decoded audio MD5 identical (mc4 `a44aa90b…`, retimed
+  `a104479d…`; the retimed audio differed before the codec reset in 1, see above).
+- Tests: media `renderer: cutting between angles or parts of one file reuses (seeks) its decoders; layers still get
+  their own` (pixels equal to a fresh renderer, 2 opens for a 4-cut two-angle multicam, 1 for 5 cuts in one file,
+  ≥ 2 decoders for two layers), `mixer: a pitch-preserved clip after another of the same file reuses its decoder with
+  identical samples` (bit-identical to a fresh mixer, 2 opens for 3 clips); GUI `fast shuttle renders no more frames
+  than the display can show; 1x renders every frame`.
+
+Not measured: a real Mac (VideoToolbox thumbnails, ProMotion), cold start, soak with the new decoder pools (the
+pools are bounded: spare audio decoders 4, Angle Viewer max(8, angles), renderer 6 as before).
+
 ## Remaining work and limits
 - **GPU compositing** (QRhi: D3D11/Metal) would remove the GPU→CPU download (1.4 ms 1080p,
   5 ms 4K per frame) and the CPU conversion/compositing; 4K playback uses ~3 cores now. Largest

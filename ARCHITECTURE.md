@@ -168,7 +168,10 @@ slower than whisper.cpp's native builds (measured: tiny model, 11 s of speech in
 - **Audio:** `AudioDecoder` resamples to 48 kHz stereo float. Sample positions come from frame pts after
   every seek, so placement is sample-accurate (tested).
 - **Render:** `FrameRenderer` resolves the layout at t, then draws clips in lane order (lowest first) with
-  transform, opacity and blend mode. Each instance owns a bounded LRU pool of decoders keyed by asset and position.
+  transform, opacity and blend mode. Each instance owns a bounded LRU pool of decoders keyed by asset and position:
+  a clip takes the decoder of its file positioned nearest before its source time; a decoder more than 2 s away is
+  seeked, unless it served a clip in the previous frame and another clip of this frame reads the same file (then
+  another decoder is opened, so layers and dissolves of one file keep sequential streams).
   `AudioMixer` does the same for audio.
 - **Compositing:** straight (non-premultiplied) alpha throughout. Over an opaque backdrop in Normal mode the
   integer lerp of earlier versions is used unchanged (bit-identical); otherwise the exact W3C "source over"
@@ -200,6 +203,7 @@ slower than whisper.cpp's native builds (measured: tiny model, 11 s of speech in
   mix time-stretched by the WSOLA `TimeStretcher` (normal pitch); faster forward speeds play 70 ms Hann grains
   (50 % overlap) mixed at the current position at 1x pitch ("scrub"); reverse plays the same grains with
   reversed content (at −1x exactly the reversed mix), up to −4x from a cache mixed backwards in 1 s blocks.
+  Above 1x the video worker renders every n-th frame, n = ⌈|rate| × fps / 60⌉ (the display rate).
   Scrub grains and reverse blocks are random-access mixes whose clip effect pre-roll is capped at 50 ms
   (`AudioMixer::setPrerollLimit`). The device consumes output at 1x, so the clock is
   `play start + rate × heard output time` (`heardTicks()`: consumed minus device buffer, smoothed as above);
@@ -223,9 +227,12 @@ slower than whisper.cpp's native builds (measured: tiny model, 11 s of speech in
   video stream's, a tmcd stream's or the container's tag) at its own frame rate. Memory: two complex<double>
   arrays of the next power of two ≥ both lengths (≤ 2^21 points ≈ 64 MB at the defaults).
 - **Angle Viewer** (`app/AngleViewer`): a tool window; one worker `std::thread` owns one `VideoDecoder` per
-  angle file (proxy first; ≤ 32, reset on project change), renders the angles of the multicam clip under the
-  playhead at the cell size into `QImage`s and hands them to the GUI thread with a queued call (latest
-  request wins, superseded requests are abandoned between angles). Clicks and 1–9 emit `angleActivated`;
+  angle file (proxy first; hardware decoding where available, 2 decoder threads; at most max(8, angles in the set),
+  LRU; reset on project change; all closed when the viewer is hidden), renders the angles of the multicam clip at
+  the presented frame at the cell size into `QImage`s and hands each angle to the GUI thread with a queued call as
+  soon as it is decoded (a per-angle request generation keeps newer images). A set is always finished; the newest
+  waiting request is taken next (older ones are dropped unprocessed); while playing, requests are throttled to
+  ≤ 15/s. Clicks and 1–9 emit `angleActivated`;
   `MainWindow::switchToAngle` performs `cutAndSwitchAngle` / `switchAngle` through `Document::edit`.
 
 ### Proxy media
@@ -394,7 +401,8 @@ sample j carries content from within |1 − speed|·H + D source samples of `map
 (measured 4.0–4.8 ms over 20 s) and ≤ 26.7 ms at 0.5x (measured 10.7 ms: transients sound early in slow
 motion, at frame edges). Above ~4x the source frames no longer overlap: grain skipping, still pitch-correct.
 *In the mixer* each pitch-preserved clip instance has a `StretchEntry` (stretcher + its own `AudioDecoder`,
-so the media is read as one contiguous stream); `map(j) = mediaTime(anchorLocal + j samples)` in samples, so
+so the media is read as one contiguous stream; the decoder of an ended entry is kept in a spare list of 4 for the
+next clip of the same file, with a fresh codec state, so a cut does not reopen the file); `map(j) = mediaTime(anchorLocal + j samples)` in samples, so
 constant speeds and every ramp segment (continuous mapping across boundaries) use the exact retime math;
 holds are zeroed. Consecutive calls continue the stretcher (output identical for any chunking, tested
 bit-exact); any other start (seek, first use, an edit that moved the clip) re-anchors it at that position:

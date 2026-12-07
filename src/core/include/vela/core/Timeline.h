@@ -8,6 +8,8 @@
 #include "vela/core/Model.h"
 
 #include <functional>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -71,6 +73,9 @@ Multicam buildMulticam(const Project& project, const std::vector<ObjectId>& asse
                        const std::string& name, ObjectId& nextId);
 // Which components an angle switch changes (FCP: video and audio, video only, audio only).
 enum class AngleSwitch { Both, Video, Audio };
+// Multicam definitions some clip of a sequence or compound definition refers to (definitions
+// left behind by an undone "New Multicam Clip" are not in it).
+std::set<ObjectId> referencedMulticams(const Project& project);
 // Removes multicam definitions no clip refers to (same rules as pruneUnusedCompounds).
 void pruneUnusedMulticams(Project& project);
 
@@ -204,8 +209,9 @@ public:
     // Switches the active angle(s) of a whole multicam clip (FCP: Option-click / Option-1..9).
     EditResult switchAngle(ObjectId clipId, ObjectId angleId, AngleSwitch which = AngleSwitch::Both);
     // Cut and switch (FCP: click / 1..9 while the playhead is over the clip): blades the
-    // clip at timeline time `at` and switches the part from `at` on. At the clip's first
-    // frame it only switches. Fails if the angle is already the active one.
+    // clip at the start of the frame containing timeline time `at` and switches the part from
+    // there on. At the clip's first frame it only switches. Fails if the angle is already the
+    // active one.
     EditResult cutAndSwitchAngle(ObjectId clipId, Ticks at, ObjectId angleId, AngleSwitch which = AngleSwitch::Both);
 
     // ---- markers ---------------------------------------------------------------

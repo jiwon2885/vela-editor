@@ -1,6 +1,35 @@
 # CHANGELOG
 
-## [Unreleased]
+## [0.1.1] — 2026-12-07
+
+### Fixed — release 0.1.1 (review 3 of 0bfd4f5: BUGS.md B-031 … B-038)
+- FCPXML: multicam angles with several recordings no longer make the imported multicam too short; mc-clips that
+  use a later recording stay valid and in place (that recording plays black/silent, with a warning: Vela keeps
+  one recording per angle). An mc-clip past its multicam is shortened with a warning (B-031).
+- Angle Viewer: thumbnails keep updating during playback with many or large angles (a set is always finished,
+  each angle shows as soon as it is decoded, ≤ 15 requests/s while playing) (B-032); closing it releases every
+  decoder (B-033).
+- Live angle cuts while playing land on the frame on screen (they could be a frame late, or fail on a clip's last
+  frame) (B-034).
+- Start-timecode sync works for media imported by older builds (the timecode is read from the file) (B-035) and
+  across midnight (B-038); cancelling audio sync never creates the multicam clip (B-037); relink ignores multicam
+  definitions no clip uses any more (B-036).
+- `install-macos.sh`: warns when the update went to ~/Applications while an older /Applications/Vela.app remains.
+
+### Performance — release 0.1.1 (PERFORMANCE.md, "Release 0.1.1 pass")
+- Preserve Pitch: a pitch-preserved clip reuses the audio decoder of the previous clip of the same file instead
+  of opening the file again (same samples; the codec is reset): a timeline of 60 retimed clips mixes 5.5x faster
+  (13x → 72x realtime), 2x shuttle on it 4.7x and 8x shuttle 11x faster (1.8x → 20x realtime, it was close to
+  underrunning).
+- The renderer seeks an idle decoder instead of opening another one when it cuts back to a file (multicam angles,
+  A/B edits, many cuts from one recording): less memory (4-angle 1080p multicam 509 → 399 MB private, with the
+  Angle Viewer on 4K angles 2.1 → 1.3 GB); pictures identical.
+- Shuttle above 1x renders at most 60 frames per second (what the display can show): 8x uses 29 % less CPU and no
+  longer counts ~100 "dropped" frames per second.
+- Angle Viewer thumbnails use hardware decoding where available (like playback), 2 decoder threads each: with
+  4 × 1080p angles during playback the app uses 103 % instead of 191 % of a core.
+- Benchmarks: `vela-cli new-multicam`, a retimed scenario in `bench --save-scenarios`, project checksums and
+  transport rates in `bench <project.vela>`, `Vela --bench-playback … --rate R --angle-viewer`.
 
 ### Added — Pitch-preserving retime and audible shuttle (T2-PITCH)
 - **Preserve Pitch** (on by default, like Final Cut Pro): retimed clips (constant speed and every speed-ramp

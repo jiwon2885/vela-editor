@@ -562,6 +562,18 @@ private:
                 else if (tn.find("Wipe") != std::string::npos)
                     prev.transitionType = "wipe";
                 cursor = cut;
+                // B-031: never past the multicam's end, also not through a transition (the next
+                // item still starts at the cut; a gap fills the difference).
+                if (prev.isMulticam())
+                    if (auto it = proj_.multicams.find(prev.multicamId);
+                        it != proj_.multicams.end() && prev.start + prev.duration > it->second.duration) {
+                        prev.duration = std::max<Ticks>(1, it->second.duration - prev.start);
+                        if (seq_) prev.duration = std::max<Ticks>(1, seq_->format.frameRate.floorToFrame(prev.duration));
+                        prev.transitionOut = 0;
+                        prev.transitionType.clear();
+                        cursor = prevPos + prev.duration;
+                        warn("Multicam clip '" + prev.name + "' uses time outside its multicam's angles and was shortened");
+                    }
                 pendingShift = cut;  // absolute cut; the next item starts there
                 continue;
             }
@@ -574,6 +586,14 @@ private:
                 c.duration -= shift;
                 itemOffset = pendingShift;
                 pendingShift = 0;
+                if (itemOffset > cursor) {  // the previous clip was shortened (B-031)
+                    Clip gap;
+                    gap.id = proj_.allocateId();
+                    gap.kind = ClipKind::Gap;
+                    gap.name = "Gap";
+                    gap.duration = itemOffset - cursor;
+                    out.push_back(std::move(gap));
+                }
             } else if (itemOffset > cursor) {
                 Clip gap;
                 gap.id = proj_.allocateId();
@@ -691,6 +711,26 @@ private:
                 if (c.name.empty()) c.name = def.name;
                 childShift = mcShift_[ref];  // mc-clip local time is multicam time from tcStart
                 c.start -= childShift;
+                // B-031: never past the multicam (a clip exceeding its media fails validation,
+                // trims and transitions). The spine reader fills the shortened end with a gap,
+                // so later clips keep their positions.
+                if (c.start < 0 || c.start + c.duration > def.duration) {
+                    const Ticks lead = std::max<Ticks>(0, -c.start);
+                    c.start += lead;
+                    c.duration = std::min(c.duration - lead, def.duration - c.start);
+                    if (seq_) c.duration = seq_->format.frameRate.floorToFrame(c.duration);
+                    warn("Multicam clip '" + c.name + "' uses time outside its multicam's angles and was shortened");
+                    if (c.duration <= 0) {  // nothing of it lies inside: keep its place as a gap
+                        c.kind = ClipKind::Gap;
+                        c.name = "Gap";
+                        c.multicamId = 0;
+                        c.start -= lead;  // connected clips and markers stay where they were
+                        c.duration = time(n, "duration");
+                    }
+                }
+            }
+            if (c.isMulticam()) {
+                const Multicam& def = proj_.multicams[c.multicamId];
                 bool any = false;
                 for (auto ms : n.children("mc-source")) {
                     auto it = angleIds_.find(ref + "\n" + ms.attribute("angleID").as_string());
@@ -786,20 +826,33 @@ private:
         Ticks tc = 0;
         parseFcpTime(mc.attribute("tcStart").as_string("0s"), tc);
         std::vector<std::string> keys;
+        Ticks extent = 0;          // end of the last element of any angle (multicam time from tcStart)
+        Ticks first = INT64_MAX;   // start of the first element of any angle (gaps included)
         for (auto ang : mc.children("mc-angle")) {
             pugi::xml_node media;
             int count = 0;
             for (auto k : ang.children()) {
                 const std::string kn = k.name();
-                if ((kn == "asset-clip" || kn == "video" || kn == "audio" || kn == "clip") && k.attribute("lane").as_int(0) == 0) {
+                if (k.attribute("lane").as_int(0) != 0) continue;
+                const bool isMedia = kn == "asset-clip" || kn == "video" || kn == "audio" || kn == "clip";
+                if (isMedia) {
                     if (!media) media = kn == "clip" ? k.find_child([](pugi::xml_node x) {
                         const std::string xn = x.name();
                         return xn == "video" || xn == "asset-clip" || xn == "audio";
                     }) : k;
                     ++count;
                 }
+                // The angle's storyline extent (gaps included): mc-clips may use all of it.
+                if ((isMedia || kn == "gap") && k.attribute("duration")) {
+                    extent = std::max(extent, time(k, "offset") - tc + time(k, "duration"));
+                    first = std::min(first, time(k, "offset") - tc);
+                }
             }
-            if (count > 1) warn("Multicam angles with several clips are imported from their first clip only");
+            // Vela's angles hold one recording (MulticamAngle::assetId). The multicam keeps the
+            // whole extent (below), so mc-clips stay in place; later recordings show black/silence.
+            if (count > 1)
+                warn("Multicam angle '" + std::string(ang.attribute("name").as_string()) + "' has " + std::to_string(count) +
+                     " clips; only its first clip is imported (the others play as black/silence)");
             const std::string refId = media ? media.attribute("ref").as_string() : "";
             auto as = assets_.find(refId);
             if (!media || as == assets_.end()) {
@@ -824,11 +877,17 @@ private:
         if (def.angles.empty()) return 0;
         Ticks lo = INT64_MAX;
         for (const auto& a : def.angles) lo = std::min(lo, a.offset);
+        // Multicam time 0 is also never after the angles' storylines begin (every angle may
+        // start with a gap): mc-clips that start there keep their place and timing (B-031).
+        if (first != INT64_MAX) lo = std::min(lo, first);
         for (auto& a : def.angles) {
             a.offset -= lo;  // multicam time 0 = the earliest angle start
             const Asset& asset = proj_.assets[a.assetId];
             def.duration = std::max(def.duration, a.offset + (asset.info.isStill ? 0 : asset.info.duration));
         }
+        // B-031: an angle with several recordings (gap, clip A, gap, clip B) is longer than its
+        // first recording; the multicam covers every angle's full storyline.
+        def.duration = std::max(def.duration, extent - lo);
         mcShift_[ref] = tc + lo;
         const ObjectId id = def.id;
         proj_.multicams[id] = std::move(def);
