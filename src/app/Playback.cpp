@@ -373,14 +373,17 @@ Ticks PlaybackEngine::heardTicks() const {
         const Ticks estimate = smoothAudio_ + std::min<Ticks>(Ticks(double(nowNs - smoothAudioNs_) * 0.7056), maxLead);
         // Following that estimate directly still jumps by up to two frames when an update comes
         // late, which drops frames of 50/60p media. So the clock runs at wall-clock speed and
-        // slews toward the estimate by at most 10 % of its speed (a soft phase lock); a large
-        // error (start, underrun, device change) re-syncs. Never backwards: audio stays master.
+        // slews toward the estimate (a soft phase lock): when behind it speeds up by at most
+        // 25 %; when ahead it slows down and stops within ~30 ms, so the picture never runs
+        // ahead of the sound when audio stalls (start-up latency, underruns). A lag beyond one
+        // device period of jitter (audio starting, device change) re-syncs at once. Never
+        // backwards: audio stays master.
         Ticks t = estimate;
         if (smoothLast_ != INT64_MIN) {
             const Ticks advance = Ticks(double(nowNs - smoothLastNs_) * 0.7056);
             const Ticks predicted = smoothLast_ + advance;
             const Ticks err = estimate - predicted;
-            if (std::abs(err) < kTicksPerSecond / 8) t = predicted + std::clamp<Ticks>(err / 8, -advance / 10, advance / 10);
+            if (err < kTicksPerSecond * 6 / 100) t = predicted + std::clamp<Ticks>(err / 8, -advance, advance / 4);
         }
         t = std::max(t, smoothLast_);
         smoothLast_ = t;

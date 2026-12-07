@@ -62,6 +62,12 @@ public:
     bool open(const std::string& utf8Path, const WriterParams& p, std::string* error = nullptr);
     // Frames must be written in order; each image is scaled to the output size if needed.
     bool writeVideo(const Image& rgba);
+    // The same in two steps, so the conversion can run on other threads: convertVideo()
+    // returns `rgba` as an encoder-ready frame (thread-safe after open(); `scaler` belongs to
+    // the calling thread; null on failure), writeVideoFrame() encodes such frames in order
+    // and frees them.
+    AVFrame* convertVideo(const Image& rgba, detail::Scaler& scaler, int threads) const;
+    bool writeVideoFrame(AVFrame* frame);
     // Interleaved float samples.
     bool writeAudio(const float* samples, int frames);
     bool finish(std::string* error = nullptr);
@@ -69,6 +75,7 @@ public:
     int64_t videoFramesWritten() const { return videoFrames_; }
 
 private:
+    bool convertInto(const Image& rgba, detail::Scaler& scaler, int threads, AVFrame* out) const;
     bool encodeVideo(AVFrame* f);
     bool encodeAudio(AVFrame* f);
     bool drainPackets(AVCodecContext* ctx, AVStream* st);

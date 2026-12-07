@@ -85,3 +85,10 @@
   Tried fusing Y'CbCr→RGB into the tone mapper and a 65³ 3D LUT: both slower under MSVC RelWithDebInfo
   (34–38 s; MSVC does not vectorise the loops, reason 1200), reverted. The Mac build is Release/clang.
   Open: measure HDR export on a real Mac; if slow, NEON/Accelerate or GPU tone mapping.
+### 2026-12-08 — clock fix after macOS CI, parallel export
+- macOS CI failed twice on "fast shuttle ... dropped8 < 30" (30, 33): the soft clock kept running ~90 % speed while
+  audio stalled (picture ahead of sound). Now it slows to a stop within ~30 ms when ahead, speeds up ≤ 25 % when
+  behind and re-syncs at once beyond 60 ms. Local: shuttle drops 0–3; quiet-machine playback HDR 4K60 55–58 fps.
+- Export: 2 render workers + conversion in the workers (T2-EXPORTPAR). Note: benchmark only on a quiet machine
+  (other processes pushed CPU load to 67–91 % and doubled export times during this session).
+- Local: ctest 292/292, smoke passes.

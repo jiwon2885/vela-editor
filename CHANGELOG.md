@@ -20,6 +20,9 @@
   Colour tags stored only in the container are honoured (B-040).
 - Playback no longer lags for minutes after importing 4K/60p video: thumbnail work is lighter, runs at low
   priority and pauses while playing (B-041).
+- Faster export: frames are rendered and converted to the encoder format on two workers in parallel
+  (bit-identical output). Measured on a 6-core PC: 8 s of 4K60 HDR to H.264 26–27 s → 23–25 s.
+- The playback clock never runs ahead of the sound when audio stalls (start-up, underruns).
 - 50/60 fps media no longer drops frames because of audio-clock jumps (B-042). Playback lowers its resolution
   automatically when frames cannot be rendered in time and returns to full quality when paused.
 

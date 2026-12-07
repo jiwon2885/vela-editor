@@ -20,9 +20,10 @@ extern "C" {
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
-#include <deque>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <thread>
 
@@ -371,21 +372,53 @@ bool MediaWriter::encodeAudio(AVFrame* f) {
 bool MediaWriter::writeVideo(const Image& img) {
     if (failed_ || !venc_) return false;
     if (av_frame_make_writable(vframe_) < 0) return !(failed_ = true);
-    SwsContext* sws = scaler_->prepare(img.width, img.height, AV_PIX_FMT_RGBA, params_.width, params_.height,
-                                       venc_->pix_fmt, SWS_BICUBIC, detail::defaultConversionThreads());
-    if (!sws) return !(failed_ = true);
+    if (!convertInto(img, *scaler_, detail::defaultConversionThreads(), vframe_)) return !(failed_ = true);
+    vframe_->pts = videoFrames_++;
+    vframe_->duration = 1;  // one frame in the encoder time base (muxers need the last frame's length)
+    if (!encodeVideo(vframe_)) return !(failed_ = true);
+    return true;
+}
+
+bool MediaWriter::convertInto(const Image& img, detail::Scaler& scaler, int threads, AVFrame* out) const {
+    SwsContext* sws = scaler.prepare(img.width, img.height, AV_PIX_FMT_RGBA, params_.width, params_.height, venc_->pix_fmt,
+                                     SWS_BICUBIC, threads);
+    if (!sws) return false;
     int cs = params_.height >= 720 ? SWS_CS_ITU709 : SWS_CS_ITU601;
     sws_setColorspaceDetails(sws, sws_getCoefficients(SWS_CS_DEFAULT), 1, sws_getCoefficients(cs), 0, 0, 1 << 16,
                              1 << 16);
     uint8_t* src[4] = {const_cast<uint8_t*>(img.pixels.data()), nullptr, nullptr, nullptr};  // read only
     const int srcStride[4] = {img.width * 4, 0, 0, 0};
     AVFrame* view = detail::frameView(img.width, img.height, AV_PIX_FMT_RGBA, src, srcStride);
-    const bool converted = view && scaler_->run(view, vframe_);
+    const bool converted = view && scaler.run(view, out);
     av_frame_free(&view);
-    if (!converted) return !(failed_ = true);
-    vframe_->pts = videoFrames_++;
-    vframe_->duration = 1;  // one frame in the encoder time base (muxers need the last frame's length)
-    if (!encodeVideo(vframe_)) return !(failed_ = true);
+    return converted;
+}
+
+AVFrame* MediaWriter::convertVideo(const Image& img, detail::Scaler& scaler, int threads) const {
+    if (!venc_) return nullptr;
+    AVFrame* f = av_frame_alloc();
+    if (!f) return nullptr;
+    f->format = vframe_->format;
+    f->width = vframe_->width;
+    f->height = vframe_->height;
+    f->colorspace = vframe_->colorspace;
+    f->color_range = vframe_->color_range;
+    f->color_primaries = vframe_->color_primaries;
+    f->color_trc = vframe_->color_trc;
+    if (av_frame_get_buffer(f, 0) < 0 || !convertInto(img, scaler, threads, f)) av_frame_free(&f);
+    return f;
+}
+
+bool MediaWriter::writeVideoFrame(AVFrame* f) {
+    if (failed_ || !venc_ || !f) {
+        av_frame_free(&f);
+        return !(failed_ = true);
+    }
+    f->pts = videoFrames_++;
+    f->duration = 1;
+    const bool ok = encodeVideo(f);
+    av_frame_free(&f);
+    if (!ok) return !(failed_ = true);
     return true;
 }
 
@@ -452,14 +485,23 @@ bool MediaWriter::finish(std::string* error) {
 
 namespace {
 
-// Renders the export frames in order on a worker thread, at most kDepth frames ahead of
-// the encoder (pipelining: rendering frame n+1 overlaps converting/encoding frame n).
-// The frames are exactly those a serial loop would render (same renderer, same order).
+// Renders the export frames on several worker threads, each with its own FrameRenderer
+// (own decoders) and colour converter: worker k renders frames k, k+K, k+2K..., converts them
+// to the encoder's pixel format, and the encoder takes them back in order, at most kDepth
+// frames per worker ahead of it. Decoding is duplicated (each worker's decoder still reads
+// every frame), which is cheap with hardware decoding, while the costly per-frame work (GPU
+// download, colour conversion, HDR tone mapping, effects, compositing, conversion to the
+// encoder format) runs in parallel; the encoder thread only encodes. Every frame is exactly
+// what a serial loop renders (FrameRenderer output does not depend on which renderer or
+// decode order produced it).
 class RenderAhead {
 public:
-    RenderAhead(const Project& project, const Sequence& seq, Ticks start, FrameRate rate, int w, int h, int64_t total)
-        : project_(project), seq_(seq), start_(start), rate_(rate), w_(w), h_(h), total_(total) {
-        worker_ = std::thread([this] { run(); });
+    RenderAhead(const Project& project, const Sequence& seq, Ticks start, FrameRate rate, int w, int h, int64_t total,
+                int workers, const MediaWriter& writer)
+        : project_(project), seq_(seq), start_(start), rate_(rate), w_(w), h_(h), total_(total), writer_(writer) {
+        const int k = int(std::clamp<int64_t>(workers, 1, std::max<int64_t>(1, total)));
+        running_ = k;
+        for (int i = 0; i < k; ++i) workers_.emplace_back([this, i, k] { run(i, k); });
     }
     ~RenderAhead() {
         {
@@ -467,51 +509,65 @@ public:
             stop_ = true;
         }
         cv_.notify_all();
-        worker_.join();
+        for (auto& t : workers_) t.join();
+        for (auto& [n, f] : ready_) av_frame_free(&f);
     }
     RenderAhead(const RenderAhead&) = delete;
     RenderAhead& operator=(const RenderAhead&) = delete;
 
-    // The next frame (null if it could not be rendered). Rethrows a worker exception.
-    ImagePtr next() {
+    // The next encoder-ready frame, owned by the caller (null if it could not be rendered or
+    // converted). Rethrows a worker exception.
+    AVFrame* next() {
         std::unique_lock l(m_);
-        cv_.wait(l, [&] { return !queue_.empty() || finished_; });
-        if (queue_.empty()) {
-            if (error_) std::rethrow_exception(error_);
-            return nullptr;
-        }
-        ImagePtr img = std::move(queue_.front());
-        queue_.pop_front();
+        cv_.wait(l, [&] { return error_ || ready_.count(next_) || running_ == 0; });
+        if (error_) std::rethrow_exception(error_);
+        auto it = ready_.find(next_);
+        if (it == ready_.end()) return nullptr;
+        AVFrame* frame = it->second;
+        ready_.erase(it);
+        ++next_;
         l.unlock();
         cv_.notify_all();
-        return img;
+        return frame;
+    }
+
+    static int defaultWorkers() {
+        if (const char* env = std::getenv("VELA_EXPORT_WORKERS")) return std::max(1, std::atoi(env));
+        // Two workers: measured on a 6-core PC (Windows, hardware decoding) the same CPU time and
+        // ~20 % less wall time than one; three gained nothing (the conversions inside each
+        // worker are threaded too, and software decoding is duplicated per worker).
+        return std::thread::hardware_concurrency() >= 4 ? 2 : 1;
     }
 
 private:
-    static constexpr size_t kDepth = 3;
-    void run() {
+    static constexpr int64_t kDepth = 2;
+    void run(int first, int step) {
         try {
             FrameRenderer renderer;
-            for (int64_t n = 0; n < total_; ++n) {
+            detail::Scaler scaler;
+            const int threads = std::max(1, detail::defaultConversionThreads() / step);
+            for (int64_t n = first; n < total_; n += step) {
                 {
                     std::unique_lock l(m_);
-                    cv_.wait(l, [&] { return stop_ || queue_.size() < kDepth; });
-                    if (stop_) break;
+                    cv_.wait(l, [&] { return stop_ || error_ || n < next_ + kDepth * step; });
+                    if (stop_ || error_) break;
                 }
                 ImagePtr img = renderer.render(project_, seq_, start_ + rate_.frameToTicks(n), w_, h_);
+                AVFrame* frame = img ? writer_.convertVideo(*img, scaler, threads) : nullptr;
+                img.reset();  // back to the renderer's pool
                 {
                     std::lock_guard l(m_);
-                    queue_.push_back(std::move(img));
+                    ready_[n] = frame;
                 }
                 cv_.notify_all();
             }
         } catch (...) {
             std::lock_guard l(m_);
-            error_ = std::current_exception();
+            if (!error_) error_ = std::current_exception();
         }
         {
             std::lock_guard l(m_);
-            finished_ = true;
+            --running_;
         }
         cv_.notify_all();
     }
@@ -524,10 +580,13 @@ private:
     const int64_t total_;
     std::mutex m_;
     std::condition_variable cv_;
-    std::deque<ImagePtr> queue_;
-    bool stop_ = false, finished_ = false;
+    const MediaWriter& writer_;
+    std::map<int64_t, AVFrame*> ready_;
+    int64_t next_ = 0;
+    int running_ = 0;
+    bool stop_ = false;
     std::exception_ptr error_;
-    std::thread worker_;
+    std::vector<std::thread> workers_;
 };
 
 }  // namespace
@@ -572,15 +631,14 @@ ExportResult exportSequence(const Project& project, const Sequence& seq, const E
             r.error = err;
         } else {
             r.encoder = w.videoEncoderName();
-            RenderAhead frames(project, seq, range.start, p.frameRate, p.width, p.height, totalFrames);
+            RenderAhead frames(project, seq, range.start, p.frameRate, p.width, p.height, totalFrames, RenderAhead::defaultWorkers(), w);
             AudioMixer mixer(p.sampleRate, p.channels);
             const int64_t audioStart = ticksToSamples(range.start, p.sampleRate);
             int64_t audioPos = 0;  // samples written, relative to range start
             std::vector<float> abuf;
             bool ok = true;
             for (int64_t n = 0; n < totalFrames && ok; ++n) {
-                ImagePtr img = frames.next();
-                ok = img && w.writeVideo(*img);
+                ok = w.writeVideoFrame(frames.next());  // null (render/convert failure) fails the export
                 if (ok && p.audioCodec != AudioCodec::None) {
                     int64_t audioEnd = ticksToSamples(p.frameRate.frameToTicks(n + 1), p.sampleRate);
                     int count = int(audioEnd - audioPos);
