@@ -4,11 +4,11 @@
 - **Status:** Development Complete + macOS Build Complete (FINAL_REPORT.md). Phases 0–3 implemented and
   tested; performance phase, post-optimization re-verification and packaging done. Not Runtime Verified
   (no real Mac). Signing/notarization not applicable (personal use).
-- **0.1.3 (in progress, 2026-12-07):** View > Language (ko/en/ja), HDR tone mapping (B-039/B-040), lag-free
-  playback after import (B-041), 60p clock fix (B-042), adaptive playback resolution, FCP-style layout,
-  iMovie-style colour adjustment bar.
-  Local: ctest 291/291 (4 opt-in skips), smoke passes. Next: push, CI, tag v0.1.3; real-Mac check of HDR
-  phone video, 4K60 playback, the Korean/Japanese UI and the new layout.
+- **Release v0.1.3 (latest, 2026-12-08):** tag v0.1.3 from 7f7add5, CI run 47916272404 green on Windows x64 and
+  macOS arm64; assets Chan-arm64.dmg (installer) + Chan-0.1.3-arm64-unsigned.dmg. Contents: View > Language (ko/en/ja),
+  HDR tone mapping, lag-free playback after import, FCP-style layout and clips, colour bar, faster export, FCP editing
+  tools (T2-FCPTOOLS). Local: ctest 302/302 three runs, smoke passes, soak no growth.
+  Next: real-Mac check (HDR iPhone footage colour, 4K60 playback/export speed, Korean UI, new tools).
 - **Release v0.1.2:** app renamed to **Chan** with a photo icon (user-approved, public repo);
   CI run 47805962006 green on both platforms; installer downloads Chan-arm64.dmg and removes an old Vela.app.
 - **Last good build:** commit c48d25b, CI run 47798907615, green on Windows x64 and macOS arm64 (286 tests
