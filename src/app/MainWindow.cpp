@@ -15,6 +15,7 @@
 #include "MediaCache.h"
 #include "ModelManager.h"
 #include "Playback.h"
+#include "ScrubBar.h"
 #include "ProxyManager.h"
 #include "RenderQueue.h"
 #include "RenderQueuePanel.h"
@@ -162,6 +163,7 @@ MainWindow::MainWindow() {
         if (!sourceAsset_) inspector_->setPlayhead(t);  // source mode: t is source time
         updateTimecode(t);
         updateAngleViewer();
+        updateTransformBox();
     });
     connect(doc_, &Document::changed, this, &MainWindow::updateAngleViewer);
     connect(doc_, &Document::selectionChanged, this, &MainWindow::updateAngleViewer);
@@ -257,6 +259,43 @@ void MainWindow::buildUi() {
     colorBtn_->setToolTip(tr("Color adjustments: brightness, contrast, saturation and temperature (Ctrl+6)"));
     connect(colorBtn_, &QToolButton::toggled, this, &MainWindow::setColorBarVisible);
     viewerHeader.layout->addWidget(colorBtn_);  // right side, before the preview options
+    transformBtn_ = new QToolButton;
+    transformBtn_->setObjectName("transformButton");
+    transformBtn_->setIcon(icons::icon(icons::Id::Transform));
+    transformBtn_->setIconSize(QSize(16, 16));
+    transformBtn_->setAutoRaise(true);
+    transformBtn_->setCheckable(true);
+    transformBtn_->setToolTip(tr("Transform: drag the selected clip in the viewer to move it, drag a corner to scale (Shift+T)"));
+    viewerHeader.layout->addWidget(transformBtn_);
+    connect(transformBtn_, &QToolButton::toggled, this, [this](bool on) {
+        if (transformAct_ && transformAct_->isChecked() != on) transformAct_->setChecked(on);
+        updateTransformBox();
+    });
+    // On-screen transform: the drag is one gesture (one undo step), applied live.
+    connect(viewer_, &ViewerWidget::transformStarted, this, [this] {
+        transformClip_ = 0;
+        for (const auto& pc : layoutSequence(doc_->sequence()))
+            if (doc_->selection().count(pc.clip->id) && doc_->selection().size() == 1) {
+                transformClip_ = pc.clip->id;
+                transformStart_ = pc.clip->settings;
+            }
+        if (transformClip_) doc_->beginGesture();
+    });
+    connect(viewer_, &ViewerWidget::transformChanged, this, [this](QPointF offset, double factor) {
+        if (!transformClip_ || !doc_->inGesture()) return;
+        const ObjectId id = transformClip_;
+        ClipSettings st = transformStart_;
+        st.positionX = transformStart_.positionX + offset.x();
+        st.positionY = transformStart_.positionY - offset.y();  // +y is up in the model
+        st.scale = std::clamp(transformStart_.scale * factor, 0.01, 16.0);
+        doc_->previewGesture([&](Timeline& t) { return t.setClipSettings(id, st); });
+    });
+    connect(viewer_, &ViewerWidget::transformFinished, this, [this] {
+        if (doc_->inGesture()) doc_->commitGesture(tr("Transform"));
+        transformClip_ = 0;
+    });
+    connect(doc_, &Document::changed, this, &MainWindow::updateTransformBox);
+    connect(doc_, &Document::selectionChanged, this, &MainWindow::updateTransformBox);
     {
         // Viewer with the stereo level meter on its right.
         auto* row = new QHBoxLayout;
@@ -314,6 +353,14 @@ void MainWindow::buildUi() {
     }));
     tl->addStretch(1);
     tl->addWidget(durationLabel_);
+    scrubBar_ = new ScrubBar;
+    connect(scrubBar_, &ScrubBar::seekRequested, this, [this](qint64 t) {
+        playback_->seek(doc_->sequence().format.frameRate.floorToFrame(Ticks(t)));
+    });
+    vl->addWidget(scrubBar_);
+    // In/Out marks (timeline range, source marks) show on the scrub bar as they change.
+    connect(doc_, &Document::rangeChanged, this, [this] { updateTimecode(playback_->position()); });
+    connect(doc_, &Document::assetsChanged, this, [this] { updateTimecode(playback_->position()); });
     vl->addWidget(transport);
 
     // Left: media browser and effects browser as tabs. Centre: optional scopes + viewer.
@@ -639,6 +686,8 @@ void MainWindow::buildActions() {
         }
     }
     view->addSeparator();
+    transformAct_ = add(view, tr("Transform"), QKeySequence("Shift+T"), [this] { transformBtn_->setChecked(transformAct_->isChecked()); });
+    transformAct_->setCheckable(true);
     colorBarAct_ = add(view, tr("Color Adjustments"), QKeySequence("Ctrl+6"), [this] { setColorBarVisible(colorBarAct_->isChecked()); });
     colorBarAct_->setCheckable(true);
     colorBarAct_->setChecked(colorBar_->isVisibleTo(colorBar_->parentWidget()));
@@ -833,6 +882,17 @@ void MainWindow::buildActions() {
         playback_->seek(t);
     });
     connect(timeline_, &TimelineWidget::contextMenuRequested, this, &MainWindow::showTimelineMenu);
+    // Drag an effect onto a clip (or a transition onto a clip: the edit after it; a title
+    // anywhere: connected at the drop point), like Final Cut Pro.
+    connect(timeline_, &TimelineWidget::effectDropped, this, [this](const QString& item, qint64 clipId, qint64 t) {
+        const int colon = item.indexOf(':');
+        if (colon < 0) return;
+        const auto page = EffectsBrowser::Page(item.left(colon).toInt());
+        if (page == EffectsBrowser::TitlesPage) playback_->seek(Ticks(t));
+        else if (clipId) doc_->setSelection({ObjectId(clipId)});
+        else return;
+        if (effects_->selectItem(page, item.mid(colon + 1))) effects_->applyCurrent();
+    });
     connect(timeline_, &TimelineWidget::compoundOpenRequested, this, [this](qint64 id) {
         if (!doc_->openCompound(ObjectId(id))) statusBar()->showMessage(tr("Not a compound clip"), 3000);
     });
@@ -920,6 +980,40 @@ void MainWindow::setColorBarVisible(bool on) {
     if (colorBarAct_) colorBarAct_->setChecked(on);
 }
 
+void MainWindow::updateTransformBox() {
+    if (!viewer_ || !transformBtn_) return;
+    QRectF box;
+    double rotation = 0;
+    // The selected clip under the playhead, when its transform is not keyframed (keyframed
+    // values are edited in the Inspector) and it has a picture.
+    if (transformBtn_->isChecked() && !sourceAsset_ && doc_->selection().size() == 1) {
+        const auto& seq = doc_->sequence();
+        const Ticks t = playback_->position();
+        for (const auto& pc : layoutSequence(seq)) {
+            const Clip& c = *pc.clip;
+            if (!doc_->selection().count(c.id) || !pc.range.contains(t) || c.isGap() || c.isStoryline()) continue;
+            const auto& k = c.settings.keyframes;
+            if (k.count(prop::kScale) || k.count(prop::kPositionX) || k.count(prop::kPositionY) || k.count(prop::kRotation)) break;
+            double fw = 1, fh = 1;  // the picture's size before scaling, in frame units
+            if (c.kind == ClipKind::Media) {
+                const Asset* a = doc_->project().findAsset(c.assetId);
+                if (!a || !a->info.hasVideo || a->info.width <= 0 || a->info.height <= 0) break;
+                double w = a->info.width * a->info.sampleAspect.toDouble(), h = a->info.height;
+                if (a->info.rotation == 90 || a->info.rotation == 270) std::swap(w, h);
+                const double fit = std::min(seq.format.width / w, seq.format.height / h);
+                fw = w * fit / seq.format.width;
+                fh = h * fit / seq.format.height;
+            }
+            const ClipSettings& st = c.settings;
+            const double cx = 0.5 + st.positionX, cy = 0.5 - st.positionY;
+            box = QRectF(cx - fw * st.scale / 2, cy - fh * st.scale / 2, fw * st.scale, fh * st.scale);
+            rotation = st.rotationDeg;
+            break;
+        }
+    }
+    viewer_->setTransformBox(box, rotation);
+}
+
 void MainWindow::updateViewerTitle() {
     if (!viewerTitle_) return;
     const Asset* a = sourceAsset_ ? doc_->project().findAsset(sourceAsset_) : nullptr;
@@ -940,6 +1034,18 @@ void MainWindow::updateTimecode(Ticks t) {
     timecode_->setText(QString::fromStdString(formatTimecode(t, seq.format.frameRate)));
     const QString total = QString::fromStdString(formatTimecode(sequenceDuration(seq), seq.format.frameRate));
     durationLabel_->setText(" / " + total);
+    if (scrubBar_) {
+        // The scrub bar spans what the viewer shows: the source clip, or the timeline.
+        const Asset* src = sourceAsset_ ? doc_->project().findAsset(sourceAsset_) : nullptr;
+        if (src) {
+            scrubBar_->setDuration(src->info.isStill ? 5 * kTicksPerSecond : src->info.duration);
+            scrubBar_->setRange(src->marked);
+        } else {
+            scrubBar_->setDuration(sequenceDuration(seq));
+            scrubBar_->setRange(doc_->timelineRange());
+        }
+        scrubBar_->setPosition(t);
+    }
     if (timelineInfo_) {
         const QString info = QString::fromStdString(seq.name) + QStringLiteral("   ") + total;
         if (timelineInfo_->text() != info) timelineInfo_->setText(info);

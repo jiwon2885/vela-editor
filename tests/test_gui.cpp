@@ -25,6 +25,7 @@
 #include "Shortcuts.h"
 #include "StabilizeJob.h"
 #include "TitleRenderer.h"
+#include "ViewerWidget.h"
 
 #include "vela/core/ProjectIO.h"
 #include "vela/media/AudioEffects.h"
@@ -59,6 +60,9 @@
 #include <QToolButton>
 #include <QListWidget>
 #include <QMenu>
+#include <QDropEvent>
+#include <QTreeWidgetItemIterator>
+#include <QTreeWidget>
 #include <QContextMenuEvent>
 #include <QMenuBar>
 #include <QMimeData>
@@ -3203,6 +3207,109 @@ TEST_CASE("GUI: export presets keep a vertical sequence vertical; a range select
     REQUIRE(range);
     range->setCurrentIndex(0);
     CHECK(dlg.settings().range.duration == 0);  // entire timeline
+}
+
+TEST_CASE("GUI: effects search filters the list; an effect dropped on a clip is applied to it") {
+    Gui g;
+    g.w.importPaths({makeMedia("gui-a.mp4", 1), makeMedia("gui-b.mp4", 2)});
+    selectAsset(g.w, 0);
+    action(g.w, "Append to Storyline")->trigger();
+    selectAsset(g.w, 1);
+    action(g.w, "Append to Storyline")->trigger();
+    action(g.w, "Zoom to Fit")->trigger();
+    QApplication::processEvents();
+    auto* search = g.w.findChild<QLineEdit*>("effectsSearch");
+    auto* list = g.w.findChild<QTreeWidget*>("effectsList");
+    REQUIRE(search);
+    REQUIRE(list);
+    auto visibleNames = [&] {
+        QStringList names;
+        for (QTreeWidgetItemIterator it(list); *it; ++it)
+            if (!(*it)->isHidden() && (*it)->childCount() == 0 && (!(*it)->parent() || !(*it)->parent()->isHidden()))
+                names << (*it)->data(0, Qt::UserRole + 1).toString();
+        return names;
+    };
+    search->setText("blur");
+    CHECK(visibleNames().contains("blur"));
+    CHECK_FALSE(visibleNames().contains("crop"));
+    search->clear();
+    CHECK(visibleNames().contains("crop"));
+    // Drop "Gaussian Blur" on the second clip.
+    const ObjectId b = g.seq().primary[1].id;
+    const QPointF at = g.timeline->clipRectFor(b).center();
+    auto* mime = new QMimeData;
+    mime->setData(kEffectMime, QByteArray("0:blur"));
+    QDropEvent drop(at, Qt::CopyAction, mime, Qt::LeftButton, Qt::NoModifier);
+    // Straight to the widget: QApplication filters synthetic drops without a real drag.
+    static_cast<QObject*>(g.timeline)->event(&drop);
+    CHECK(g.doc->selection() == std::set<ObjectId>{b});
+    REQUIRE(g.seq().primary[1].effects.size() == 1);
+    CHECK(g.seq().primary[1].effects[0].type == "blur");
+    CHECK(g.seq().primary[0].effects.empty());
+    delete mime;
+}
+
+TEST_CASE("GUI: dragging an Inspector label scrubs its value as one undo step") {
+    Gui g;
+    g.w.importPaths({makeMedia("gui-a.mp4", 1)});
+    selectAsset(g.w, 0);
+    action(g.w, "Append to Storyline")->trigger();
+    g.doc->setSelection({g.seq().primary[0].id});
+    QApplication::processEvents();
+    QLabel* label = nullptr;
+    for (QLabel* l : g.w.findChild<Inspector*>()->findChildren<QLabel*>())
+        if (l->text() == "Scale" && l->cursor().shape() == Qt::SizeHorCursor) label = l;
+    REQUIRE(label);
+    const int undoBefore = int(g.doc->canUndo());
+    QTest::mousePress(label, Qt::LeftButton, {}, QPoint(5, 5));
+    for (int i = 1; i <= 10; ++i) QTest::mouseMove(label, QPoint(5 + i * 4, 5));  // +40 px: +20 steps of 5 %
+    QTest::mouseRelease(label, Qt::LeftButton, {}, QPoint(45, 5));
+    CHECK(g.seq().primary[0].settings.scale == Catch::Approx(2.0));
+    CHECK(g.doc->undoLabel() == "Adjust Scale");
+    action(g.w, "Undo")->trigger();  // the whole drag at once
+    CHECK(g.seq().primary[0].settings.scale == Catch::Approx(1.0));
+    CHECK(int(g.doc->canUndo()) == undoBefore);
+}
+
+TEST_CASE("GUI: on-screen transform moves and scales the selected clip in the viewer") {
+    Gui g;
+    g.w.importPaths({makeMedia("gui-a.mp4", 1)});
+    selectAsset(g.w, 0);
+    action(g.w, "Append to Storyline")->trigger();
+    const ObjectId id = g.seq().primary[0].id;
+    g.doc->setSelection({id});
+    g.play->seek(g.rate().frameToTicks(10));
+    auto* viewer = g.w.findChild<ViewerWidget*>();
+    auto* button = g.w.findChild<QToolButton*>("transformButton");
+    REQUIRE(viewer);
+    REQUIRE(button);
+    CHECK(viewer->transformBox().isEmpty());  // off by default
+    button->setChecked(true);
+    QApplication::processEvents();
+    const QRectF box = viewer->transformBox();
+    REQUIRE_FALSE(box.isEmpty());
+    CHECK(box.center().x() == Catch::Approx(0.5));  // centred, the media fills the frame (same 16:9)
+    CHECK(box.width() == Catch::Approx(1.0).margin(0.01));
+    const QRect img = viewer->imageRect();
+    // Drag the picture right by a tenth of the frame: one undo step.
+    const QPoint c = img.center();
+    QTest::mousePress(viewer, Qt::LeftButton, {}, c);
+    for (int i = 1; i <= 5; ++i) QTest::mouseMove(viewer, c + QPoint(img.width() / 10 * i / 5, 0));
+    QTest::mouseRelease(viewer, Qt::LeftButton, {}, c + QPoint(img.width() / 10, 0));
+    CHECK(g.seq().primary[0].settings.positionX == Catch::Approx(0.1).margin(0.01));
+    CHECK(g.doc->undoLabel() == "Transform");
+    // Drag a corner halfway towards the centre: half the size.
+    const QPoint corner = img.topLeft() + QPoint(img.width() / 10, 0);  // the box moved right
+    const QPoint mid = (corner + viewer->rect().center() + QPoint(img.width() / 10, 0)) / 2;
+    QTest::mousePress(viewer, Qt::LeftButton, {}, corner);
+    for (int i = 1; i <= 5; ++i) QTest::mouseMove(viewer, corner + (mid - corner) * i / 5);
+    QTest::mouseRelease(viewer, Qt::LeftButton, {}, mid);
+    CHECK(g.seq().primary[0].settings.scale == Catch::Approx(0.5).margin(0.05));
+    action(g.w, "Undo")->trigger();
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].settings.scale == Catch::Approx(1.0));
+    CHECK(g.seq().primary[0].settings.positionX == Catch::Approx(0.0));
+    button->setChecked(false);
 }
 
 TEST_CASE("GUI: Korean and Japanese interfaces load; shortcut ids stay English") {

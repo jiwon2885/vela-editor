@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+class QLineEdit;
 class QPushButton;
 class QTabWidget;
 class QTreeWidget;
@@ -47,6 +48,9 @@ std::vector<ObjectId> effectTargets(const Document& doc);
 // Selected clips audio effects apply to (media clips whose asset has audio).
 std::vector<ObjectId> audioEffectTargets(const Document& doc);
 
+// Drag-and-drop format of effects browser items: "<Page>:<item id>" (UTF-8).
+inline constexpr const char* kEffectMime = "application/x-chan-effect";
+
 class EffectsBrowser : public QWidget {
     Q_OBJECT
 public:
@@ -69,6 +73,7 @@ signals:
 
 private:
     void updateApply();
+    void applyFilter();  // search field: hide items whose name (or category) does not match
     bool applyEffect(const std::string& type);
     bool applyAudioEffect(const std::string& type);
     bool applyTransitionType(const std::string& type);
@@ -81,6 +86,7 @@ private:
     Document* doc_;
     std::function<Ticks()> playhead_;
     QTabWidget* tabs_;
+    QLineEdit* search_;
     QTreeWidget* effects_;
     QTreeWidget* transitions_;
     QTreeWidget* titles_;

@@ -18,6 +18,7 @@ class QMenu;
 namespace vela {
 
 class ColorBar;
+class ScrubBar;
 class PlaybackEngine;
 class ViewerWidget;
 class TimelineWidget;
@@ -104,6 +105,7 @@ private:
     void updateTitle();
     void updateViewerTitle();  // viewer title bar: sequence, or the source clip shown
     void setColorBarVisible(bool on);  // View > Color Adjustments
+    void updateTransformBox();         // on-screen transform box for the selected clip (View > Transform)
     bool copySelection();                // Edit > Copy (in-app clipboard of this project)
     void paste(bool connected);          // Edit > Paste / Paste as Connected Clip
     void toggleClipsEnabled();           // Clip > Enable/Disable Clip (V)
@@ -189,6 +191,10 @@ private:
     ColorBar* colorBar_ = nullptr;
     QToolButton* colorBtn_ = nullptr;
     QAction* colorBarAct_ = nullptr;
+    QToolButton* transformBtn_ = nullptr;
+    QAction* transformAct_ = nullptr;
+    ObjectId transformClip_ = 0;       // clip being transformed in the viewer
+    ClipSettings transformStart_;      // its settings when the drag started
     AiPanel* ai_ = nullptr;
     ModelManager* models_ = nullptr;
     QTabWidget* leftTabs_ = nullptr;
@@ -232,6 +238,7 @@ private:
     QSplitter* vsplit_ = nullptr;
     QSplitter* hsplit_ = nullptr;
     QLabel* timecode_ = nullptr;
+    ScrubBar* scrubBar_ = nullptr;  // under the viewer
     QLabel* viewerTitle_ = nullptr;
     QLabel* durationLabel_ = nullptr;
     QToolButton* playBtn_ = nullptr;

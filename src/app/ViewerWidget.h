@@ -25,14 +25,38 @@ public:
     PaintStats paintStats() const { return stats_; }
     void resetPaintStats() { stats_ = {}; }
 
+    // On-screen transform controls (Final Cut Pro's Transform, Shift+T): a box around the
+    // selected clip's picture in frame units (0..1, origin top-left, +y down), rotated by
+    // `rotationDeg` about its centre; drag inside to move it, drag a corner to scale it.
+    // Hidden when `box` is empty.
+    void setTransformBox(const QRectF& box, double rotationDeg);
+    QRectF transformBox() const { return box_; }
+
 signals:
     void resized(QSize devicePixels);
+    // Drag of the transform box: started, moved (offset of the box centre in frame units, +y
+    // down, and the scale factor relative to the start), finished.
+    void transformStarted();
+    void transformChanged(QPointF offset, double scaleFactor);
+    void transformFinished();
 
 protected:
     void paintEvent(QPaintEvent*) override;
     void resizeEvent(QResizeEvent*) override;
+    void mousePressEvent(QMouseEvent*) override;
+    void mouseMoveEvent(QMouseEvent*) override;
+    void mouseReleaseEvent(QMouseEvent*) override;
 
 private:
+    QPointF toWidget(QPointF frame) const;  // frame units -> widget pixels
+    QPointF toFrame(QPointF widget) const;
+    QPolygonF boxPolygon() const;           // the box's corners in widget pixels
+    QRectF box_;
+    double boxRotation_ = 0;
+    enum class BoxDrag { None, Move, Scale } boxDrag_ = BoxDrag::None;
+    QPointF pressFrame_;
+    double pressDistance_ = 1;
+
     QImage frame_;
     int aspectW_ = 16, aspectH_ = 9;
     QString overlay_;

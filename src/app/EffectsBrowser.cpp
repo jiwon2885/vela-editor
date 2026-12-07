@@ -12,6 +12,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMimeData>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QTabWidget>
@@ -186,13 +187,35 @@ constexpr int kIdRole = Qt::UserRole + 1;
 const QString kAudioPrefix = QStringLiteral("audio:");  // ids of audio effect items
 const QString kPresetPrefix = QStringLiteral("preset:");  // ids of user effect presets
 
-QTreeWidget* makeTree(const QString& name) {
-    auto* t = new QTreeWidget;
+// Effect / transition / title lists that can be dragged onto timeline clips (kEffectMime:
+// "<page>:<item id>", see TimelineWidget::dropEvent).
+class EffectTree : public QTreeWidget {
+public:
+    explicit EffectTree(int page) : page_(page) {}
+
+protected:
+    QStringList mimeTypes() const override { return {QString::fromLatin1(kEffectMime)}; }
+    QMimeData* mimeData(const QList<QTreeWidgetItem*>& items) const override {
+        if (items.isEmpty() || !items.first()->data(0, kIdRole).isValid()) return nullptr;
+        auto* m = new QMimeData;
+        m->setData(QString::fromLatin1(kEffectMime), (QString::number(page_) + ':' + items.first()->data(0, kIdRole).toString()).toUtf8());
+        return m;
+    }
+    Qt::DropActions supportedDropActions() const override { return Qt::CopyAction; }
+
+private:
+    int page_;
+};
+
+QTreeWidget* makeTree(const QString& name, int page) {
+    auto* t = new EffectTree(page);
     t->setObjectName(name);
     t->setHeaderHidden(true);
     t->setColumnCount(1);
     t->setRootIsDecorated(false);
     t->setSelectionMode(QAbstractItemView::SingleSelection);
+    t->setDragEnabled(true);
+    t->setDragDropMode(QAbstractItemView::DragOnly);
     return t;
 }
 }  // namespace
@@ -205,8 +228,17 @@ EffectsBrowser::EffectsBrowser(Document* doc, std::function<Ticks()> playhead, Q
     lay->setSpacing(4);
     tabs_ = new QTabWidget;
     tabs_->setDocumentMode(true);
+    // Search across the current page (names and categories), like Final Cut Pro's browser.
+    search_ = new QLineEdit;
+    search_->setObjectName("effectsSearch");
+    search_->setPlaceholderText(tr("Search effects"));
+    search_->setClearButtonEnabled(true);
+    auto* searchRow = new QHBoxLayout;
+    searchRow->setContentsMargins(6, 6, 6, 0);
+    searchRow->addWidget(search_);
+    lay->addLayout(searchRow);
 
-    effects_ = makeTree("effectsList");
+    effects_ = makeTree("effectsList", EffectsPage);
     effects_->setRootIsDecorated(true);
     std::map<std::string, QTreeWidgetItem*> categories;
     for (const auto& spec : videoEffects()) {
@@ -261,7 +293,7 @@ EffectsBrowser::EffectsBrowser(Document* doc, std::function<Ticks()> playhead, Q
     });
     tabs_->addTab(effects_, tr("Effects"));
 
-    transitions_ = makeTree("transitionsList");
+    transitions_ = makeTree("transitionsList", TransitionsPage);
     for (const auto& [type, name] : transitionTypes()) {
         auto* it = new QTreeWidgetItem(transitions_, {name});
         it->setData(0, kIdRole, QString::fromStdString(type));
@@ -269,7 +301,7 @@ EffectsBrowser::EffectsBrowser(Document* doc, std::function<Ticks()> playhead, Q
     }
     tabs_->addTab(transitions_, tr("Transitions"));
 
-    titles_ = makeTree("titlesList");
+    titles_ = makeTree("titlesList", TitlesPage);
     for (size_t i = 0; i < titlePresets().size(); ++i) {
         auto* it = new QTreeWidgetItem(titles_, {titlePresets()[i].first});
         it->setData(0, kIdRole, QString::number(i));
@@ -307,9 +339,33 @@ EffectsBrowser::EffectsBrowser(Document* doc, std::function<Ticks()> playhead, Q
         connect(t, &QTreeWidget::currentItemChanged, this, &EffectsBrowser::updateApply);
     }
     connect(tabs_, &QTabWidget::currentChanged, this, &EffectsBrowser::updateApply);
+    connect(search_, &QLineEdit::textChanged, this, &EffectsBrowser::applyFilter);
+    connect(tabs_, &QTabWidget::currentChanged, this, &EffectsBrowser::applyFilter);
     connect(doc_, &Document::selectionChanged, this, &EffectsBrowser::updateApply);
     connect(doc_, &Document::changed, this, &EffectsBrowser::updateApply);
     updateApply();
+}
+
+void EffectsBrowser::applyFilter() {
+    const QString q = search_->text().trimmed();
+    for (QTreeWidget* t : {effects_, transitions_, titles_}) {
+        for (int i = 0; i < t->topLevelItemCount(); ++i) {
+            QTreeWidgetItem* top = t->topLevelItem(i);
+            const bool topMatches = q.isEmpty() || top->text(0).contains(q, Qt::CaseInsensitive);
+            if (top->childCount() == 0) {  // a plain item (transitions, titles)
+                top->setHidden(!topMatches);
+                continue;
+            }
+            int visible = 0;
+            for (int c = 0; c < top->childCount(); ++c) {
+                QTreeWidgetItem* it = top->child(c);
+                const bool show = topMatches || it->text(0).contains(q, Qt::CaseInsensitive);
+                it->setHidden(!show);
+                visible += show ? 1 : 0;
+            }
+            top->setHidden(visible == 0 && !q.isEmpty());
+        }
+    }
 }
 
 QTreeWidget* EffectsBrowser::currentTree() const {

@@ -81,6 +81,8 @@ signals:
     void compoundOpenRequested(qint64 clipId);
     void zoomChanged(double pixelsPerSecond);  // final value of every zoom change
     void contextMenuRequested(const QPoint& globalPos, bool onClip);  // right-click (clip selected first)
+    // An effects browser item ("<page>:<id>") dropped on clip `clipId` (0: none) at time `t`.
+    void effectDropped(const QString& item, qint64 clipId, qint64 t);
 
 protected:
     bool event(QEvent*) override;  // native gestures: trackpad pinch zoom (macOS)

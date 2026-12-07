@@ -1663,6 +1663,10 @@ Click to reset the clip indicators.</source>
     <context>
         <name>vela::EffectsBrowser</name>
         <message>
+            <source>Search effects</source>
+            <translation>효과 검색</translation>
+        </message>
+        <message>
             <source>%1 — choose a .cube file in the Inspector after applying</source>
             <translation>%1 — 적용한 후 인스펙터에서 .cube 파일을 선택하십시오</translation>
         </message>
@@ -1932,6 +1936,14 @@ Click to reset the clip indicators.</source>
     </context>
     <context>
         <name>vela::Inspector</name>
+        <message>
+            <source>Drag left or right to change the value (Shift: faster, Alt: finer)</source>
+            <translation>왼쪽이나 오른쪽으로 드래그하여 값을 변경합니다(Shift: 빠르게, Alt: 세밀하게)</translation>
+        </message>
+        <message>
+            <source>Adjust %1</source>
+            <translation>%1 조절</translation>
+        </message>
         <message>
             <source>Inspector</source>
             <translation>인스펙터</translation>
@@ -2524,6 +2536,14 @@ Click to reset the clip indicators.</source>
         <message>
             <source>Color adjustments: brightness, contrast, saturation and temperature (Ctrl+6)</source>
             <translation>색상 보정: 밝기, 대비, 채도, 색온도(Ctrl+6)</translation>
+        </message>
+        <message>
+            <source>Transform: drag the selected clip in the viewer to move it, drag a corner to scale (Shift+T)</source>
+            <translation>변형: 뷰어에서 선택한 클립을 드래그하여 이동하고, 모서리를 드래그하여 크기를 조절합니다(Shift+T)</translation>
+        </message>
+        <message>
+            <source>Transform</source>
+            <translation>변형</translation>
         </message>
         <message>
             <source>Full quality</source>
@@ -4002,6 +4022,13 @@ OFFLINE: file not found</source>
         <message>
             <source>No picture</source>
             <translation>영상 없음</translation>
+        </message>
+    </context>
+    <context>
+        <name>vela::ScrubBar</name>
+        <message>
+            <source>Drag to move the playhead</source>
+            <translation>드래그하여 재생헤드 이동</translation>
         </message>
     </context>
     <context>

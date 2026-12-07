@@ -117,6 +117,10 @@ void draw(QPainter& p, Id id, const QColor& fg) {
             p.drawEllipse(QRectF(7.5, 13, 3.4, 3.4));
             break;
         }
+        case Id::Transform:  // a box with corner handles
+            p.drawRect(QRectF(6, 6, 12, 12));
+            for (QPointF c : {QPointF(6, 6), QPointF(18, 6), QPointF(18, 18), QPointF(6, 18)}) p.fillRect(QRectF(c.x() - 2, c.y() - 2, 4, 4), fg);
+            break;
         case Id::ZoomFit:
             p.drawPolyline(QPolygonF({QPointF(5, 9), QPointF(5, 5), QPointF(9, 5)}));
             p.drawPolyline(QPolygonF({QPointF(15, 5), QPointF(19, 5), QPointF(19, 9)}));

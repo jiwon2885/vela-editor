@@ -1,5 +1,6 @@
 #include "TimelineWidget.h"
 
+#include "EffectsBrowser.h"
 #include "MediaCache.h"
 #include "Theme.h"
 
@@ -1540,6 +1541,10 @@ bool TimelineWidget::event(QEvent* e) {
 // ---------------------------------------------------------------------------------
 
 void TimelineWidget::dragEnterEvent(QDragEnterEvent* e) {
+    if (e->mimeData()->hasFormat(kEffectMime)) {  // effect / transition / title from the effects browser
+        e->acceptProposedAction();
+        return;
+    }
     if (e->mimeData()->hasFormat(kAssetMime)) {
         e->acceptProposedAction();
         dropActive_ = true;
@@ -1552,6 +1557,16 @@ void TimelineWidget::dragEnterEvent(QDragEnterEvent* e) {
 }
 
 void TimelineWidget::dragMoveEvent(QDragMoveEvent* e) {
+    if (e->mimeData()->hasFormat(kEffectMime)) {
+        // Effects need a clip under the pointer (highlighted); titles go anywhere.
+        const QString payload = QString::fromUtf8(e->mimeData()->data(kEffectMime));
+        auto hit = hitTest(e->position());
+        const bool onClip = hit && !hit->placed.clip->isGap() && !hit->placed.clip->isStoryline();
+        setHoverClip(onClip ? hit->id : 0);
+        if (onClip || payload.startsWith(QString::number(EffectsBrowser::TitlesPage) + ':')) e->acceptProposedAction();
+        else e->ignore();
+        return;
+    }
     if (!e->mimeData()->hasFormat(kAssetMime)) return;
     QPointF pos = e->position();
     const int lastLane = dropLane_;
@@ -1587,6 +1602,15 @@ void TimelineWidget::dragLeaveEvent(QDragLeaveEvent*) {
 }
 
 void TimelineWidget::dropEvent(QDropEvent* e) {
+    if (e->mimeData()->hasFormat(kEffectMime)) {
+        auto hit = hitTest(e->position());
+        const bool onClip = hit && !hit->placed.clip->isGap() && !hit->placed.clip->isStoryline();
+        setHoverClip(0);
+        emit effectDropped(QString::fromUtf8(e->mimeData()->data(kEffectMime)), onClip ? qint64(hit->id) : 0,
+                           qint64(frameSnap(timeAt(e->position().x()))));
+        e->acceptProposedAction();
+        return;
+    }
     dropActive_ = false;
     auto ids = decodeIds(e->mimeData()->data(kAssetMime));
     if (ids.empty()) {

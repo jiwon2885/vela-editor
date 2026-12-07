@@ -268,7 +268,7 @@ EditResult Document::edit(const QString& label, const std::function<EditResult(T
         return r;
     }
     if (before == sequence()) return r;
-    history().push(before, label.toStdString());
+    if (!group_) history().push(before, label.toStdString());  // a group pushes once, at its end
     // Drop selections that no longer exist.
     std::set<ObjectId> sel;
     auto placed = layoutSequence(sequence());
@@ -283,6 +283,19 @@ EditResult Document::edit(const QString& label, const std::function<EditResult(T
 }
 
 void Document::beginGesture() { gesture_ = std::make_unique<Sequence>(sequence()); }
+
+void Document::beginEditGroup() {
+    if (!group_) group_ = std::make_unique<Sequence>(sequence());
+}
+
+void Document::endEditGroup(const QString& label) {
+    if (!group_) return;
+    std::unique_ptr<Sequence> before = std::move(group_);
+    if (!(*before == sequence())) {
+        history().push(*before, label.toStdString());
+        touch();
+    }
+}
 
 EditResult Document::previewGesture(const std::function<EditResult(Timeline&)>& op) {
     if (!gesture_) return EditResult::fail("No gesture");

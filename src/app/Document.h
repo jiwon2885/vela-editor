@@ -90,6 +90,12 @@ public:
     void commitGesture(const QString& label);
     void cancelGesture();
     bool inGesture() const { return gesture_ != nullptr; }
+    // Edit group: edit() calls between begin and end apply at once but make one undo step
+    // (labelled at the end), e.g. dragging a value label in the Inspector. Nested begins are
+    // ignored; an empty group leaves no undo step.
+    void beginEditGroup();
+    void endEditGroup(const QString& label);
+    bool inEditGroup() const { return group_ != nullptr; }
 
     bool canUndo() const { return history().canUndo(); }
     bool canRedo() const { return history().canRedo(); }
@@ -164,6 +170,7 @@ private:
     std::set<ObjectId> selection_;
     TimeRange range_{0, 0};
     std::unique_ptr<Sequence> gesture_;
+    std::unique_ptr<Sequence> group_;  // state before the open edit group
     std::vector<ObjectId> compoundStack_;
     std::map<ObjectId, Ticks> compoundDurations_;  // last seen, for syncCompoundInstances
     SnapshotPtr snapshot_;

@@ -1663,6 +1663,10 @@ Click to reset the clip indicators.</source>
     <context>
         <name>vela::EffectsBrowser</name>
         <message>
+            <source>Search effects</source>
+            <translation>エフェクトを検索</translation>
+        </message>
+        <message>
             <source>%1 — choose a .cube file in the Inspector after applying</source>
             <translation>%1 — 適用後にインスペクタで .cube ファイルを選択します</translation>
         </message>
@@ -1932,6 +1936,14 @@ Click to reset the clip indicators.</source>
     </context>
     <context>
         <name>vela::Inspector</name>
+        <message>
+            <source>Drag left or right to change the value (Shift: faster, Alt: finer)</source>
+            <translation>左右にドラッグして値を変更します（Shift: 速く、Alt: 細かく）</translation>
+        </message>
+        <message>
+            <source>Adjust %1</source>
+            <translation>%1 を調整</translation>
+        </message>
         <message>
             <source>Inspector</source>
             <translation>インスペクタ</translation>
@@ -2524,6 +2536,14 @@ Click to reset the clip indicators.</source>
         <message>
             <source>Color adjustments: brightness, contrast, saturation and temperature (Ctrl+6)</source>
             <translation>カラー補正: 明るさ、コントラスト、彩度、色温度（Ctrl+6）</translation>
+        </message>
+        <message>
+            <source>Transform: drag the selected clip in the viewer to move it, drag a corner to scale (Shift+T)</source>
+            <translation>変形: ビューアで選択したクリップをドラッグして移動し、角をドラッグして拡大/縮小します（Shift+T）</translation>
+        </message>
+        <message>
+            <source>Transform</source>
+            <translation>変形</translation>
         </message>
         <message>
             <source>Full quality</source>
@@ -4002,6 +4022,13 @@ OFFLINE: file not found</source>
         <message>
             <source>No picture</source>
             <translation>映像なし</translation>
+        </message>
+    </context>
+    <context>
+        <name>vela::ScrubBar</name>
+        <message>
+            <source>Drag to move the playhead</source>
+            <translation>ドラッグして再生ヘッドを移動</translation>
         </message>
     </context>
     <context>

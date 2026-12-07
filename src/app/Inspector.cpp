@@ -25,6 +25,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QMenu>
+#include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
@@ -69,6 +70,43 @@ const SpeedChoice kSpeeds[] = {
     {QT_TRANSLATE_NOOP("Inspector", "Fast 400%"), {4, 1}},
     {QT_TRANSLATE_NOOP("Inspector", "Reverse"), {-1, 1}},
     {QT_TRANSLATE_NOOP("Inspector", "Freeze Frame"), {0, 1}},
+};
+
+// A property label that adjusts its value by dragging left/right (like Final Cut Pro's
+// inspector): one step per 2 pixels, Shift x10, Alt x0.1; the whole drag is one undo step.
+class ScrubLabel : public QLabel {
+public:
+    ScrubLabel(const QString& text, QDoubleSpinBox* target, Document* doc) : QLabel(text), target_(target), doc_(doc) {
+        setCursor(Qt::SizeHorCursor);
+        setToolTip(Inspector::tr("Drag left or right to change the value (Shift: faster, Alt: finer)"));
+    }
+
+protected:
+    void mousePressEvent(QMouseEvent* e) override {
+        if (e->button() != Qt::LeftButton || !target_->isEnabled()) return;
+        pressX_ = e->position().x();
+        start_ = target_->value();
+        dragging_ = true;
+        doc_->beginEditGroup();
+    }
+    void mouseMoveEvent(QMouseEvent* e) override {
+        if (!dragging_) return;
+        double step = target_->singleStep();
+        if (e->modifiers() & Qt::ShiftModifier) step *= 10;
+        if (e->modifiers() & Qt::AltModifier) step *= 0.1;
+        target_->setValue(start_ + std::round((e->position().x() - pressX_) / 2.0) * step);
+    }
+    void mouseReleaseEvent(QMouseEvent*) override {
+        if (!dragging_) return;
+        dragging_ = false;
+        doc_->endEditGroup(Inspector::tr("Adjust %1").arg(text()));
+    }
+
+private:
+    QDoubleSpinBox* target_;
+    Document* doc_;
+    double pressX_ = 0, start_ = 0;
+    bool dragging_ = false;
 };
 
 QDoubleSpinBox* spin(double lo, double hi, double step, int decimals, const QString& suffix) {
@@ -196,11 +234,17 @@ Inspector::Inspector(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc
         {prop::kPositionY, &ClipSettings::positionY, 100.0, tr("Change Position")},
         {prop::kRotation, &ClipSettings::rotationDeg, 1.0, tr("Change Rotation")},
     };
-    vf->addRow(tr("Opacity"), makePropRow(videoRows_[0], 0, 100, 5, 0, " %"));
-    vf->addRow(tr("Scale"), makePropRow(videoRows_[1], 1, 1600, 5, 0, " %"));
-    vf->addRow(tr("Position X"), makePropRow(videoRows_[2], -200, 200, 1, 1, " %"));
-    vf->addRow(tr("Position Y"), makePropRow(videoRows_[3], -200, 200, 1, 1, " %"));
-    vf->addRow(tr("Rotation"), makePropRow(videoRows_[4], -3600, 3600, 1, 1, QStringLiteral(" °")));
+    // Value rows: the label scrubs the value (ScrubLabel).
+    auto addScrubRow = [this](QFormLayout* form, const QString& label, PropRow& row, double lo, double hi, double step,
+                              int decimals, const QString& suffix) {
+        QWidget* w = makePropRow(row, lo, hi, step, decimals, suffix);
+        form->addRow(new ScrubLabel(label, row.spin, doc_), w);
+    };
+    addScrubRow(vf, tr("Opacity"), videoRows_[0], 0, 100, 5, 0, " %");
+    addScrubRow(vf, tr("Scale"), videoRows_[1], 1, 1600, 5, 0, " %");
+    addScrubRow(vf, tr("Position X"), videoRows_[2], -200, 200, 1, 1, " %");
+    addScrubRow(vf, tr("Position Y"), videoRows_[3], -200, 200, 1, 1, " %");
+    addScrubRow(vf, tr("Rotation"), videoRows_[4], -3600, 3600, 1, 1, QStringLiteral(" °"));
     blend_ = new QComboBox;
     blend_->setObjectName("blendMode");
     blend_->setToolTip(tr("How the clip combines with the clips below it"));
@@ -212,7 +256,7 @@ Inspector::Inspector(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc
     audioBox_ = new QGroupBox(tr("Audio"));
     auto* af = new QFormLayout(audioBox_);
     volumeRow_ = {prop::kVolumeDb, &ClipSettings::volumeDb, 1.0, tr("Change Volume")};
-    af->addRow(tr("Volume"), makePropRow(volumeRow_, -96, 24, 1, 1, " dB"));
+    addScrubRow(af, tr("Volume"), volumeRow_, -96, 24, 1, 1, " dB");
     fadeIn_ = spin(0, 3600, 0.1, 2, " s");
     fadeIn_->setObjectName("fadeIn");
     fadeOut_ = spin(0, 3600, 0.1, 2, " s");
@@ -1312,7 +1356,7 @@ void Inspector::rebuildEffects(FxSection& sec, const Clip& c) {
                 row.spin->setObjectName(px + "-" + base);
                 row.spin->setFixedWidth(72);
                 row.key = keyButton(px + "Key-" + base);
-                grid->addWidget(new QLabel(i18n::effectText(ps.label)), gr, 0);
+                grid->addWidget(new ScrubLabel(i18n::effectText(ps.label), row.spin, doc_), gr, 0);
                 grid->addWidget(row.slider, gr, 1);
                 grid->addWidget(row.spin, gr, 2);
                 grid->addWidget(row.key, gr, 3);
