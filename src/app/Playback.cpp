@@ -532,24 +532,30 @@ void PlaybackEngine::videoLoop() {
             // Never render frames whose time has already passed: skip ahead to the clock
             // so that slow rendering drops frames instead of drifting behind the audio.
             const int dir = direction_;
+            const bool shuttle = std::abs(playRate_) > 1.0;
+            if (gen != shuttleGen_) {  // new play session or seek
+                shuttleGen_ = gen;
+                shuttleFps_ = kMaxShuttleFps;
+            }
             int64_t due = seq.format.frameRate.ticksToFrame(clockShared_.load());
             if ((dir > 0 && nextRenderIndex_ < due) || (dir < 0 && nextRenderIndex_ > due)) {
                 dropped_ += int(std::abs(due - nextRenderIndex_));
                 nextRenderIndex_ = due;
+                if (shuttle) shuttleFps_ = std::max(kMinShuttleFps, shuttleFps_ * 0.85);  // late: fewer frames
+            } else if (shuttle && queue_.size() + 1 >= kMaxQueue) {
+                shuttleFps_ = std::min(kMaxShuttleFps, shuttleFps_ * 1.03);  // well ahead: more frames
             }
             int64_t idx = nextRenderIndex_;
             // Shuttle faster than the display can show (e.g. 8x of 30 fps = 240 frames/s):
             // render every n-th frame so at most kMaxShuttleFps are rendered; the skipped
-            // ones could never be seen and are not counted as dropped. When frames take longer
-            // than that to render, the rate follows the measured render time instead, so the
-            // picture moves in even steps rather than rendering late and jumping. 1x is unchanged.
+            // ones could never be seen and are not counted as dropped. When frames cannot be
+            // rendered and shown that fast (slow machine or viewer), every late frame lowers the
+            // rate by 15 % and a full queue raises it again, so the picture moves in even steps
+            // instead of rendering late and jumping. 1x is unchanged.
             int64_t stride = 1;
-            if (std::abs(playRate_) > 1.0) {
-                double maxFps = kMaxShuttleFps;
-                if (shuttleEmaMs_ > 0) maxFps = std::clamp(900.0 / shuttleEmaMs_, 8.0, kMaxShuttleFps);
+            if (shuttle)
                 stride = std::max<int64_t>(
-                    1, int64_t(std::ceil(std::abs(playRate_) * seq.format.frameRate.toDouble() / maxFps - 1e-9)));
-            }
+                    1, int64_t(std::ceil(std::abs(playRate_) * seq.format.frameRate.toDouble() / shuttleFps_ - 1e-9)));
             nextRenderIndex_ += dir * stride;
             Ticks t = seq.format.frameRate.frameToTicks(idx);
             if (idx < 0 || t >= sequenceDuration(seq)) {  // ran off either end: wait for onTick to stop
@@ -567,7 +573,6 @@ void PlaybackEngine::videoLoop() {
             rt.start();
             QImage q = renderSafe(*snap, t, pw, ph);
             const double renderMs = double(rt.nsecsElapsed()) * 1e-6;
-            if (std::abs(playRate_) > 1.0) shuttleEmaMs_ = shuttleEmaMs_ <= 0 ? renderMs : shuttleEmaMs_ * 0.8 + renderMs * 0.2;
             if (gen != adaptGen) {  // new play session or seek: skip the decoder warm-up frames
                 adaptGen = gen;
                 warmup = 3;

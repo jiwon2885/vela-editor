@@ -155,7 +155,8 @@ private:
     std::atomic<double> playScale_{1.0};  // adaptive playback scale (video worker)
     double renderEmaMs_ = 0;              // video worker: smoothed playback render time
     int framesAtScale_ = 0;               // video worker: frames rendered since the last scale change
-    double shuttleEmaMs_ = 0;             // video worker: smoothed render time while shuttling (> 1x)
+    double shuttleFps_ = 60.0;            // video worker: frames rendered per second while shuttling (> 1x)
+    uint64_t shuttleGen_ = UINT64_MAX;    // video worker: play session shuttleFps_ belongs to
     std::atomic<bool> useProxies_{false};
     bool quit_ = false;
     bool scrubPending_ = false;
@@ -167,7 +168,8 @@ private:
     std::deque<Frame> queue_;
     static constexpr size_t kMaxQueue = 8;
     static constexpr double kMinAdaptivePixels = 640.0 * 360.0;  // adaptive resolution never goes below
-    static constexpr double kMaxShuttleFps = 60.0;  // frames rendered per second above 1x (display rate)
+    static constexpr double kMaxShuttleFps = 60.0;
+    static constexpr double kMinShuttleFps = 8.0;  // frames rendered per second above 1x (display rate)
 
     std::thread videoThread_, audioThread_;
     std::unique_ptr<AudioRing> ring_;
