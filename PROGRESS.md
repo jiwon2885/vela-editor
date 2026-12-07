@@ -4,6 +4,8 @@
 - **Status:** Development Complete + macOS Build Complete (FINAL_REPORT.md). Phases 0–3 implemented and
   tested; performance phase, post-optimization re-verification and packaging done. Not Runtime Verified
   (no real Mac). Signing/notarization not applicable (personal use).
+- **Release v0.1.2 (latest):** app renamed to **Chan** with a photo icon (user-approved, public repo);
+  CI run 47805962006 green on both platforms; installer downloads Chan-arm64.dmg and removes an old Vela.app.
 - **Last good build:** commit c48d25b, CI run 47798907615, green on Windows x64 and macOS arm64 (286 tests
   incl. 4 opt-in skips). Release **v0.1.1** published from that run's .dmg (install-macos.sh downloads it).
   v0.1.1 adds interface motion, audible shuttle + Preserve Pitch, fixes B-031..B-038, optimization pass.
