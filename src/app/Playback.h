@@ -165,6 +165,7 @@ private:
     int64_t playStartIndex_ = 0;
     std::deque<Frame> queue_;
     static constexpr size_t kMaxQueue = 8;
+    static constexpr double kMinAdaptivePixels = 640.0 * 360.0;  // adaptive resolution never goes below
     static constexpr double kMaxShuttleFps = 60.0;  // frames rendered per second above 1x (display rate)
 
     std::thread videoThread_, audioThread_;

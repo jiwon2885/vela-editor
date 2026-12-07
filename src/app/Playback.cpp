@@ -546,7 +546,11 @@ void PlaybackEngine::videoLoop() {
                 renderExhausted_ = true;
                 continue;
             }
-            const double scale = adaptive_ ? playScale_.load() : 1.0;
+            // Small pictures are decode-bound: rendering them smaller saves nothing and every size
+            // change costs new scaler contexts, so adaptation stops at 640x360 worth of pixels.
+            const double minScale = std::sqrt(kMinAdaptivePixels / std::max(1.0, double(rw) * rh));
+            const bool canAdapt = adaptive_ && minScale < 1.0;
+            const double scale = canAdapt ? std::max(playScale_.load(), minScale) : 1.0;
             const int pw = std::max(16, int(rw * scale) & ~1), ph = std::max(16, int(rh * scale) & ~1);
             l.unlock();
             QElapsedTimer rt;
@@ -560,7 +564,7 @@ void PlaybackEngine::videoLoop() {
                 framesAtScale_ = 0;
             }
             if (warmup > 0) --warmup;
-            else adaptPlayScale(renderMs, 1000.0 / std::max(1.0, seq.format.frameRate.toDouble() * std::abs(playRate_) / double(stride)));
+            else if (canAdapt) adaptPlayScale(renderMs, 1000.0 / std::max(1.0, seq.format.frameRate.toDouble() * std::abs(playRate_) / double(stride)));
             l.lock();
             stats_.minPlayScale = std::min(stats_.minPlayScale, scale);
             ++stats_.rendered;
