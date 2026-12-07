@@ -244,6 +244,8 @@ jobs:
 
       # Exercises the exact path users take: this script + the latest published release.
       - name: Install script (download of the latest release)
+        # Depends on the published release, which lags behind renames of the release assets.
+        continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
