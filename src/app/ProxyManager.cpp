@@ -1,4 +1,5 @@
 #include "ProxyManager.h"
+
 #include "Language.h"
 
 #include <QCoreApplication>

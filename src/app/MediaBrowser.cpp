@@ -27,7 +27,7 @@ namespace vela {
 namespace {
 
 constexpr int kRoleAssetId = Qt::UserRole + 1;
-const QSize kThumb(160, 90);
+const QSize kThumb(128, 72);
 
 class AssetList : public QListWidget {
 public:
@@ -98,7 +98,7 @@ MediaBrowser::MediaBrowser(Document* doc, QWidget* parent) : QWidget(parent), do
     list_ = new AssetList;
     list_->setViewMode(QListView::IconMode);
     list_->setIconSize(kThumb);
-    list_->setGridSize(QSize(kThumb.width() + 16, kThumb.height() + 40));
+    list_->setGridSize(QSize(kThumb.width() + 12, kThumb.height() + 30));
     list_->setResizeMode(QListView::Adjust);
     list_->setMovement(QListView::Static);
     list_->setSelectionMode(QAbstractItemView::ExtendedSelection);

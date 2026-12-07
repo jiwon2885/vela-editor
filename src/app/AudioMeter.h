@@ -25,7 +25,7 @@ public:
     int updateCount() const { return updates_; }
     void resetClip();
 
-    QSize sizeHint() const override { return {44, 200}; }
+    QSize sizeHint() const override { return {34, 200}; }
     QSize minimumSizeHint() const override { return {44, 60}; }
 
 public slots:

@@ -1858,6 +1858,10 @@ Click to reset the clip indicators.</source>
     <context>
         <name>vela::Inspector</name>
         <message>
+            <source>Inspector</source>
+            <translation>인스펙터</translation>
+        </message>
+        <message>
             <source>Enabled</source>
             <translation>활성화</translation>
         </message>
@@ -3133,6 +3137,14 @@ Click to reset the clip indicators.</source>
         <message>
             <source>Untitled Project</source>
             <translation>제목 없는 프로젝트</translation>
+        </message>
+        <message>
+            <source>Source clip (Ctrl+1 returns to the timeline)</source>
+            <translation>소스 클립(Ctrl+1을 누르면 타임라인으로 돌아갑니다)</translation>
+        </message>
+        <message>
+            <source>Timeline</source>
+            <translation>타임라인</translation>
         </message>
         <message>
             <source>&amp;Undo %1</source>

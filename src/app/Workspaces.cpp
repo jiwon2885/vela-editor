@@ -1,5 +1,7 @@
 #include "Workspaces.h"
 
+#include "MainWindow.h"
+
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -25,8 +27,8 @@ const std::vector<WorkspaceLayout>& builtInWorkspaces() {
         WorkspaceLayout def;
         def.name = QObject::tr("Default");
         def.builtIn = true;
-        def.hRatio = {360, 900, 300};
-        def.vRatio = {3, 2};
+        def.hRatio = {kBrowserWidth, 820, kInspectorWidth};  // MainWindow.h
+        def.vRatio = {11, 9};
         def.cRatio = {2, 5};
         v.push_back(def);
         WorkspaceLayout color;

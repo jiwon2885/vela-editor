@@ -2,15 +2,29 @@
 #pragma once
 
 #include <QColor>
+#include <QString>
 
 class QApplication;
+class QHBoxLayout;
+class QLabel;
+class QWidget;
 
 namespace vela::theme {
 
 void apply(QApplication& app);
 
-inline QColor windowBg() { return {30, 30, 33}; }
-inline QColor panelBg() { return {37, 37, 41}; }
+// A panel's title bar (26 px, like Final Cut Pro's): `title` on the left; callers append
+// controls to `layout`, which ends right-aligned after a stretch.
+struct PanelHeader {
+    QWidget* widget;
+    QLabel* title;
+    QHBoxLayout* layout;
+};
+PanelHeader panelHeader(const QString& title);
+inline constexpr int kPanelHeaderHeight = 26;
+
+inline QColor windowBg() { return {30, 30, 32}; }
+inline QColor panelBg() { return {35, 35, 38}; }
 inline QColor timelineBg() { return {26, 26, 29}; }
 inline QColor primaryLaneBg() { return {33, 33, 37}; }
 inline QColor rulerBg() { return {40, 40, 45}; }

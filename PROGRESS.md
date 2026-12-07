@@ -4,7 +4,11 @@
 - **Status:** Development Complete + macOS Build Complete (FINAL_REPORT.md). Phases 0–3 implemented and
   tested; performance phase, post-optimization re-verification and packaging done. Not Runtime Verified
   (no real Mac). Signing/notarization not applicable (personal use).
-- **Release v0.1.2 (latest):** app renamed to **Chan** with a photo icon (user-approved, public repo);
+- **0.1.3 (in progress, 2026-12-07):** View > Language (ko/en/ja), HDR tone mapping (B-039/B-040), lag-free
+  playback after import (B-041), 60p clock fix (B-042), adaptive playback resolution, FCP-style layout.
+  Local: ctest 291/291 (4 opt-in skips), smoke passes. Next: push, CI, tag v0.1.3; real-Mac check of HDR
+  phone video, 4K60 playback, the Korean/Japanese UI and the new layout.
+- **Release v0.1.2:** app renamed to **Chan** with a photo icon (user-approved, public repo);
   CI run 47805962006 green on both platforms; installer downloads Chan-arm64.dmg and removes an old Vela.app.
 - **Last good build:** commit c48d25b, CI run 47798907615, green on Windows x64 and macOS arm64 (286 tests
   incl. 4 opt-in skips). Release **v0.1.1** published from that run's .dmg (install-macos.sh downloads it).
@@ -66,3 +70,12 @@
   702bf2f and e0e0df4 are still ahead of origin.
 - Next: review the diff, commit, push, CI (Windows + macOS), then tag v0.1.1. Command:
   `git -C "E:\파이널 컷" status` then commit; real-Mac checks for the Angle Viewer (VideoToolbox) and the install warning.
+### 2026-12-07 — 0.1.3: languages, HDR colour, playback lag, layout (user requests)
+- Language: Qt .ts translations (4 translation subagents, terms harmonised), `scripts/i18n.py`, `Language.*`.
+- Colour: user reported a "hazy" look → measured: SDR path accurate (±3 codes vs FFmpeg), HDR/HLG shown untone-mapped
+  (saturation 93 vs 210) → `HdrTone.*`. Note: FFmpeg's zscale HLG is not BT.2100-exact (per-channel OOTF), so tests
+  use spec-built HLG/PQ pictures from an SDR source instead.
+- Lag: user reported lag that clears after a long wait → background thumbnail decoding of 4K GOPs; fixed (B-041).
+  Also found the 60p clock jump (B-042) with `--bench-playback` (clockStepMaxMs, queueEmptyTicks).
+- Layout: `--screenshot` before/after; proportions, panel headers, compact theme.
+- Local: ctest 291/291 (one full run after the last change), smoke passes.

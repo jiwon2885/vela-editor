@@ -1,6 +1,6 @@
 #include "AiPanel.h"
-#include "Language.h"
 
+#include "Language.h"
 #include "ModelManager.h"
 
 #include "vela/ai/Commands.h"

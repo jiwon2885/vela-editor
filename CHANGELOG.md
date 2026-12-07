@@ -1,5 +1,25 @@
 # CHANGELOG
 
+## [0.1.3] — 2026-12-07
+### Added
+- **View > Language**: Korean (한국어), English and Japanese (日本語). Menus, panels, dialogs, edit
+  messages and effect names are translated using Final Cut Pro / Premiere Pro terminology; the first launch
+  follows the system language. Keyboard shortcut customisations are kept across languages.
+- `Chan --screenshot <file>` saves a picture of the main window (UI checks).
+
+### Changed
+- Professional layout proportions (like Final Cut Pro): viewer, browser and inspector share the top ~55 %,
+  the timeline gets ~45 %; panel title bars, a compact viewer bar (timecode | transport | duration), smaller
+  type and controls, thin scroll bars. Saved panel sizes from older versions are reset once.
+
+### Fixed
+- HDR video (HLG/PQ, e.g. iPhone) no longer looks grey and washed out: it is tone mapped to SDR (B-039).
+  Colour tags stored only in the container are honoured (B-040).
+- Playback no longer lags for minutes after importing 4K/60p video: thumbnail work is lighter, runs at low
+  priority and pauses while playing (B-041).
+- 50/60 fps media no longer drops frames because of audio-clock jumps (B-042). Playback lowers its resolution
+  automatically when frames cannot be rendered in time and returns to full quality when paused.
+
 ## [0.1.2] — 2026-12-07
 ### Changed
 - The app is now called **Chan** (Chan.app / Chan.exe, window title, About, file dialogs) with a new

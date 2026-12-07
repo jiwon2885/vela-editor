@@ -1,9 +1,10 @@
 #include "Inspector.h"
-#include "Language.h"
 
 #include "CurveEditor.h"
 #include "EffectsBrowser.h"
+#include "Language.h"
 #include "StabilizeJob.h"
+#include "Theme.h"
 
 #include "vela/media/AudioEffects.h"
 #include "vela/media/Effects.h"
@@ -154,6 +155,8 @@ void setButtonColor(QPushButton* b, uint32_t argbValue) {
 Inspector::Inspector(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc) {
     auto* outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
+    outer->setSpacing(0);
+    outer->addWidget(theme::panelHeader(tr("Inspector")).widget);
     auto* scroll = new QScrollArea;
     scroll->setObjectName("inspectorScroll");
     scroll->setWidgetResizable(true);
@@ -163,12 +166,12 @@ Inspector::Inspector(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc
     auto* content = new QWidget;
     scroll->setWidget(content);
     auto* lay = new QVBoxLayout(content);
-    lay->setContentsMargins(10, 10, 10, 10);
+    lay->setContentsMargins(10, 8, 10, 10);
 
     title_ = new QLabel;
     QFont tf = title_->font();
     tf.setBold(true);
-    tf.setPointSizeF(tf.pointSizeF() * 1.15);
+    tf.setPointSizeF(tf.pointSizeF() * 1.08);
     title_->setFont(tf);
     title_->setWordWrap(true);
     details_ = new QLabel;

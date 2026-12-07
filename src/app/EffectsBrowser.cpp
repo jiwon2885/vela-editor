@@ -1,6 +1,6 @@
 #include "EffectsBrowser.h"
-#include "Language.h"
 
+#include "Language.h"
 #include "Presets.h"
 
 #include "vela/media/AudioEffects.h"

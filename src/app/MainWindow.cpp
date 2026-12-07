@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+
 #include "Language.h"
 #include "Motion.h"
 
@@ -229,11 +230,14 @@ void MainWindow::buildUi() {
     timeline_->setMediaCache(cache_);
     connect(doc_, &Document::mediaRelinked, cache_, &MediaCache::clear);
 
-    // Viewer + transport
+    // Viewer: title bar (what is shown, preview options), picture + level meter, transport bar.
     auto* viewerPanel = new QWidget;
     auto* vl = new QVBoxLayout(viewerPanel);
     vl->setContentsMargins(0, 0, 0, 0);
     vl->setSpacing(0);
+    const theme::PanelHeader viewerHeader = theme::panelHeader(QString());
+    viewerTitle_ = viewerHeader.title;
+    vl->addWidget(viewerHeader.widget);
     {
         // Viewer with the stereo level meter on its right.
         auto* row = new QHBoxLayout;
@@ -244,9 +248,12 @@ void MainWindow::buildUi() {
         vl->addLayout(row, 1);
     }
     auto* transport = new QWidget;
-    transport->setStyleSheet("background: #25252a;");
+    transport->setObjectName("viewerBar");
+    transport->setAttribute(Qt::WA_StyledBackground);
+    transport->setFixedHeight(30);
     auto* tl = new QHBoxLayout(transport);
-    tl->setContentsMargins(8, 4, 8, 4);
+    tl->setContentsMargins(6, 0, 8, 0);
+    tl->setSpacing(2);
     quality_ = new QComboBox;
     quality_->addItem(tr("Full quality"), 1.0);
     quality_->addItem(tr("Half"), 0.5);
@@ -256,24 +263,27 @@ void MainWindow::buildUi() {
     timecode_ = new QLabel;
     timecode_->setObjectName("timecode");
     durationLabel_ = new QLabel;
-    durationLabel_->setStyleSheet("color: #8a8a92;");
+    durationLabel_->setObjectName("timecodeDuration");
     auto mkBtn = [&](icons::Id icon, const QString& tip, auto fn) {
         auto* b = new QToolButton;
         b->setIcon(icons::icon(icon));
-        b->setIconSize(QSize(20, 20));
+        b->setIconSize(QSize(16, 16));
         b->setAutoRaise(true);
         b->setToolTip(tip);
         connect(b, &QToolButton::clicked, this, fn);
         return b;
     };
-    tl->addWidget(quality_);
     proxyCombo_ = new QComboBox;
     proxyCombo_->setObjectName("proxyMode");
     proxyCombo_->addItem(tr("Original Media"), false);
     proxyCombo_->addItem(tr("Proxy Media"), true);
     proxyCombo_->setToolTip(tr("Preview from proxy media where it exists (export always uses the original media)"));
     connect(proxyCombo_, &QComboBox::activated, this, [this](int i) { setProxyPreview(proxyCombo_->itemData(i).toBool()); });
-    tl->addWidget(proxyCombo_);
+    // Preview options sit in the viewer's title bar (like Final Cut Pro's View menu); the
+    // transport bar reads timecode | transport | duration (like Premiere Pro's monitor).
+    viewerHeader.layout->addWidget(quality_);
+    viewerHeader.layout->addWidget(proxyCombo_);
+    tl->addWidget(timecode_);
     tl->addStretch(1);
     tl->addWidget(mkBtn(icons::Id::GoStart, tr("Go to start (Home)"), [this] { playback_->seek(0); }));
     tl->addWidget(mkBtn(icons::Id::StepBack, tr("Previous frame (Left)"), [this] { stepFrames(-1); }));
@@ -284,7 +294,6 @@ void MainWindow::buildUi() {
         playback_->seek(doc_->sequence().format.frameRate.floorToFrame(std::max<Ticks>(0, sequenceDuration(doc_->sequence()) - 1)));
     }));
     tl->addStretch(1);
-    tl->addWidget(timecode_);
     tl->addWidget(durationLabel_);
     vl->addWidget(transport);
 
@@ -306,10 +315,11 @@ void MainWindow::buildUi() {
     hsplit_->addWidget(leftTabs);
     hsplit_->addWidget(centre);
     hsplit_->addWidget(inspector_);
-    hsplit_->setStretchFactor(0, 2);
-    hsplit_->setStretchFactor(1, 5);
-    hsplit_->setStretchFactor(2, 2);
-    hsplit_->setSizes({360, 900, 300});
+    // Final Cut Pro proportions: browser and inspector about a quarter each, viewer between.
+    hsplit_->setStretchFactor(0, 0);
+    hsplit_->setStretchFactor(1, 1);
+    hsplit_->setStretchFactor(2, 0);
+    hsplit_->setSizes({kBrowserWidth, 820, kInspectorWidth});
 
     // Timeline with its own toolbar.
     auto* timelinePanel = new QWidget;
@@ -324,15 +334,22 @@ void MainWindow::buildUi() {
     vsplit_ = new QSplitter(Qt::Vertical);
     vsplit_->addWidget(hsplit_);
     vsplit_->addWidget(timelinePanel);
-    vsplit_->setStretchFactor(0, 3);
-    vsplit_->setStretchFactor(1, 2);
+    // Top row about 55 %, timeline about 45 % of the height (the timeline is where editing
+    // happens; a viewer filling the window wastes it).
+    vsplit_->setStretchFactor(0, 11);
+    vsplit_->setStretchFactor(1, 9);
     setCentralWidget(vsplit_);
     resize(1500, 920);
+    vsplit_->setSizes({500, 410});
 
     QSettings s;
     restoreGeometry(s.value("window/geometry").toByteArray());
-    vsplit_->restoreState(s.value("window/vsplit").toByteArray());
-    hsplit_->restoreState(s.value("window/hsplit").toByteArray());
+    // Panel sizes saved by an older layout are dropped once, so the new proportions apply.
+    if (s.value("window/layoutVersion").toInt() >= kLayoutVersion) {
+        vsplit_->restoreState(s.value("window/vsplit").toByteArray());
+        hsplit_->restoreState(s.value("window/hsplit").toByteArray());
+    }
+    s.setValue("window/layoutVersion", kLayoutVersion);
 
     connect(browser_, &MediaBrowser::importRequested, this, &MainWindow::importMedia);
     connect(browser_, &MediaBrowser::assetActivated, this, &MainWindow::showSource);
@@ -680,7 +697,7 @@ void MainWindow::buildActions() {
     // Timeline toolbar
     auto* tbar = findChild<QToolBar*>("timelineToolbar");
     tbar->setToolButtonStyle(Qt::ToolButtonIconOnly);
-    tbar->setIconSize(QSize(20, 20));
+    tbar->setIconSize(QSize(16, 16));
     auto decorate = [](QAction* a, icons::Id id, const QString& tip) {
         a->setIcon(icons::icon(id));
         a->setToolTip(tip);
@@ -716,7 +733,7 @@ void MainWindow::buildActions() {
     connect(compoundBack_, &QToolButton::clicked, this, [this] { doc_->closeCompound(); });
     breadcrumb_ = new QLabel;
     breadcrumb_->setObjectName("breadcrumb");
-    breadcrumb_->setStyleSheet("color: #d8d8de; padding: 0 6px;");
+    breadcrumb_->setStyleSheet("color: #d8d8de; padding: 0 6px;");  // compound clip path
     compoundBackAct_ = tbar->addWidget(compoundBack_);
     breadcrumbAct_ = tbar->addWidget(breadcrumb_);
     tbar->addSeparator();
@@ -827,6 +844,14 @@ void MainWindow::updateTitle() {
     QString name = doc_->filePath().isEmpty() ? tr("Untitled Project") : QFileInfo(doc_->filePath()).completeBaseName();
     setWindowTitle(QString("%1%2 — Chan").arg(name, doc_->isDirty() ? "*" : ""));
     setWindowModified(doc_->isDirty());
+    updateViewerTitle();
+}
+
+void MainWindow::updateViewerTitle() {
+    if (!viewerTitle_) return;
+    const Asset* a = sourceAsset_ ? doc_->project().findAsset(sourceAsset_) : nullptr;
+    viewerTitle_->setText(a ? QString::fromStdString(a->name) : QString::fromStdString(doc_->sequence().name));
+    viewerTitle_->setToolTip(a ? tr("Source clip (Ctrl+1 returns to the timeline)") : tr("Timeline"));
 }
 
 void MainWindow::updateActions() {
@@ -1281,6 +1306,7 @@ void MainWindow::showSource(ObjectId assetId) {
     playback_->seek(a->marked.duration > 0 ? a->marked.start : 0);
     statusBar()->showMessage(tr("Source: %1 — I/O mark a range, E/W/Q/D edit it into the timeline, Ctrl+1 returns")
                                  .arg(QString::fromStdString(a->name)));
+    updateViewerTitle();
 }
 
 void MainWindow::showTimeline() {
@@ -1292,6 +1318,7 @@ void MainWindow::showTimeline() {
     viewer_->setAspect(f.width, f.height);
     playback_->seek(timelinePos_);
     statusBar()->clearMessage();
+    updateViewerTitle();
 }
 
 void MainWindow::markIn(bool in) {

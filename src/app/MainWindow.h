@@ -35,6 +35,12 @@ class AngleViewer;
 struct WorkspaceLayout;
 struct ExportSettings;
 
+// Default panel widths of the top row (Final Cut Pro proportions) and the version of the
+// saved splitter layout (bump to reset saved panel sizes once after a layout change).
+inline constexpr int kBrowserWidth = 330;
+inline constexpr int kInspectorWidth = 320;
+inline constexpr int kLayoutVersion = 2;
+
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
@@ -94,6 +100,7 @@ private:
     void buildUi();
     void buildActions();
     void updateTitle();
+    void updateViewerTitle();  // viewer title bar: sequence, or the source clip shown
     void updateActions();
     void updateTimecode(Ticks t);
     bool maybeSave();
@@ -206,6 +213,7 @@ private:
     QSplitter* vsplit_ = nullptr;
     QSplitter* hsplit_ = nullptr;
     QLabel* timecode_ = nullptr;
+    QLabel* viewerTitle_ = nullptr;
     QLabel* durationLabel_ = nullptr;
     QToolButton* playBtn_ = nullptr;
     QComboBox* quality_ = nullptr;

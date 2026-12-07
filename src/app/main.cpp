@@ -287,12 +287,15 @@ int main(int argc, char** argv) {
     QCommandLineOption maximized("maximized", "Show the main window maximized (benchmarks).");
     QCommandLineOption playRate("rate", "Playback speed for --bench-playback (shuttle, e.g. 2 or 8).", "r", "1");
     QCommandLineOption benchAngles("angle-viewer", "Open the Angle Viewer during --bench-playback.");
+    QCommandLineOption screenshot("screenshot", "Save a PNG of the main window after it settles, then quit (UI checks).", "file");
+    QCommandLineOption windowSize("window-size", "Initial window size, e.g. 1512x945.", "WxH");
     for (const auto* o : {&smoke, &benchStartup, &idleMs, &benchPlay, &seconds, &quality, &settle, &benchEdit, &runs, &benchOut,
-                          &maximized, &playRate, &benchAngles})
+                          &maximized, &playRate, &benchAngles, &screenshot, &windowSize})
         parser.addOption(*o);
     parser.process(app);
     // Automated modes must never block on a modal dialog (missing media, recovery prompt).
-    if (parser.isSet(smoke) || parser.isSet(benchStartup) || parser.isSet(benchPlay) || parser.isSet(benchEdit))
+    if (parser.isSet(smoke) || parser.isSet(benchStartup) || parser.isSet(benchPlay) || parser.isSet(benchEdit) ||
+        parser.isSet(screenshot))
         app.setProperty("vela.nonInteractive", true);
 
     // Video effect plug-ins (docs/plugins.md): loaded once, before any window or renderer
@@ -308,6 +311,10 @@ int main(int argc, char** argv) {
         w.statusBar()->showMessage(QObject::tr("%n plug-in problem(s); see the log. First: %1", nullptr, int(plugins.errors.size()))
                                        .arg(QString::fromStdString(plugins.errors.front())),
                                    15000);
+    if (parser.isSet(windowSize)) {
+        const QStringList wh = parser.value(windowSize).split('x');
+        if (wh.size() == 2) w.resize(wh[0].toInt(), wh[1].toInt());
+    }
     if (parser.isSet(maximized)) w.showMaximized();
     else w.show();
     const QString out = parser.value(benchOut);
@@ -365,5 +372,11 @@ int main(int argc, char** argv) {
     }
     if (!media.isEmpty()) w.importPaths(media);
     if (parser.isSet(smoke)) QTimer::singleShot(parser.value(smoke).toInt(), &app, [&] { app.exit(0); });
+    if (parser.isSet(screenshot))
+        QTimer::singleShot(2500, &w, [&w, file = parser.value(screenshot)] {
+            const bool ok = w.grab().save(file);
+            std::fprintf(stderr, ok ? "screenshot: %s\n" : "screenshot failed: %s\n", qPrintable(file));
+            qApp->exit(ok ? 0 : 1);
+        });
     return app.exec();
 }
