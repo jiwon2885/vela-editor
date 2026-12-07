@@ -56,7 +56,10 @@ bool systemReducesMotion() { return false; }  // macOS only (Motion_mac.mm)
 
 bool enabled() {
     if (!g_userEnabled) return false;
-    if (!g_override) {
+    // Tests force motion on regardless of the host's accessibility settings (CI Macs report
+    // Reduce Motion).
+    if (g_override) return true;
+    {
         // Automation (benchmarks, smoke test, GUI tests on the offscreen platform): instant.
         if (!qApp) return false;
         static const bool offscreen = QGuiApplication::platformName() == QLatin1String("offscreen");
