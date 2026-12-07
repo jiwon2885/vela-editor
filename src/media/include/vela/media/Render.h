@@ -141,6 +141,13 @@ private:
 };
 
 class AudioFxChain;
+class TimeStretcher;
+
+// True when the mixer plays the clip's audio through the pitch-preserving time-stretcher
+// (Clip::preservePitch on a forward retime: a constant speed other than 100 %, or a speed
+// ramp with a segment that is neither 100 % nor a hold). Reverse, freeze frames, 100 %
+// and preservePitch off use linear resampling (pitch follows the speed).
+bool usesPitchPreservingRetime(const Clip& c);
 
 class AudioMixer {
 public:
@@ -159,11 +166,22 @@ public:
     // primed with up to ~1.2 s of preceding clip audio so it settles to the same output
     // as uninterrupted rendering. Effect latency (noise reduction) is compensated by
     // reading the clip that many samples ahead: output stays sample-aligned.
+    //
+    // Pitch-preserving retime (usesPitchPreservingRetime): output sample t of a clip is
+    // WSOLA-stretched audio centred on media time mediaTime(local(t)) (bounded deviation,
+    // no drift; see TimeStretch.h). The stretcher state continues across consecutive calls
+    // (chunk-size independent); any other start re-anchors it at that position, so a seek
+    // gives the same positions and spectrum but may splice at different points than
+    // uninterrupted playback (not bit-identical). Holds in ramps stay silent.
     void mix(const Project& project, const Sequence& seq, int64_t startSample, int frames, float* out);
     int sampleRate() const { return rate_; }
     int channels() const { return ch_; }
     void clear();
     size_t effectChainCount() const { return fx_.size(); }
+    size_t stretchCount() const { return stretch_.size(); }
+    // Random-access callers (shuttle scrub grains) may cap the pre-roll used to prime clip
+    // effect chains after a seek (samples; -1 = the chain's full pre-roll, the default).
+    void setPrerollLimit(int frames) { prerollLimit_ = frames; }
 
 private:
     struct Entry {
@@ -179,9 +197,20 @@ private:
         Ticks nextLocal = INT64_MIN;     // clip-local time of that sample
         uint64_t lastCall = 0;
     };
+    // Pitch-preserving retime state per clip instance: the stretcher and its own decoder
+    // (the stretcher reads the media as one continuous stream).
+    struct StretchEntry {
+        std::unique_ptr<TimeStretcher> stretcher;
+        std::unique_ptr<AudioDecoder> decoder;
+        ObjectId assetId = 0;
+        Ticks anchorLocal = 0;           // clip-local time of the stretcher's output sample 0
+        Ticks nextLocal = INT64_MIN;     // clip-local time that continues the stream
+        uint64_t lastCall = 0;
+    };
     AudioDecoder* acquire(const Asset& asset, int64_t sourceSample);
-    void readClip(const Asset& asset, const Clip& c, Ticks local0, int n, float* out);
+    void readClip(const Asset& asset, const Clip& c, uint64_t key, Ticks local0, int n, float* out);
     void readRamp(const Asset& asset, const Clip& c, Ticks local0, int n, float* out);  // speed ramps
+    void readStretched(const Asset& asset, const Clip& c, uint64_t key, Ticks local0, int n, float* out);
     // A clip's own audio for local times from local0: decoded media, or the mix of a
     // compound clip's contents (recursive, `key` identifies this instance).
     void readSource(const Project& project, const Clip& c, uint64_t key, Ticks local0, int n, float* out, int depth);
@@ -203,6 +232,8 @@ private:
     };
     std::vector<LevelBuffers> levels_;
     std::unordered_map<uint64_t, FxEntry> fx_;  // key: clip id (top level) or instance path hash
+    std::unordered_map<uint64_t, StretchEntry> stretch_;  // same keys
+    int prerollLimit_ = -1;
     double limiterEnv_ = 0;
     int64_t limiterNext_ = INT64_MIN;
     uint64_t clock_ = 0;

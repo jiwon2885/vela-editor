@@ -2,6 +2,7 @@
 
 #include "vela/media/AudioEffects.h"
 #include "vela/media/Effects.h"
+#include "vela/media/TimeStretch.h"
 
 #include "ImagePool.h"
 #include "Parallel.h"
@@ -616,9 +617,17 @@ AudioMixer::AudioMixer(int sampleRate, int channels, size_t maxDecoders)
     : rate_(sampleRate), ch_(channels), max_(std::max<size_t>(1, maxDecoders)), levels_(size_t(kMaxCompoundDepth) + 2) {}
 AudioMixer::~AudioMixer() = default;
 
+bool usesPitchPreservingRetime(const Clip& c) {
+    if (c.kind != ClipKind::Media || !c.preservePitch) return false;
+    auto stretched = [](Rational s) { return s.num > 0 && s.num != s.den; };
+    if (c.speedRamp.empty()) return stretched(c.speed);
+    return std::any_of(c.speedRamp.begin(), c.speedRamp.end(), [&](const SpeedSegment& sg) { return stretched(sg.speed); });
+}
+
 void AudioMixer::clear() {
     pool_.clear();
     fx_.clear();
+    stretch_.clear();
     limiterEnv_ = 0;
     limiterNext_ = INT64_MIN;
 }
@@ -654,8 +663,9 @@ AudioDecoder* AudioMixer::acquire(const Asset& asset, int64_t s) {
 
 // Reads `n` output samples of clip `c` for local times starting at `local0`
 // (one sample = 1/rate seconds of timeline time), honouring retiming.
-void AudioMixer::readClip(const Asset& asset, const Clip& c, Ticks local0, int n, float* out) {
+void AudioMixer::readClip(const Asset& asset, const Clip& c, uint64_t key, Ticks local0, int n, float* out) {
     std::fill(out, out + size_t(n) * size_t(ch_), 0.0f);
+    if (usesPitchPreservingRetime(c)) return readStretched(asset, c, key, local0, n, out);
     if (!c.speedRamp.empty()) return readRamp(asset, c, local0, n, out);
     if (c.speed.num == 0) return;  // freeze frame: silence
     const Ticks m0 = c.mediaTime(local0);
@@ -724,6 +734,41 @@ void AudioMixer::readRamp(const Asset& asset, const Clip& c, Ticks local0, int n
     }
 }
 
+// Preserve Pitch: WSOLA over the media at the clip's mapping. Output sample i (clip-local
+// time local0 + i/rate) is centred on media sample mediaTime(local) (TimeStretch.h: the
+// deviation is bounded, nothing accumulates). The stretcher continues across consecutive
+// calls; any other start re-anchors it there (seek, first use, an edit that moved the
+// clip). It owns a decoder so the media is read as one stream. Holds stay silent.
+void AudioMixer::readStretched(const Asset& asset, const Clip& c, uint64_t key, Ticks local0, int n, float* out) {
+    StretchEntry& e = stretch_[key];
+    e.lastCall = call_;
+    if (!e.stretcher) e.stretcher = std::make_unique<TimeStretcher>(rate_, ch_);
+    if (!e.decoder || e.assetId != asset.id) {
+        e.decoder = std::make_unique<AudioDecoder>();
+        if (!e.decoder->open(asset.path, rate_, ch_)) e.decoder.reset();
+        e.assetId = asset.id;
+        e.nextLocal = INT64_MIN;
+    }
+    if (local0 != e.nextLocal) {
+        e.stretcher->reset();
+        e.anchorLocal = local0;
+    }
+    const Ticks anchor = e.anchorLocal;
+    const int rate = rate_, ch = ch_;
+    auto map = [&](int64_t j) { return mulDivRound(c.mediaTime(anchor + samplesToTicks(j, rate)), rate, kTicksPerSecond); };
+    AudioDecoder* dec = e.decoder.get();
+    auto source = [dec, ch](int64_t pos, int m, float* buf) {
+        if (dec) dec->read(pos, m, buf);
+        else std::fill(buf, buf + size_t(m) * size_t(ch), 0.0f);
+    };
+    e.stretcher->render(map, source, n, out);
+    e.nextLocal = local0 + samplesToTicks(n, rate_);
+    if (!c.speedRamp.empty())
+        for (int i = 0; i < n; ++i)
+            if (c.speedAt(local0 + samplesToTicks(i, rate_)).num == 0)  // hold
+                std::fill(out + size_t(i) * size_t(ch_), out + size_t(i + 1) * size_t(ch_), 0.0f);
+}
+
 void AudioMixer::readSource(const Project& project, const Clip& c, uint64_t key, Ticks local0, int n, float* out,
                             int depth) {
     if (c.isMulticam()) {
@@ -740,7 +785,7 @@ void AudioMixer::readSource(const Project& project, const Clip& c, uint64_t key,
         src.assetId = asset->id;
         src.retimeAnchor = ang->offset;  // mediaTime(l) = l - offset at 100 %
         src.mediaAnchor = 0;
-        readClip(*asset, src, local0, n, out);
+        readClip(*asset, src, key, local0, n, out);
         return;
     }
     if (c.isCompound()) {
@@ -756,7 +801,7 @@ void AudioMixer::readSource(const Project& project, const Clip& c, uint64_t key,
         std::fill(out, out + size_t(n) * size_t(ch_), 0.0f);
         return;
     }
-    readClip(*asset, c, local0, n, out);
+    readClip(*asset, c, key, local0, n, out);
 }
 
 void AudioMixer::readClipWithEffects(const Project& project, const Clip& c, uint64_t key, int64_t fromSample,
@@ -780,7 +825,8 @@ void AudioMixer::readClipWithEffects(const Project& project, const Clip& c, uint
         // is where uninterrupted rendering starts too), plus the latency look-ahead.
         e.chain->reset();
         const int64_t avail = std::max<int64_t>(0, ticksToSamples(local0 - streamBegin, rate_));
-        const int pre = int(std::min<int64_t>(e.chain->preroll(), avail));
+        int pre = int(std::min<int64_t>(e.chain->preroll(), avail));
+        if (prerollLimit_ >= 0) pre = std::min(pre, prerollLimit_);
         const int primeN = pre + lat;
         if (primeN > 0) {
             std::vector<float>& prime = levels_[size_t(depth)].fx;  // per level: compounds recurse
@@ -823,6 +869,7 @@ void AudioMixer::mix(const Project& project, const Sequence& seq, int64_t startS
     // Chains of clips that were not rendered in this call are stale (a continuing stream
     // renders its clip in every call): drop them so memory stays bounded.
     for (auto it = fx_.begin(); it != fx_.end();) it = it->second.lastCall == call_ ? std::next(it) : fx_.erase(it);
+    for (auto it = stretch_.begin(); it != stretch_.end();) it = it->second.lastCall == call_ ? std::next(it) : stretch_.erase(it);
     if (seq.masterLimiter) masterLimit(startSample, frames, out);
     else limiterNext_ = INT64_MIN;
     // Hard clip to the legal range: the final safety in every case.

@@ -222,6 +222,12 @@ struct Clip {
     // arithmetic: each whole segment contributes mulDivRound(length, num, den) ticks, so a
     // segment boundary is off by at most 0.5 tick per preceding segment.
     std::vector<SpeedSegment> speedRamp;
+    // Preserve Pitch (FCP's retime option, on by default): retimed audio is time-stretched
+    // at the clip's speed so its pitch stays the same (media/TimeStretch.h). Off: audio is
+    // resampled and its pitch follows the speed. Only forward retimes are stretched
+    // (reverse clips are resampled either way). Projects saved before this option load
+    // with it on.
+    bool preservePitch = true;
     std::vector<Clip> anchored;  // connected clips/storylines (lane != 0)
     std::vector<Clip> spine;     // ClipKind::Storyline only: magnetic items (lane 0)
 
@@ -328,7 +334,9 @@ struct Project {
     // 2: effects, keyframes, titles, transitions, retime. 3: compound clips (written only
     // when the project has compound definitions, so other projects stay readable by v2 builds).
     // 4: multicam clips and speed ramps (written only when used).
-    static constexpr int kFormatVersion = 4;
+    // 5: clips with Preserve Pitch turned off (written only then: a version-4 build would
+    // drop the setting on re-save, and the clip would come back with it on).
+    static constexpr int kFormatVersion = 5;
     std::string name = "Untitled Project";
     std::map<ObjectId, Asset> assets;
     std::vector<Sequence> sequences;

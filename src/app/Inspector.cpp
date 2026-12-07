@@ -240,6 +240,9 @@ Inspector::Inspector(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc
     addSegment_->setObjectName("addSpeedSegment");
     addSegment_->setToolTip(tr("Splits the speed segment under the playhead (Clip > Retime > Blade Speed, Shift+B)"));
     sf->addRow(addSegment_);
+    preservePitch_ = new QCheckBox(tr("Preserve Pitch"));
+    preservePitch_->setObjectName("preservePitch");
+    sf->addRow(preservePitch_);
     lay->addWidget(speedBox_);
 
     // ---- Multicam ----
@@ -367,6 +370,7 @@ Inspector::Inspector(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc
     connect(speed_, &QComboBox::activated, this, &Inspector::setSpeed);
     connect(speedMode_, &QComboBox::activated, this, &Inspector::setSpeedMode);
     connect(addSegment_, &QPushButton::clicked, this, &Inspector::addSpeedSegmentAtPlayhead);
+    connect(preservePitch_, &QCheckBox::clicked, this, &Inspector::setPreservePitch);
     auto wireAngle = [this](QComboBox* box, AngleSwitch which) {
         connect(box, &QComboBox::activated, this, [this, box, which](int i) {
             if (updating_ || i < 0) return;
@@ -766,6 +770,18 @@ void Inspector::setSpeed(int index) {
     }
 }
 
+void Inspector::setPreservePitch(bool on) {
+    if (updating_) return;
+    ObjectId id = current();
+    if (!id) return;
+    EditResult r = doc_->edit(on ? tr("Preserve Pitch On") : tr("Preserve Pitch Off"),
+                              [&](Timeline& tl) { return tl.setPreservePitch(id, on); });
+    if (!r) {
+        emit statusMessage(QString::fromStdString(r.error));
+        refreshValues(false);
+    }
+}
+
 void Inspector::setSpeedMode(int index) {
     if (updating_ || index < 0) return;
     auto pc = placed();
@@ -1058,6 +1074,19 @@ void Inspector::refreshValues(bool fromPlayhead) {
             if (kSpeeds[i].speed == c.speed) si = i;
         speed_->setCurrentIndex(si);
         speed_->setToolTip(c.isRetimed() && si < 0 ? tr("Custom speed %1%").arg(100.0 * c.speed.toDouble()) : QString());
+        // Preserve Pitch: stored per clip; it changes the sound of forward retimes (reverse
+        // clips are always resampled), and only clips with audio have anything to change.
+        {
+            const Asset* a = c.kind == ClipKind::Media ? doc_->project().findAsset(c.assetId) : nullptr;
+            const bool hasAudio = a && a->info.hasAudio;
+            const bool reverse = c.speedAt(c.start).num < 0;
+            preservePitch_->setChecked(c.preservePitch);
+            preservePitch_->setEnabled(hasAudio && !reverse);
+            preservePitch_->setToolTip(!hasAudio ? tr("This clip has no audio")
+                                       : reverse ? tr("Reverse clips play their audio resampled (the pitch follows the speed)")
+                                                 : tr("Retimed audio keeps its pitch (time-stretched). Off: the pitch follows "
+                                                      "the speed, like a tape"));
+        }
         // Ramp mode: the clip has speed segments, or the user chose Ramp for it.
         const bool ramp = c.kind == ClipKind::Media && (!c.speedRamp.empty() || rampUi_ == c.id) && c.speedAt(c.start).num >= 0;
         speedMode_->setCurrentIndex(ramp ? 1 : 0);

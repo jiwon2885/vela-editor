@@ -147,6 +147,8 @@ public:
     // Constant speed (1 = 100 %, 1/2 = 50 %, 0 = freeze, -1 = reverse). Keeps the clip's
     // media range; the timeline duration scales (ripple). Removes a speed ramp.
     EditResult setSpeed(ObjectId id, Rational speed);
+    // Preserve Pitch for a media clip's retimed audio (Clip::preservePitch).
+    EditResult setPreservePitch(ObjectId id, bool on);
     // ---- speed ramps (variable speed) ----
     // Splits the speed segment under clip-local time `localAt` in two (same speed, so the
     // picture is unchanged). A constant-speed clip first becomes a one-segment ramp.

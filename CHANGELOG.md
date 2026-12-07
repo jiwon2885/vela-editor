@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### Added — Pitch-preserving retime and audible shuttle (T2-PITCH)
+- **Preserve Pitch** (on by default, like Final Cut Pro): retimed clips (constant speed and every speed-ramp
+  segment) now keep the pitch of their audio — 200 % no longer sounds like a chipmunk, 50 % no longer sounds
+  deep. Own WSOLA time-stretcher (`media/TimeStretch.h`: 21 ms Hann frames, 8 ms similarity search, channels
+  spliced together, zero content latency, bounded position error, output independent of chunk sizes); no new
+  library. Holds stay silent; reverse clips are still resampled.
+- Inspector > Speed: **Preserve Pitch** checkbox; Clip > Retime > **Preserve Pitch** (checkable). Both are
+  undoable. Turning it off gives the previous tape-like resampling.
+- **J/K/L shuttle is audible:** 2x and 4x (and any rate up to 4x) play the timeline time-stretched at normal
+  pitch; 8x–32x play short pitch-correct grains from the current position; reverse (J) plays the audio
+  backwards (exactly at 1x) and reversed grains when faster. The picture stays in sync with what is heard
+  (clock = play start + rate × heard audio time); the level meters follow the audio at every speed.
+- `vela-cli bench … --only audio` reports retimed (Preserve Pitch vs resampled) and shuttle realtime factors.
+
+### Changed
+- Project format 5 is written only when a clip has Preserve Pitch turned off; every older project opens with
+  it on, so retimed clips in existing projects now play at their original pitch (turn it off per clip to get
+  the old sound).
+
 ### Added — Interface motion (T2-MOTION)
 - Timeline motion: after any edit (delete, insert, append, trim, blade, undo/redo, speed change, drags of
   neighbours) clips glide from where they were painted to their new place (ease-out cubic, 190 ms); inserted

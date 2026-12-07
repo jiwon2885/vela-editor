@@ -34,6 +34,9 @@ curl -fsSL https://raw.githubusercontent.com/jiwon2885/vela-editor/main/scripts/
   you play; switch video and audio together or separately. FCPXML `mc-clip` export/import.
 - **Speed ramps:** Clip > Retime > Blade Speed (Shift+B) splits a clip's speed into segments; set each
   segment's speed (or a 0 % hold) in the Inspector's Ramp mode, or use Speed Ramp to 0 % / 50 % / 200 %.
+- **Preserve Pitch:** retimed audio keeps its pitch (own WSOLA time stretching, on by default; Inspector or
+  Clip > Retime > Preserve Pitch). J/K/L shuttle is audible at every speed: time-stretched up to 4x,
+  pitch-correct scrub grains above, reversed audio for J.
 - **Compositing:** blend modes per clip (Normal, Multiply, Screen, Overlay, Add, Darken, Lighten,
   Difference, Soft Light) and rectangle/ellipse shape masks (animatable, feathered, invertible).
 - **Color curves:** master (RGB) and per-channel red/green/blue curves (monotone cubic, no overshoot) edited in

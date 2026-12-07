@@ -101,6 +101,13 @@ drops were *not* caused by rendering (7–9 ms per frame); see optimization 1.
 | Export h264_mf / hevc_nvenc | 38.9 → 95.4 / 39.0 → 109.1 | — / 10.5 → 33.4 | — |
 | Export mpeg4 / ffv1 / prores_ks | 34.7 → 87.9 / 28.2 → 56.0 / 9.1 → 9.4 | — | — |
 
+Pitch-preserving retime and shuttle audio (T2-PITCH, 2026-12-07; `vela-cli bench <60 s 320×180 MPEG-4 + AAC
+gen-test file> --only audio --runs 3`, median × realtime, 1024-sample chunks): plain clip 792; one clip at 200 %
+with Preserve Pitch (WSOLA) 129, resampled 454; 50 % Preserve Pitch 149; four stereo tracks at 150 % with
+Preserve Pitch 35. Transport (`TransportAudio`, output seconds per CPU second): 2x 116, 4x 91, 8x scrub 168,
+32x scrub 232, −1x 396, −4x 195. All far above real time; the stretcher's direct correlation search is the main
+cost (≈ 0.6 % of one core per stretched stereo clip).
+
 The mixer and seek code paths were not changed; their differences are run-to-run noise
 (e.g. HEVC plain mixer 318–677 × in the baseline runs). prores_ks is encoder-bound (≈ 9 fps).
 

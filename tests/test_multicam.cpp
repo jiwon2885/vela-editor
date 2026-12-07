@@ -378,6 +378,9 @@ TEST_CASE("speed ramps: audio follows the ramp sample-accurately; holds are sile
     seq.masterLimiter = false;
     Timeline tl(seq, proj.nextId, [&](const Clip& c) { return MediaLimits{0, proj.findAsset(c.assetId)->info.duration}; });
     Clip c = tl.makeMediaClip(a, 0, F(120));
+    // Resampled ramp audio (Preserve Pitch off: pitch follows the speed). The pitch-preserving
+    // default is covered in test_timestretch.cpp.
+    c.preservePitch = false;
     const ObjectId id = c.id;
     REQUIRE(tl.append(c));
     REQUIRE(tl.addSpeedSegment(id, F(30)));

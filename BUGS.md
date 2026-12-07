@@ -43,6 +43,7 @@
 
 ## Known limitations (not bugs; tracked as tasks)
 - Display rotation metadata (phone videos) is detected but not yet applied in rendering (T1-ROT).
-- Reverse playback (J) and speed shuttle are not implemented; J is unbound (T1-JKL).
+- Reverse retimed clips play their audio resampled (pitch follows |speed|); forward retimes are
+  pitch-preserved (T2-PITCH). Shuttle audio at every speed is implemented (T2-PITCH, T1-JKL).
 - Clip `rotationDeg` is stored but not rendered, so it is not exposed in the UI (Phase 2 GPU compositor).
 - Compositing is CPU-based (Phase 2: QRhi GPU).

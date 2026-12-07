@@ -2599,6 +2599,128 @@ TEST_CASE("GUI: on the real clock a glide ends by itself and the frame timer sto
     CHECK(sameRect(tl->paintedClipRect(b), tl->clipRectFor(b)));
 }
 
+TEST_CASE("GUI: Preserve Pitch in the Inspector and Clip > Retime toggles the clip option with undo") {
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    const ObjectId id = g.seq().primary[0].id;
+    g.doc->setSelection({id});
+    action(g.w, "Fast 200%")->trigger();
+    REQUIRE(g.seq().primary[0].speed == Rational(2, 1));
+    CHECK(g.seq().primary[0].preservePitch);  // on by default for new retimes
+    QApplication::processEvents();
+    auto* pp = g.w.findChild<QCheckBox*>("preservePitch");
+    REQUIRE(pp);
+    CHECK(pp->isVisible());
+    CHECK(pp->isEnabled());
+    CHECK(pp->isChecked());
+    pp->click();
+    CHECK_FALSE(g.seq().primary[0].preservePitch);
+    CHECK(g.doc->undoLabel() == "Preserve Pitch Off");
+    QApplication::processEvents();
+    CHECK_FALSE(pp->isChecked());
+    action(g.w, "Undo")->trigger();
+    QApplication::processEvents();
+    CHECK(g.seq().primary[0].preservePitch);
+    CHECK(pp->isChecked());
+
+    // Clip > Retime > Preserve Pitch: checkable, reflects the selected clip, one undo step.
+    QAction* act = action(g.w, "Preserve Pitch");
+    CHECK(act->isCheckable());
+    CHECK(act->isChecked());
+    act->trigger();  // unchecks: off
+    CHECK_FALSE(g.seq().primary[0].preservePitch);
+    CHECK_FALSE(act->isChecked());
+    QApplication::processEvents();
+    CHECK_FALSE(pp->isChecked());
+    act->trigger();
+    CHECK(g.seq().primary[0].preservePitch);
+    action(g.w, "Undo")->trigger();
+    CHECK_FALSE(g.seq().primary[0].preservePitch);
+    CHECK_FALSE(act->isChecked());
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].preservePitch);
+    CHECK(act->isChecked());
+
+    // The option is saved with the project (format 5 only when turned off).
+    act->trigger();
+    const fs::path file = workDir() / "preserve-pitch.vela";
+    REQUIRE(g.doc->saveAs(QString::fromStdString(pathToUtf8(file)), nullptr));
+    Project loaded;
+    REQUIRE(loadProject(file, loaded));
+    REQUIRE(loaded.sequences.size() == 1);
+    CHECK_FALSE(loaded.sequences[0].primary[0].preservePitch);
+
+    // Reverse clips are always resampled: the checkbox is disabled (with the reason).
+    action(g.w, "Reverse Clip")->trigger();
+    QApplication::processEvents();
+    CHECK_FALSE(pp->isEnabled());
+    CHECK_FALSE(pp->toolTip().isEmpty());
+}
+
+namespace {
+// Plays at `rate` for ~1.5 s after the audio has started; returns the playhead speed
+// (timeline seconds per wall second), the loudest meter peak seen and whether an audio
+// device drove the clock (otherwise the wall clock did).
+struct ShuttleRun {
+    double speed = 0, peakDb = kMeterFloorDb;
+    bool device = false;
+};
+ShuttleRun playAt(Gui& g, double rate, Ticks from, int measureMs = 1500) {
+    QSignalSpy levels(g.play, &PlaybackEngine::levelsChanged);
+    g.play->seek(from);
+    g.play->setRate(rate);
+    REQUIRE(g.play->isPlaying());
+    CHECK(g.play->rate() == rate);
+    // Let the device (or the wall clock) get going, then measure.
+    QElapsedTimer startup;
+    startup.start();
+    while (g.play->position() == from && startup.elapsed() < 3000) QTest::qWait(10);
+    QTest::qWait(200);
+    const Ticks p0 = g.play->position();
+    QElapsedTimer wall;
+    wall.start();
+    QTest::qWait(measureMs);
+    const Ticks p1 = g.play->position();
+    const double secs = double(wall.nsecsElapsed()) * 1e-9;
+    ShuttleRun r;
+    r.device = g.play->hasAudioOutput();
+    for (const auto& args : levels) r.peakDb = std::max({r.peakDb, args.at(0).toDouble(), args.at(1).toDouble()});
+    g.play->pause();
+    r.speed = ticksToSeconds(p1 - p0) / secs;
+    return r;
+}
+}  // namespace
+
+TEST_CASE("GUI: shuttle is audible: 2x plays stretched audio with the playhead at 2x; reverse plays audio") {
+    Gui g;
+    appendClip(g, makeMedia("gui-shuttle.mp4", 4, 300));  // 10 s: 440 Hz tone, burst every second
+    noSkimmer(g);
+    // L twice: 1x, then 2x.
+    g.play->seek(0);
+    action(g.w, "Play Forward (L: faster)")->trigger();
+    action(g.w, "Play Forward (L: faster)")->trigger();
+    CHECK(g.play->rate() == 2.0);
+    g.play->pause();
+
+    auto [speed2, peak2, dev2] = playAt(g, 2.0, 0);
+    INFO("2x: playhead speed " << speed2 << ", peak " << peak2 << " dBFS, clock: " << (dev2 ? "audio device" : "wall"));
+    CHECK(speed2 > 1.7);
+    CHECK(speed2 < 2.3);
+    CHECK(peak2 > -40.0);  // the tone is -26 dBFS: audible, not silent
+
+    auto [speedR, peakR, devR] = playAt(g, -1.0, g.rate().frameToTicks(270));
+    INFO("-1x: playhead speed " << speedR << ", peak " << peakR << " dBFS, clock: " << (devR ? "audio device" : "wall"));
+    CHECK(speedR < -0.8);
+    CHECK(speedR > -1.2);
+    CHECK(peakR > -40.0);
+
+    auto [speed8, peak8, dev8] = playAt(g, 8.0, 0, 600);  // scrub grains (10 s last 1.25 s at 8x)
+    INFO("8x: playhead speed " << speed8 << ", peak " << peak8 << " dBFS, clock: " << (dev8 ? "audio device" : "wall"));
+    CHECK(speed8 > 6.5);
+    CHECK(peak8 > -40.0);
+    CHECK_FALSE(g.play->isPlaying());
+}
+
 int main(int argc, char** argv) {
     if (!qEnvironmentVariableIsSet("QT_QPA_PLATFORM")) qputenv("QT_QPA_PLATFORM", "offscreen");
     QApplication app(argc, argv);

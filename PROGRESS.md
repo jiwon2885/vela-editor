@@ -13,7 +13,8 @@
 - **Open bugs:** none (B-001…B-030 fixed). See BUGS.md.
 - **Deferred:** T3-BGREMOVE (background removal; needs an ML runtime + segmentation model).
 - **Next steps (user side):** real-Mac checklist (FINAL_REPORT.md §7 / BUILD.md §5). Optional follow-ups:
-  background removal, pitch-corrected retime audio, smooth speed-ramp transitions, Angle Editor, GPU compositing.
+  background removal, smooth speed-ramp transitions, Angle Editor, GPU compositing. (Pitch-corrected retime
+  audio and audible shuttle: T2-PITCH, Testing.)
 - **Commands:** `./scripts/dev.ps1 build`; tests: set PATH to Qt bin + CMake bin, `QT_QPA_PLATFORM=offscreen`,
   `ctest --test-dir E:\dev\vela-build\windows-release -j 3`.
 ## Environment facts (verified 2026-12-07)
@@ -46,3 +47,9 @@
   pinch, partial playhead repaints, View > Interface Animations. Local: ctest 256/256 three times (4 opt-in
   skips), smoke passes, bench A/B in PERFORMANCE.md. Next: review, commit, CI (first macOS compile of the .mm),
   real-Mac checks (pinch/momentum, 120 Hz, Reduce Motion).
+### 2026-12-07 — T2-PITCH (pitch-preserving retime, audible shuttle), not committed yet
+- Own WSOLA stretcher `src/media/TimeStretch.*` (no new library), `TransportAudio.*` for J/K/L audio,
+  `Clip::preservePitch` (default on; format 5 only when off), mixer stretch path, Inspector checkbox +
+  Clip > Retime > Preserve Pitch, playback clock = start + rate × heard output. Local: ctest 273/273 twice
+  (4 opt-in skips), `dev.ps1 smoke` passes, bench numbers in PERFORMANCE.md, jfk.wav inspection in TASKS.md.
+  Next: review, commit, CI (macOS build + no-audio-device clock path), listening on real material and a real Mac.

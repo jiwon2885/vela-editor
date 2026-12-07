@@ -10,6 +10,7 @@
 #include "vela/media/Export.h"
 #include "vela/media/Media.h"
 #include "vela/media/Render.h"
+#include "vela/media/TransportAudio.h"
 
 #include <nlohmann/json.hpp>
 
@@ -293,6 +294,27 @@ json benchAudio(const Project& proj, const Sequence& seq, Ticks dur, const Optio
     return {{"secondsPerRun", double(perRun) / 48000.0}, {"realtimeFactor", summaryJson(bench::summarize(rtf))}};
 }
 
+// Realtime factor of the playback transport at a shuttle rate (output seconds produced per
+// second of CPU time, 1024-sample chunks like the playback audio worker).
+json benchTransport(const Project& proj, const Sequence& seq, double rate, const Options& o) {
+    AudioMixer mixer(48000, 2);
+    TransportAudio tr(48000, 2);
+    std::vector<float> buf(1024 * 2);
+    const int64_t total = ticksToSamples(sequenceDuration(seq), 48000);
+    // Output seconds per run: the timeline covered is |rate| times as long.
+    const int64_t perRun = std::min<int64_t>(48000 * 5, int64_t(double(total) / std::abs(rate) / std::max(1, o.runs)));
+    if (perRun < 1024) return {{"error", "too short"}};
+    std::vector<double> rtf;
+    for (int run = 0; run < o.runs; ++run) {
+        const int64_t start = rate > 0 ? int64_t(double(run * perRun) * rate) : total - 1 - int64_t(double(run * perRun) * -rate);
+        tr.start(start, rate);
+        Stopwatch sw;
+        for (int64_t s = 0; s < perRun; s += 1024) tr.render(mixer, proj, seq, 1024, buf.data());
+        rtf.push_back((double(perRun) / 48000.0) / sw.seconds());
+    }
+    return {{"outputSecondsPerRun", double(perRun) / 48000.0}, {"realtimeFactor", summaryJson(bench::summarize(rtf))}};
+}
+
 json benchExport(const Project& proj, const Sequence& seq, const std::string& encoder, VideoCodec codec, int frames,
                  const Options& o) {
     const char* ext = codec == VideoCodec::ProRes422 ? ".mov" : codec == VideoCodec::FFV1 ? ".mkv" : ".mp4";
@@ -474,6 +496,34 @@ int cmdBench(const std::vector<std::string>& a) {
         m.seq().primary.front().audioEffects = {makeAudioEffect("eq"), makeAudioEffect("compressor"),
                                                makeAudioEffect("noise-reduction")};
         au["eq+compressor+noiseReduction"] = benchAudio(m.proj, m.seq(), info.duration, o);
+        // Retimed audio: Preserve Pitch (WSOLA time stretching) vs resampling.
+        m.seq().primary.front().audioEffects.clear();
+        auto retimed = [&](Rational speed, bool preserve, int tracks) {
+            MediaProject r = makeProject(input, info);
+            Timeline t(r.seq(), r.proj.nextId);
+            Clip base = t.makeMediaClip(r.asset, 0, info.duration);
+            base.preservePitch = preserve;
+            t.append(base);
+            t.setSpeed(r.seq().primary.front().id, speed);
+            for (int k = 1; k < tracks; ++k) {  // connected audio clips below, same retime
+                Clip c = t.makeMediaClip(r.asset, 0, info.duration);
+                c.preservePitch = preserve;
+                const ObjectId id = c.id;
+                t.connect(c, 0, -k);
+                t.setSpeed(id, speed);
+            }
+            return benchAudio(r.proj, r.seq(), sequenceDuration(r.seq()), o);
+        };
+        au["retime200%+preservePitch"] = retimed({2, 1}, true, 1);
+        au["retime200%+resampled"] = retimed({2, 1}, false, 1);
+        au["retime50%+preservePitch"] = retimed({1, 2}, true, 1);
+        au["retime150%+preservePitch x4 tracks"] = retimed({3, 2}, true, 4);
+        json tp;
+        for (double rate : {2.0, 4.0, 8.0, 32.0, -1.0, -4.0}) {
+            std::cerr << "transport " << rate << "x ...\n";
+            tp[std::to_string(rate).substr(0, std::to_string(rate).find('.') + 2) + "x"] = benchTransport(m.proj, m.seq(), rate, o);
+        }
+        au["transport"] = tp;
         out["audio"] = au;
     }
     if (info.hasVideo && o.wants("export")) {

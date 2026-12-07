@@ -1,5 +1,7 @@
 #include "Playback.h"
 
+#include "vela/media/TransportAudio.h"
+
 #include <QAudioDevice>
 #include <QAudioFormat>
 #include <QAudioSink>
@@ -204,6 +206,7 @@ void PlaybackEngine::play() {
         if (rate_ > 0 && position_ >= end - r.frameDuration()) position_ = 0;  // play again from the start
         if (rate_ < 0 && position_ <= 0) position_ = r.floorToFrame(end - 1);  // reverse from the end
         playStart_ = position_;
+        playRate_ = rate_;
         direction_ = rate_ < 0 ? -1 : 1;
         renderExhausted_ = false;
         playStartIndex_ = r.ticksToFrame(position_);
@@ -229,8 +232,8 @@ void PlaybackEngine::play() {
         std::lock_guard l(meterMutex_);
         meterBlocks_.clear();
     }
-    meterReported_ = ticksToSamples(playStart_, kRate);
-    if (rate_ == 1.0) startAudio(playStart_);  // other speeds play silently (pitch-corrected scrub audio: later)
+    meterReported_ = 0;
+    startAudio(playStart_);  // every speed is audible (TransportAudio: stretched, scrub or reverse)
     wallClock_.start();
     cv_.notify_all();
     tick_.start();
@@ -337,6 +340,13 @@ void PlaybackEngine::stopAudio() {
 
 Ticks PlaybackEngine::clockNow() const {
     if (!playing_) return position_;
+    // Output sample j plays timeline sample start + rate * j (TransportAudio), so the
+    // timeline position heard is the play start plus rate times the output time heard.
+    const Ticks heard = heardTicks();
+    return playStart_ + (playRate_ == 1.0 ? heard : Ticks(std::llround(double(heard) * playRate_)));
+}
+
+Ticks PlaybackEngine::heardTicks() const {
     if (sink_ && audioOk_ && ring_) {
         // Audio is the master clock: count only real samples consumed by the device, minus
         // what still sits in the device buffer. Startup latency and underruns therefore
@@ -344,7 +354,7 @@ Ticks PlaybackEngine::clockNow() const {
         const QAudioFormat f = sink_->format();
         int64_t queuedFrames = f.bytesPerFrame() > 0 ? (sink_->bufferSize() - sink_->bytesFree()) / f.bytesPerFrame() : 0;
         int64_t heard = std::max<int64_t>(0, ring_->consumedFrames() - queuedFrames);
-        const Ticks audio = playStart_ + samplesToTicks(heard, kRate);
+        const Ticks audio = samplesToTicks(heard, kRate);
         // The device position only moves when the audio backend processes a period (measured
         // on Windows/WASAPI: 2048 samples = 42.7 ms steps), so a 30 fps picture following
         // it directly showed two frames on some steps and dropped one (~1 in 5). Between
@@ -363,7 +373,7 @@ Ticks PlaybackEngine::clockNow() const {
         smoothLast_ = t;
         return t;
     }
-    return playStart_ + Ticks(double(wallClock_.nsecsElapsed()) * 0.7056 * rate_);
+    return Ticks(double(wallClock_.nsecsElapsed()) * 0.7056);
 }
 
 void PlaybackEngine::onTick() {
@@ -393,8 +403,8 @@ void PlaybackEngine::onTick() {
         }
     }
     cv_.notify_all();
-    // No audio device (or it failed): consume the mixed audio at the wall-clock rate.
-    if (!audioOk_ && ring_) ring_->discardTo(std::max<int64_t>(0, ticksToSamples(now - playStart_, kRate)));
+    // No audio device (or it failed): consume the output audio at the wall-clock rate.
+    if (!audioOk_ && ring_) ring_->discardTo(std::max<int64_t>(0, ticksToSamples(heardTicks(), kRate)));
     if (show.index >= 0) {
         const qint64 ns = presentClock_.nsecsElapsed();
         {
@@ -518,10 +528,12 @@ void PlaybackEngine::resetStats() {
 
 void PlaybackEngine::audioLoop() {
     AudioMixer mixer(kRate, kChannels);
+    TransportAudio transport(kRate, kChannels);
     std::vector<float> buf(size_t(kChunk) * kChannels);
     uint64_t lastGen = UINT64_MAX;
     uint64_t projectEpoch = UINT64_MAX;
-    int64_t pos = 0;
+    const Snapshot* lastSnap = nullptr;
+    int64_t outPos = 0;  // output samples since the play start
     while (true) {
         std::unique_lock l(mutex_);
         if (quit_) return;
@@ -530,9 +542,10 @@ void PlaybackEngine::audioLoop() {
             cv_.wait_for(l, std::chrono::milliseconds(5));
             continue;
         }
-        if (audioEpoch_ != lastGen) {  // new play session: start mixing at the play position
+        if (audioEpoch_ != lastGen) {  // new play session: start at the play position and speed
             lastGen = audioEpoch_;
-            pos = ticksToSamples(playStart_, kRate);
+            transport.start(ticksToSamples(playStart_, kRate), playRate_);
+            outPos = 0;
         }
         SnapshotPtr snap = snapshot_;
         AudioRing* ring = ring_.get();
@@ -542,8 +555,12 @@ void PlaybackEngine::audioLoop() {
             projectEpoch = snap->projectEpoch;
             mixer.clear();
         }
+        if (snap.get() != lastSnap) {  // edited: cached reverse audio is stale
+            lastSnap = snap.get();
+            transport.invalidate();
+        }
         try {
-            mixer.mix(snap->project, snap->sequence(), pos, kChunk, buf.data());
+            transport.render(mixer, snap->project, snap->sequence(), kChunk, buf.data());
         } catch (const std::exception&) {
             std::fill(buf.begin(), buf.end(), 0.0f);
             mixer.clear();
@@ -551,8 +568,8 @@ void PlaybackEngine::audioLoop() {
         l.lock();
         if (epoch != audioEpoch_ || ring_.get() != ring) continue;
         ring->push(buf.data(), kChunk);
-        pushMeterBlocks(pos, buf.data(), kChunk);
-        pos += kChunk;
+        pushMeterBlocks(outPos, buf.data(), kChunk);
+        outPos += kChunk;
     }
 }
 
@@ -560,7 +577,8 @@ void PlaybackEngine::audioLoop() {
 
 namespace vela {
 
-// Audio worker: per-block peak and energy of what was just mixed (before it is heard).
+// Audio worker: per-block peak and energy of what goes to the device (before it is heard),
+// tagged with output samples since the play start.
 void PlaybackEngine::pushMeterBlocks(int64_t startSample, const float* buf, int frames) {
     std::lock_guard l(meterMutex_);
     for (int b = 0; b < frames; b += kMeterBlock) {
@@ -583,7 +601,7 @@ void PlaybackEngine::onMeterTick() {
     AudioLevels lv{{kMeterFloorDb, kMeterFloorDb}, {kMeterFloorDb, kMeterFloorDb}};
     if (playing_) {
         meterIdleTicks_ = 0;
-        const int64_t heard = ticksToSamples(clockNow(), kRate);
+        const int64_t heard = ticksToSamples(heardTicks(), kRate);  // output samples
         double peak[2] = {0, 0}, sum[2] = {0, 0};
         int64_t frames = 0;
         {

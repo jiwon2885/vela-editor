@@ -114,6 +114,7 @@ private:
     void pickColor(bool outline);
     void setSpeed(int index);
     void setSpeedMode(int index);
+    void setPreservePitch(bool on);
     void rebuildSpeedSegments(const Clip& c);
     void setSegmentSpeed(size_t segment, Rational speed);
     void addSpeedSegmentAtPlayhead();
@@ -139,6 +140,7 @@ private:
     QComboBox* speedMode_;
     QWidget* segmentRows_;
     QPushButton* addSegment_;
+    QCheckBox* preservePitch_;   // Clip::preservePitch (retimed audio keeps its pitch)
     ObjectId rampUi_ = 0;        // clip shown in Ramp mode before it has segments
     std::string segmentsShown_;  // signature of the rows built (rebuilt only on change)
     // Multicam: active video / audio angle.

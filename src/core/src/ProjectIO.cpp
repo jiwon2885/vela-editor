@@ -175,6 +175,7 @@ json clipJson(const Clip& c) {
             j["retime"]["ramp"] = std::move(r);
         }
     }
+    if (!c.preservePitch) j["preservePitch"] = false;  // format 5 (absent = on)
     if (!c.anchored.empty()) {
         json a = json::array();
         for (const auto& x : c.anchored) a.push_back(clipJson(x));
@@ -262,6 +263,9 @@ Clip clipFrom(const json& j) {
                              [](const SpeedSegment& a, const SpeedSegment& b) { return a.begin < b.begin; });
         }
     }
+    // Absent (every file before format 5, and clips with the option on): on. Older projects
+    // played retimed audio pitch-shifted; they now get the pitch-preserving default too.
+    c.preservePitch = j.value("preservePitch", true);
     if (j.contains("anchored"))
         for (const auto& x : j["anchored"]) c.anchored.push_back(clipFrom(x));
     if (j.contains("spine"))
@@ -398,6 +402,12 @@ bool usesRamps(const std::vector<Clip>& v) {
     return false;
 }
 
+bool turnsPitchOff(const std::vector<Clip>& v) {
+    for (const auto& c : v)
+        if (!c.preservePitch || turnsPitchOff(c.anchored) || turnsPitchOff(c.spine)) return true;
+    return false;
+}
+
 }  // namespace
 
 std::string projectToJson(const Project& p, const fs::path& projectFile) {
@@ -408,9 +418,16 @@ std::string projectToJson(const Project& p, const fs::path& projectFile) {
     bool ramps = false;
     for (const auto& s : p.sequences) ramps = ramps || usesRamps(s.primary);
     for (const auto& [id, def] : p.compounds) ramps = ramps || usesRamps(def.primary);
-    // Version 4 only with multicam clips or speed ramps (older builds would play them wrong),
-    // 3 only with compound clips, otherwise 2.
-    j["version"] = !p.multicams.empty() || ramps ? Project::kFormatVersion : !p.compounds.empty() ? 3 : 2;
+    bool pitchOff = false;
+    for (const auto& s : p.sequences) pitchOff = pitchOff || turnsPitchOff(s.primary);
+    for (const auto& [id, def] : p.compounds) pitchOff = pitchOff || turnsPitchOff(def.primary);
+    // Version 5 only with Preserve Pitch turned off somewhere (a version-4 build would lose
+    // it on re-save), 4 only with multicam clips or speed ramps (older builds would play them
+    // wrong), 3 only with compound clips, otherwise 2.
+    j["version"] = pitchOff                             ? 5
+                   : !p.multicams.empty() || ramps      ? 4
+                   : !p.compounds.empty()               ? 3
+                                                        : 2;
     j["name"] = p.name;
     j["nextId"] = p.nextId;
     json assets = json::array();

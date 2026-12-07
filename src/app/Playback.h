@@ -9,10 +9,18 @@
 // Without an audio device the clock falls back to a monotonic timer; the audio worker
 // still mixes (the ring is drained at the wall-clock rate) so level meters keep working.
 //
-// Level meters: the audio worker measures every mixed block (peak, sum of squares per
-// channel, tagged with its timeline sample). A 30 Hz timer reports the blocks that have
-// been *heard* by now (the audio clock, i.e. after the ring and device buffers), so the
-// meters move with the sound, not ahead of it.
+// Speeds other than 1x (J/K/L shuttle, setRate) are audible (media/TransportAudio.h):
+// 0 < rate <= 4 plays the timeline time-stretched (normal pitch), faster forward speeds
+// play short pitch-correct grains from the current position, reverse plays reversed
+// grains (exactly the reversed audio at -1x). The device consumes output samples at 1x
+// while the timeline advances at `rate`, so the clock is
+//   position = play start + rate x (output time heard by the device),
+// with the same buffer compensation and smoothing as at 1x (heardTicks()).
+//
+// Level meters: the audio worker measures every block it hands to the device (peak, sum
+// of squares per channel, tagged with its output sample). A 30 Hz timer reports the
+// blocks that have been *heard* by now (after the ring and device buffers), so the
+// meters move with the sound, not ahead of it, at any playback speed.
 #pragma once
 
 #include "Document.h"
@@ -83,7 +91,8 @@ public:
         rate_ = 1.0;
         play();
     }
-    // Playback speed: 1 = normal with audio; other values (incl. negative = reverse) are silent.
+    // Playback speed: 1 = normal; 0 < rate <= 4 time-stretched audio at normal pitch; faster
+    // forward speeds play scrub grains; negative = reverse (reversed grains).
     void setRate(double rate);
     void shuttle(int direction);  // J (-1) / L (+1) semantics
     double rate() const { return rate_; }
@@ -117,6 +126,7 @@ private:
     void audioLoop();
     void onTick();
     Ticks clockNow() const;
+    Ticks heardTicks() const;  // output (device) time heard since the play session started
     void startAudio(Ticks from);
     void stopAudio();
     void stopWorkersPlayback();
@@ -150,6 +160,7 @@ private:
     QElapsedTimer wallClock_;
     std::atomic<bool> playing_{false};
     double rate_ = 1.0;
+    double playRate_ = 1.0;  // rate of the current play session (written under mutex_)
     std::atomic<int> direction_{1};
     bool renderExhausted_ = false;  // guarded by mutex_
     Ticks playStart_ = 0;
@@ -171,14 +182,14 @@ private:
 
     // Level metering (blocks written by the audio worker, read by the main thread).
     struct MeterBlock {
-        int64_t end = 0;  // timeline sample after the block
+        int64_t end = 0;  // output sample (since the play start) after the block
         int frames = 0;
         float peak[2] = {0, 0};
         double sumSq[2] = {0, 0};
     };
     std::mutex meterMutex_;
     std::deque<MeterBlock> meterBlocks_;  // guarded by meterMutex_, bounded
-    int64_t meterReported_ = INT64_MIN;   // main thread: end of the last block counted for peaks
+    int64_t meterReported_ = 0;           // main thread: end of the last block counted for peaks
     QTimer meterTimer_;
     int meterIdleTicks_ = 0;
     AudioLevels levels_{{kMeterFloorDb, kMeterFloorDb}, {kMeterFloorDb, kMeterFloorDb}};

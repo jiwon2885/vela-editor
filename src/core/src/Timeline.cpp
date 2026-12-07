@@ -872,6 +872,13 @@ EditResult Timeline::setSpeed(ObjectId id, Rational speed) {
     return {};
 }
 
+EditResult Timeline::setPreservePitch(ObjectId id, bool on) {
+    Clip* c = clipById(id);
+    if (!c || c->kind != ClipKind::Media) return EditResult::fail("Select a media clip");
+    c->preservePitch = on;
+    return {};
+}
+
 // ---------------------------------------------------------------------------------
 // Speed ramps
 // ---------------------------------------------------------------------------------

@@ -156,6 +156,9 @@ private:
     void newMulticamFromBrowser();
     void updateAngleViewer();
     void speedRampSelection(Rational target, const QString& label);
+    // Clip > Retime > Preserve Pitch (checkable): sets Clip::preservePitch on the targets.
+    void setPreservePitchSelection(bool on);
+    void updatePreservePitchAction();
     void bladeSpeed();
 
     Document* doc_;
@@ -204,6 +207,7 @@ private:
     QToolButton* playBtn_ = nullptr;
     QComboBox* quality_ = nullptr;
     QAction* undoAct_ = nullptr;
+    QAction* preservePitchAct_ = nullptr;
     QAction* redoAct_ = nullptr;
     QAction* snapAct_ = nullptr;
     QAction* selectToolAct_ = nullptr;

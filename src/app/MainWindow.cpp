@@ -502,6 +502,13 @@ void MainWindow::buildActions() {
     add(retime, tr("Speed Ramp to 0%"), QKeySequence(), [this] { speedRampSelection({0, 1}, tr("Speed Ramp to 0%")); });
     add(retime, tr("Speed Ramp to 50%"), QKeySequence(), [this] { speedRampSelection({1, 2}, tr("Speed Ramp to 50%")); });
     add(retime, tr("Speed Ramp to 200%"), QKeySequence(), [this] { speedRampSelection({2, 1}, tr("Speed Ramp to 200%")); });
+    retime->addSeparator();
+    preservePitchAct_ = add(retime, tr("Preserve Pitch"), QKeySequence(),
+                            [this] { setPreservePitchSelection(preservePitchAct_->isChecked()); });
+    preservePitchAct_->setCheckable(true);
+    preservePitchAct_->setChecked(true);
+    preservePitchAct_->setToolTip(tr("Retimed audio keeps its pitch (time-stretched); off: the pitch follows the speed"));
+    connect(retime, &QMenu::aboutToShow, this, &MainWindow::updatePreservePitchAction);
     clip->addSeparator();
     add(clip, tr("Trim Start to Playhead"), QKeySequence("Alt+["), [this] { trimToPlayhead(true); });
     add(clip, tr("Trim End to Playhead"), QKeySequence("Alt+]"), [this] { trimToPlayhead(false); });
@@ -806,6 +813,7 @@ void MainWindow::updateActions() {
     redoAct_->setEnabled(doc_->canRedo());
     undoAct_->setText(doc_->canUndo() ? tr("&Undo %1").arg(doc_->undoLabel()) : tr("&Undo"));
     redoAct_->setText(doc_->canRedo() ? tr("&Redo %1").arg(doc_->redoLabel()) : tr("&Redo"));
+    updatePreservePitchAction();
 }
 
 void MainWindow::updateTimecode(Ticks t) {
@@ -1431,6 +1439,37 @@ void MainWindow::speedRampSelection(Rational target, const QString& label) {
             if (auto r = tl.speedRampTo(id, target); !r) return r;
         return {};
     }));
+}
+
+void MainWindow::setPreservePitchSelection(bool on) {
+    std::vector<ObjectId> ids;
+    for (ObjectId id : commandTargets()) {
+        auto pc = doc_->timeline().find(id);
+        if (pc && pc->clip->kind == ClipKind::Media) ids.push_back(id);
+    }
+    if (ids.empty()) {
+        updatePreservePitchAction();
+        return statusBar()->showMessage(tr("Select a media clip to change Preserve Pitch"), 3000);
+    }
+    report(doc_->edit(on ? tr("Preserve Pitch On") : tr("Preserve Pitch Off"), [&](Timeline& tl) -> EditResult {
+        for (ObjectId id : ids)
+            if (auto r = tl.setPreservePitch(id, on); !r) return r;
+        return {};
+    }));
+    updatePreservePitchAction();
+}
+
+// Checked when every targeted media clip preserves pitch (the default when none is targeted).
+void MainWindow::updatePreservePitchAction() {
+    if (!preservePitchAct_) return;
+    bool any = false, all = true;
+    for (ObjectId id : commandTargets()) {
+        auto pc = doc_->timeline().find(id);
+        if (!pc || pc->clip->kind != ClipKind::Media) continue;
+        any = true;
+        all = all && pc->clip->preservePitch;
+    }
+    preservePitchAct_->setChecked(!any || all);
 }
 
 void MainWindow::bladeSpeed() {

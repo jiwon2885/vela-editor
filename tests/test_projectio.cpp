@@ -343,3 +343,58 @@ TEST_CASE("speed ramps, multicam clips and start timecodes survive a save/load r
     Project q3;
     CHECK_FALSE(projectFromJson(projectToJson(damaged), q3));
 }
+
+TEST_CASE("Preserve Pitch survives a save/load round trip (format 5 only when off); older files load with it on") {
+    Project p = sampleProject();
+    Sequence& s = p.sequences[0];
+    Timeline tl(s, p.nextId);
+    const ObjectId first = s.primary[0].id;
+    REQUIRE(tl.setSpeed(first, Rational(2, 1)));
+    // On (the default) is not written: the file stays readable by version-2 builds.
+    REQUIRE(s.primary[0].preservePitch);
+    std::string json = projectToJson(p);
+    CHECK(json.find("preservePitch") == std::string::npos);
+    CHECK(json.find("\"version\": 2") != std::string::npos);
+    // Off: written, and the file is version 5 (a version-4 build would drop the setting).
+    REQUIRE(tl.setPreservePitch(first, false));
+    CHECK_FALSE(tl.setPreservePitch(s.primary.size() + 1000, false));  // unknown clip
+    json = projectToJson(p);
+    CHECK(json.find("\"preservePitch\": false") != std::string::npos);
+    CHECK(json.find("\"version\": 5") != std::string::npos);
+    Project q;
+    auto r = projectFromJson(json, q);
+    INFO(r.error);
+    REQUIRE(r);
+    CHECK(q.sequences[0] == p.sequences[0]);
+    CHECK_FALSE(q.sequences[0].primary[0].preservePitch);
+    CHECK(q.sequences[0].primary[1].preservePitch);
+    CHECK(projectToJson(q) == json);
+    // A connected clip with the option off also makes the file version 5.
+    Project c = sampleProject();
+    c.sequences[0].primary[0].anchored.push_back(c.sequences[0].primary[1]);
+    c.sequences[0].primary[0].anchored.back().id = c.allocateId();
+    c.sequences[0].primary[0].anchored.back().lane = 1;
+    c.sequences[0].primary[0].anchored.back().preservePitch = false;
+    CHECK(projectToJson(c).find("\"version\": 5") != std::string::npos);
+    // Files written before format 5 (no key) load with Preserve Pitch on, retimed or not.
+    std::string old = projectToJson(sampleProject());
+    REQUIRE(old.find("\"version\": 2") != std::string::npos);
+    Project o;
+    REQUIRE(projectFromJson(old, o));
+    for (const auto& clip : o.sequences[0].primary) CHECK(clip.preservePitch);
+    // A version-4 file with a retimed clip.
+    Project v4 = sampleProject();
+    Timeline t4(v4.sequences[0], v4.nextId);
+    REQUIRE(t4.addSpeedSegment(v4.sequences[0].primary[0].id, v4.sequences[0].primary[0].start + kTicksPerSecond / 2));
+    REQUIRE(t4.setSegmentSpeed(v4.sequences[0].primary[0].id, 1, Rational(2, 1)));
+    const std::string j4 = projectToJson(v4);
+    REQUIRE(j4.find("\"version\": 4") != std::string::npos);
+    Project o4;
+    REQUIRE(projectFromJson(j4, o4));
+    CHECK(o4.sequences[0].primary[0].preservePitch);
+    // Media clips only.
+    Sequence ts;
+    Timeline tt(ts, p.nextId);
+    REQUIRE(tt.append(tt.makeGap(kTicksPerSecond)));
+    CHECK_FALSE(tt.setPreservePitch(ts.primary[0].id, false));
+}

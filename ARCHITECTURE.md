@@ -35,6 +35,7 @@ FFmpeg directly. MLT was evaluated on paper but not prototyped; see RESEARCH.md 
 │ MediaWriter  exportSequence  encoder selection   TestMedia (frame-code media)  │
 │ createProxy (proxy media, Proxy.h)  Stabilize (analysis + warp)  Plugins (C ABI)│
 │ Sync (multicam: audio cross-correlation, timecode)                              │
+│ TimeStretch (WSOLA, pitch-preserving)  TransportAudio (J/K/L shuttle audio)     │
 └───────────────────────────────┬─────────────────────────────────────────────────┘
 ┌───────────────────────────────▼──── src/core (pure C++20) ─────────────────────┐
 │ Time (ticks, FrameRate, mulDiv)  Model (Project/Asset/Sequence/Clip)            │
@@ -136,7 +137,9 @@ slower than whisper.cpp's native builds (measured: tiny model, 11 s of speech in
   `mulDivRound(length, num, den)`, so a boundary is exact to ±0.5 tick per segment). Segment edits first
   normalise the ramp to the visible range (first segment at `start`, picture unchanged). Changing a segment's
   speed keeps its media (length × old/new, whole timeline frames; the rounding moves later media by less than
-  one frame × speed) and ripples; holds keep their length. **Reverse (B-029):** `mediaTime` is the continuous
+  one frame × speed) and ripples; holds keep their length. **Preserve Pitch:** `Clip::preservePitch` (default
+  on) makes the mixer time-stretch forward-retimed audio instead of resampling it (see Audio pipeline).
+  **Reverse (B-029):** `mediaTime` is the continuous
   position and `mediaSpan` the interval it covers; a reverse clip traverses its span as (a, b], so
   `displayTime(l, mediaRate)` returns the start of the media frame containing `mediaTime(l) - 1 tick` — the
   first frame of a reversed clip is the span's last frame and its last frame the span's first.
@@ -149,7 +152,9 @@ slower than whisper.cpp's native builds (measured: tiny model, 11 s of speech in
   Revisit with command diffs if projects grow beyond ~10k clips.
 - **Project file:** JSON with `format: "vela.project"` and `version` (2; 3 only when the project has
   compound definitions, stored in a top-level `compounds` array in the sequence format, so projects without
-  them stay readable by version-2 builds; both load). Saves are atomic
+  them stay readable by version-2 builds; both load; 4 with multicam clips or speed ramps; 5 only when a clip
+  has Preserve Pitch turned off, stored as `"preservePitch": false` — absent means on, so every older file
+  loads with it on, and a version-4 build cannot drop the setting by re-saving). Saves are atomic
   (temp file + fsync + rename/MoveFileEx). Asset paths are stored absolute and relative to the project.
   Loading falls back to the relative path, so a project folder moved together with its media still works.
 
@@ -190,6 +195,15 @@ slower than whisper.cpp's native builds (measured: tiny model, 11 s of speech in
   coalesced: the latest request wins. Edits during playback swap the snapshot and re-render the queue.
   Without an audio device the clock is a monotonic timer, and the ring is still filled by the audio worker
   and drained at the wall-clock rate, so the mixer path (and the level meters) run the same way.
+- **Shuttle audio (J/K/L, any rate):** the audio worker renders through `TransportAudio` (media, no Qt):
+  output sample j plays timeline sample `start + rate·j`. 1x is the plain mix; 0 < rate ≤ 4 is the sequential
+  mix time-stretched by the WSOLA `TimeStretcher` (normal pitch); faster forward speeds play 70 ms Hann grains
+  (50 % overlap) mixed at the current position at 1x pitch ("scrub"); reverse plays the same grains with
+  reversed content (at −1x exactly the reversed mix), up to −4x from a cache mixed backwards in 1 s blocks.
+  Scrub grains and reverse blocks are random-access mixes whose clip effect pre-roll is capped at 50 ms
+  (`AudioMixer::setPrerollLimit`). The device consumes output at 1x, so the clock is
+  `play start + rate × heard output time` (`heardTicks()`: consumed minus device buffer, smoothed as above);
+  the meters tag blocks with output samples, so they show what is playing at any rate.
 - **Export:** `exportSequence` runs the same renderer and mixer per frame, so preview and export match.
   It encodes with the first encoder that opens from a platform list, supports cancel, reports progress
   and ETA, and deletes partial files.
@@ -322,7 +336,8 @@ chunks), export (one video frame per call), AI analysis and tests all call it. P
 
 1. **Layout:** every audible clip overlapping the region (primary, connected, storylines) becomes a span;
    primary transitions extend both neighbours over the transition region.
-2. **Per clip:** decode (`AudioDecoder`, 48 kHz float, sample-accurate) → retime (linear resampling) →
+2. **Per clip:** decode (`AudioDecoder`, 48 kHz float, sample-accurate) → retime (Preserve Pitch: WSOLA time
+   stretching, see below; off, reverse or 100 %: linear resampling) →
    **clip audio effects** (`Clip::audioEffects`, `media/AudioEffects.h`) → volume (incl. keyframes),
    edge fades, equal-power transition crossfades → sum.
 3. **Master bus:** peak limiter at −1 dBFS (instant attack, 50 ms release, stereo-linked) when
@@ -366,8 +381,30 @@ Bins whose power exceeds the noise by less than 3–12 dB (`sensitivity` 0..1) a
 window is treated as noise, and the first ~1 s of a clip has no noise estimate yet (it learns from the
 quietest frames). Measured: tone bursts in white noise, SNR +14.5 dB, tone level within 0.01 dB.
 
-**Level meters.** The playback audio worker measures every mixed 256-sample block (peak and sum of squares
-per channel, tagged with its timeline sample) into a bounded, mutex-guarded queue. A 30 Hz timer on the
+**Time stretching (Preserve Pitch, `media/TimeStretch.h`).** Own WSOLA implementation (no Rubber Band, GPL;
+no SoundTouch). Frames of N = 1024 samples at 48 kHz (21.3 ms; scaled with the rate), periodic Hann window,
+hop H = N/2 (windows sum to exactly 1), search radius D = 384 (8 ms). Frame k covers output
+[kH, kH + N) and is centred on output sample kH + H: its nominal source start is `map(kH + H) − H`, so the
+content latency is zero. The shift δ ∈ [−D, D] maximises the normalised cross-correlation of the frame's
+first half with the previous frame's natural continuation (channels summed: every channel splices at the
+same point, no stereo smear), minus a 1e-3·|δ|/D tie-break towards 0 and a penalty (up to 2) for skipping
+source samples louder than the overlap beyond the nominal advance (keeps short transients at ≤ 2x). Search
+is direct (prefix-sum energies, 8-lane dot products). Position bound (no drift, nothing accumulates): output
+sample j carries content from within |1 − speed|·H + D source samples of `map(j)`, i.e. ≤ 9.3 ms at 2x
+(measured 4.0–4.8 ms over 20 s) and ≤ 26.7 ms at 0.5x (measured 10.7 ms: transients sound early in slow
+motion, at frame edges). Above ~4x the source frames no longer overlap: grain skipping, still pitch-correct.
+*In the mixer* each pitch-preserved clip instance has a `StretchEntry` (stretcher + its own `AudioDecoder`,
+so the media is read as one contiguous stream); `map(j) = mediaTime(anchorLocal + j samples)` in samples, so
+constant speeds and every ramp segment (continuous mapping across boundaries) use the exact retime math;
+holds are zeroed. Consecutive calls continue the stretcher (output identical for any chunking, tested
+bit-exact); any other start (seek, first use, an edit that moved the clip) re-anchors it at that position:
+same positions, pitch and level as uninterrupted rendering, but different splice points (tested bounds: burst
+onsets within 10 ms, tone within 1 %, 20 ms tone RMS within 1.5 dB; two seeks to one position are identical).
+Entries not rendered in a call are dropped. Reverse clips keep linear resampling (pitch follows |speed|).
+Measured (`vela-cli bench`, PERFORMANCE.md): one stretched stereo clip mixes at 129x realtime, four at 35x.
+
+**Level meters.** The playback audio worker measures every output 256-sample block (peak and sum of squares
+per channel, tagged with its output sample since the play start) into a bounded, mutex-guarded queue. A 30 Hz timer on the
 main thread reports only blocks the audio clock says have been heard (device position minus its buffer),
 so the meter moves with the sound: peak since the previous report and RMS over 300 ms, as
 `PlaybackEngine::levelsChanged` / `levels()`. `AudioMeter` (app) draws −60..0 dBFS bars with peak hold
