@@ -7,6 +7,7 @@
 // (tested in test_media.cpp).
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 struct AVFrame;
