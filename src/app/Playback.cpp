@@ -535,11 +535,16 @@ void PlaybackEngine::videoLoop() {
             int64_t idx = nextRenderIndex_;
             // Shuttle faster than the display can show (e.g. 8x of 30 fps = 240 frames/s):
             // render every n-th frame so at most kMaxShuttleFps are rendered; the skipped
-            // ones could never be seen and are not counted as dropped. 1x is unchanged.
+            // ones could never be seen and are not counted as dropped. When frames take longer
+            // than that to render, the rate follows the measured render time instead, so the
+            // picture moves in even steps rather than rendering late and jumping. 1x is unchanged.
             int64_t stride = 1;
-            if (std::abs(playRate_) > 1.0)
+            if (std::abs(playRate_) > 1.0) {
+                double maxFps = kMaxShuttleFps;
+                if (shuttleEmaMs_ > 0) maxFps = std::clamp(900.0 / shuttleEmaMs_, 8.0, kMaxShuttleFps);
                 stride = std::max<int64_t>(
-                    1, int64_t(std::ceil(std::abs(playRate_) * seq.format.frameRate.toDouble() / kMaxShuttleFps - 1e-9)));
+                    1, int64_t(std::ceil(std::abs(playRate_) * seq.format.frameRate.toDouble() / maxFps - 1e-9)));
+            }
             nextRenderIndex_ += dir * stride;
             Ticks t = seq.format.frameRate.frameToTicks(idx);
             if (idx < 0 || t >= sequenceDuration(seq)) {  // ran off either end: wait for onTick to stop
@@ -557,6 +562,7 @@ void PlaybackEngine::videoLoop() {
             rt.start();
             QImage q = renderSafe(*snap, t, pw, ph);
             const double renderMs = double(rt.nsecsElapsed()) * 1e-6;
+            if (std::abs(playRate_) > 1.0) shuttleEmaMs_ = shuttleEmaMs_ <= 0 ? renderMs : shuttleEmaMs_ * 0.8 + renderMs * 0.2;
             if (gen != adaptGen) {  // new play session or seek: skip the decoder warm-up frames
                 adaptGen = gen;
                 warmup = 3;
