@@ -115,6 +115,16 @@ struct Effect {
     bool operator==(const Effect&) const = default;
 };
 
+// Title in/out animation presets, applied at render time from the clip-local time (see
+// media/Render.h titleAnimationAt). Stable names are used in project files.
+enum class TextAnimation { None, Fade, SlideUp, SlideLeft, Scale, Typewriter };
+inline constexpr TextAnimation kTextAnimations[] = {TextAnimation::None,      TextAnimation::Fade,
+                                                    TextAnimation::SlideUp,   TextAnimation::SlideLeft,
+                                                    TextAnimation::Scale,     TextAnimation::Typewriter};
+const char* textAnimationName(TextAnimation a);   // "none", "fade", "slide-up", ... (file format id)
+const char* textAnimationLabel(TextAnimation a);  // "None", "Slide Up", ... (UI)
+TextAnimation textAnimationFromName(const std::string& s);  // unknown -> None
+
 struct TitleSettings {
     std::string text = "Title";
     std::string font = "";       // family; empty = default sans-serif
@@ -126,6 +136,12 @@ struct TitleSettings {
     bool bold = true;
     int align = 1;               // 0 left, 1 centre, 2 right
     double x = 0.0, y = -0.35;   // anchor in normalised frame units (centre = 0,0; +y up)
+    // Animation at the start (in) and end (out) of the clip; durations are clamped to the
+    // clip duration at render time.
+    TextAnimation animIn = TextAnimation::None;
+    TextAnimation animOut = TextAnimation::None;
+    Ticks animInDuration = kTicksPerSecond / 2;
+    Ticks animOutDuration = kTicksPerSecond / 2;
     bool operator==(const TitleSettings&) const = default;
 };
 

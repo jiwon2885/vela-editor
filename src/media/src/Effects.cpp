@@ -12,20 +12,27 @@
 //    passes); each pixel gets exactly the serial arithmetic, so output is thread-count
 //    independent.
 #include "vela/media/Effects.h"
+#include "vela/media/Stabilize.h"
 
+#include "EffectRegistry.h"
 #include "Parallel.h"
+
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <locale>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 
@@ -83,10 +90,14 @@ void forPixelRanges(size_t pixels, int width, F&& fn) {
 }
 
 // ---- Registry --------------------------------------------------------------------
+// Built-ins first, then plug-in effects appended at startup. Capacity is reserved once so
+// appending never reallocates: findEffect() pointers and references stay valid.
+constexpr size_t kMaxRegisteredEffects = 1024;
 
-const std::vector<EffectSpec>& registry() {
-    static const std::vector<EffectSpec> specs = [] {
+std::vector<EffectSpec>& registryStorage() {
+    static std::vector<EffectSpec> specs = [] {
         std::vector<EffectSpec> s;
+        s.reserve(kMaxRegisteredEffects);
         s.push_back({"color", "Color Adjust", "Color",
                      {{"exposure", "Exposure", -3, 3, 0},
                       {"contrast", "Contrast", -1, 1, 0},
@@ -140,9 +151,62 @@ const std::vector<EffectSpec>& registry() {
                                                          {"invert", "Invert", 0, 1, 0}};
         s.push_back({"mask-rect", "Shape Mask (Rectangle)", "Masks", maskParams, false});
         s.push_back({"mask-ellipse", "Shape Mask (Ellipse)", "Masks", maskParams, false});
+        // Curves: the control points live in Effect::data (CurveSet JSON, edited with the
+        // Inspector's curve editor); `mix` blends the result with the input.
+        s.push_back({"curves", "Color Curves", "Color", {{"mix", "Mix", 0, 1, 1}}, false});
+        // Secondary correction of one hue range (HSL): centre and half-width of the fully
+        // selected range in degrees, a soft falloff beyond it, then hue shift, saturation
+        // multiplier and lightness offset weighted by the selection.
+        s.push_back({"hue-sat", "Hue/Saturation (Hue Range)", "Color",
+                     {{"hue", "Hue", 0, 360, 0},
+                      {"range", "Range", 0, 180, 30},
+                      {"softness", "Softness", 0, 180, 30},
+                      {"hue_shift", "Hue Shift", -180, 180, 0},
+                      {"saturation", "Saturation", 0, 2, 1},
+                      {"lightness", "Lightness", -1, 1, 0}},
+                     false});
+        // Stabilization: per-frame motion from an analysis pass in Effect::data
+        // (Stabilize.h); the camera path is smoothed and the difference corrected at render.
+        s.push_back({"stabilize", "Stabilization", "Transform",
+                     {{"smoothness", "Smoothness", 0, 1, 0.5},
+                      {"zoom", "Extra Zoom", 0, 1, 0},
+                      {"auto_zoom", "Auto Zoom (hide borders)", 0, 1, 1},
+                      {"rotation", "Correct Rotation", 0, 1, 1}},
+                     false});
         return s;
     }();
     return specs;
+}
+
+const std::vector<EffectSpec>& registry() { return registryStorage(); }
+
+// Plug-in (C ABI) implementations by effect type; appended together with the spec.
+struct ExternalEntry {
+    std::string type;
+    detail::ExternalEffect fx;
+};
+std::vector<ExternalEntry>& externalEffects() {
+    static std::vector<ExternalEntry> v = [] {
+        std::vector<ExternalEntry> x;
+        x.reserve(kMaxRegisteredEffects);
+        return x;
+    }();
+    return v;
+}
+const detail::ExternalEffect* findExternal(const std::string& type) {
+    for (const auto& e : externalEffects())
+        if (e.type == type) return &e.fx;
+    return nullptr;
+}
+
+// A project may use plug-in effects that are not installed here: they render as no-op;
+// each missing type is reported once (stderr) so logs explain the difference.
+void warnMissingEffect(const std::string& type) {
+    static std::mutex m;
+    static std::set<std::string> warned;
+    std::lock_guard l(m);
+    if (warned.size() < 256 && warned.insert(type).second)
+        std::fprintf(stderr, "vela: effect '%s' is not installed; it is rendered as no effect\n", type.c_str());
 }
 
 // Evaluates parameters of one effect instance at time t, clamped to the spec range.
@@ -792,6 +856,106 @@ void applyBlackWhite(Image& img, const Params& p) {
     });
 }
 
+// ---- Curves -------------------------------------------------------------------------
+// Per channel: out = C_c(M(x)) (master first, then the channel curve), baked into one
+// 256-entry table per channel per frame; `mix` blends with the input value.
+void applyCurves(Image& img, const Effect& e, const Params& p) {
+    const double mix = p("mix");
+    if (mix <= 0.0 || e.data.empty()) return;
+    CurveSet set;
+    if (!parseCurves(e.data, set)) return;
+    const Curve* chan[3] = {&set.red, &set.green, &set.blue};
+    std::array<std::array<uint8_t, 256>, 3> tab{};
+    bool identity = true;
+    for (size_t c = 0; c < 3; ++c) {
+        for (size_t i = 0; i < 256; ++i) {
+            const double x = double(i) / 255.0;
+            const double v = evalCurve(*chan[c], evalCurve(set.master, x));
+            tab[c][i] = toByte(double(i) + (v * 255.0 - double(i)) * mix);
+            identity = identity && tab[c][i] == i;
+        }
+    }
+    if (identity) return;
+    applyTables(img, tab[0].data(), tab[1].data(), tab[2].data());
+}
+
+// ---- Hue / saturation (secondary, HSL) ----------------------------------------------
+// Selection weight w = (1 - smoothstep(range, range + softness, hue distance)) times a
+// chroma ramp (greys have no hue and are never selected). Then
+//   h' = h + w * shift;  s' = s * (1 + w * (saturation - 1));
+//   l' = l + w * lightness * (lightness > 0 ? 1 - l : l).
+// Pixels with w == 0 are left bit-identical.
+float hueToRgb(float p, float q, float t) {
+    if (t < 0.f) t += 1.f;
+    if (t > 1.f) t -= 1.f;
+    if (t < 1.f / 6.f) return p + (q - p) * 6.f * t;
+    if (t < 0.5f) return q;
+    if (t < 2.f / 3.f) return p + (q - p) * (2.f / 3.f - t) * 6.f;
+    return p;
+}
+
+void applyHueSat(Image& img, const Params& p) {
+    const float center = static_cast<float>(p("hue")), range = static_cast<float>(p("range"));
+    const float soft = static_cast<float>(p("softness")), shift = static_cast<float>(p("hue_shift"));
+    const float sat = static_cast<float>(p("saturation")), light = static_cast<float>(p("lightness"));
+    if (shift == 0.f && sat == 1.f && light == 0.f) return;
+    constexpr float inv255 = 1.f / 255.f;
+    forPixelRanges(pixelCount(img), img.width, [&](size_t first, size_t n) {
+        uint8_t* px = img.pixels.data() + first * 4;
+        for (size_t i = 0; i < n; ++i, px += 4) {
+            const float r = px[0] * inv255, g = px[1] * inv255, b = px[2] * inv255;
+            const float mx = std::max(r, std::max(g, b)), mn = std::min(r, std::min(g, b));
+            const float chroma = mx - mn;
+            if (chroma <= 1e-6f) continue;
+            float hue;
+            if (mx == r) {
+                hue = (g - b) / chroma * 60.f;
+                if (hue < 0.f) hue += 360.f;
+            } else if (mx == g) {
+                hue = (b - r) / chroma * 60.f + 120.f;
+            } else {
+                hue = (r - g) / chroma * 60.f + 240.f;
+            }
+            float d = std::abs(hue - center);
+            if (d > 180.f) d = 360.f - d;
+            const float w = (1.f - smoothstep(range, range + soft, d)) * smoothstep(0.f, 0.1f, chroma);
+            if (w <= 0.f) continue;
+            const float l = (mx + mn) * 0.5f;
+            float s = l > 0.5f ? chroma / (2.f - mx - mn) : chroma / (mx + mn);
+            float h = hue + w * shift;
+            h = std::fmod(h, 360.f);
+            if (h < 0.f) h += 360.f;
+            s = std::clamp(s * (1.f + w * (sat - 1.f)), 0.f, 1.f);
+            float l2 = l + w * light * (light > 0.f ? 1.f - l : l);
+            l2 = std::clamp(l2, 0.f, 1.f);
+            const float q = l2 < 0.5f ? l2 * (1.f + s) : l2 + s - l2 * s;
+            const float pp = 2.f * l2 - q;
+            const float hk = h / 360.f;
+            px[0] = toByte(hueToRgb(pp, q, hk + 1.f / 3.f) * 255.f);
+            px[1] = toByte(hueToRgb(pp, q, hk) * 255.f);
+            px[2] = toByte(hueToRgb(pp, q, hk - 1.f / 3.f) * 255.f);
+        }
+    });
+}
+
+// ---- Plug-in effects ------------------------------------------------------------------
+// The plug-in modifies the frame in place; on failure (non-zero return) the original is
+// restored. Parameter values are passed in the spec's order, clamped to their ranges.
+void applyExternal(Image& img, const detail::ExternalEffect& fx, const EffectSpec& spec, const Params& p, Ticks t) {
+    if (!fx.apply) return;
+    std::vector<double> values;
+    values.reserve(spec.params.size());
+    for (const auto& ps : spec.params) values.push_back(p(ps.name.c_str()));
+    const std::vector<uint8_t> backup = img.pixels;
+    VelaImage vi{img.pixels.data(), img.width, img.height, img.width * 4, img.hasAlpha ? 1 : 0};
+    const int32_t rc = fx.apply(fx.userData, &vi, values.data(), uint32_t(values.size()), double(t) / double(kTicksPerSecond));
+    if (rc != 0) {
+        img.pixels = backup;
+        return;
+    }
+    if (vi.has_alpha) img.hasAlpha = true;
+}
+
 // ---- Scopes helpers ----------------------------------------------------------------
 constexpr uint8_t kScopeBg = 16;
 
@@ -1023,12 +1187,21 @@ Effect makeEffect(const std::string& type) {
     return e;
 }
 
-void applyEffect(const Effect& e, Image& img, Ticks t) {
+void applyEffect(const Effect& e, Image& img, Ticks t) { applyEffect(e, img, t, t); }
+
+void applyEffect(const Effect& e, Image& img, Ticks t, Ticks mediaTime) {
     if (!e.enabled || img.empty()) return;
     if (img.pixels.size() < pixelCount(img) * 4) return;
     const EffectSpec* spec = findEffect(e.type);
-    if (!spec) return;
+    if (!spec) {
+        warnMissingEffect(e.type);
+        return;
+    }
     const Params p(e, *spec, t);
+    if (const detail::ExternalEffect* fx = findExternal(e.type)) {
+        applyExternal(img, *fx, *spec, p, t);
+        return;
+    }
     const std::string& ty = e.type;
     if (ty == "color") applyColor(img, p);
     else if (ty == "color-wheels") applyColorWheels(img, p);
@@ -1042,11 +1215,153 @@ void applyEffect(const Effect& e, Image& img, Ticks t) {
     else if (ty == "black-white") applyBlackWhite(img, p);
     else if (ty == "mask-rect") applyShapeMask(img, p, false);
     else if (ty == "mask-ellipse") applyShapeMask(img, p, true);
+    else if (ty == "curves") applyCurves(img, e, p);
+    else if (ty == "hue-sat") applyHueSat(img, p);
+    else if (ty == "stabilize") {
+        // Smoothness shapes the whole camera path, so its static value is used (keyframes
+        // would make the path depend on the frame being rendered).
+        StabilizeParams sp;
+        const auto sm = e.params.find("smoothness");
+        sp.smoothness = clampD(sm == e.params.end() || !std::isfinite(sm->second.value) ? 0.5 : sm->second.value, 0, 1);
+        sp.zoom = p("zoom");
+        sp.autoZoom = p("auto_zoom") >= 0.5;
+        sp.rotation = p("rotation") >= 0.5;
+        applyStabilization(img, e.data, sp, mediaTime);
+    }
 }
 
 void applyEffects(const std::vector<Effect>& effects, Image& img, Ticks t) {
-    for (const auto& e : effects) applyEffect(e, img, t);
+    for (const auto& e : effects) applyEffect(e, img, t, t);
 }
+
+void applyEffects(const std::vector<Effect>& effects, Image& img, Ticks t, Ticks mediaTime) {
+    for (const auto& e : effects) applyEffect(e, img, t, mediaTime);
+}
+
+// ---- Curves ---------------------------------------------------------------------------
+
+Curve normalizeCurve(Curve c) {
+    c.erase(std::remove_if(c.begin(), c.end(), [](const CurvePoint& q) { return !std::isfinite(q.x) || !std::isfinite(q.y); }),
+            c.end());
+    for (auto& q : c) {
+        q.x = clampD(q.x, 0.0, 1.0);
+        q.y = clampD(q.y, 0.0, 1.0);
+    }
+    std::stable_sort(c.begin(), c.end(), [](const CurvePoint& a, const CurvePoint& b) { return a.x < b.x; });
+    Curve out;
+    for (const auto& q : c) {
+        if (!out.empty() && q.x - out.back().x < 1.0 / 255.0) out.back() = q;  // the later one wins
+        else out.push_back(q);
+    }
+    if (out.size() > size_t(kMaxCurvePoints)) out.resize(size_t(kMaxCurvePoints));
+    return out;
+}
+
+double evalCurve(const Curve& c, double x) {
+    const size_t n = c.size();
+    if (n == 0) return x;
+    if (n == 1) return c[0].y;
+    if (x <= c.front().x) return c.front().y;
+    if (x >= c.back().x) return c.back().y;
+    // Segment k with x_k <= x < x_{k+1}.
+    size_t k = 0;
+    while (k + 2 < n && x >= c[k + 1].x) ++k;
+    // Fritsch-Carlson tangents (PCHIP): weighted harmonic mean of the neighbouring secants,
+    // zero at local extrema; one-sided secants at the ends; then the alpha/beta limit.
+    auto secant = [&](size_t i) { return (c[i + 1].y - c[i].y) / (c[i + 1].x - c[i].x); };
+    auto tangent = [&](size_t i) -> double {
+        if (i == 0) return secant(0);
+        if (i == n - 1) return secant(n - 2);
+        const double d0 = secant(i - 1), d1 = secant(i);
+        if (d0 * d1 <= 0.0) return 0.0;
+        const double h0 = c[i].x - c[i - 1].x, h1 = c[i + 1].x - c[i].x;
+        const double w1 = 2.0 * h1 + h0, w2 = h1 + 2.0 * h0;
+        return (w1 + w2) / (w1 / d0 + w2 / d1);
+    };
+    const double d = secant(k);
+    double m0 = tangent(k), m1 = tangent(k + 1);
+    if (d == 0.0) {
+        m0 = m1 = 0.0;
+    } else {
+        if (m0 * d < 0.0) m0 = 0.0;  // one-sided end tangents may point the wrong way
+        if (m1 * d < 0.0) m1 = 0.0;
+        const double a = m0 / d, b = m1 / d, s = a * a + b * b;
+        if (s > 9.0) {
+            const double tau = 3.0 / std::sqrt(s);
+            m0 = tau * a * d;
+            m1 = tau * b * d;
+        }
+    }
+    const double h = c[k + 1].x - c[k].x, u = (x - c[k].x) / h;
+    const double u2 = u * u, u3 = u2 * u;
+    const double v = (2 * u3 - 3 * u2 + 1) * c[k].y + (u3 - 2 * u2 + u) * h * m0 + (-2 * u3 + 3 * u2) * c[k + 1].y +
+                     (u3 - u2) * h * m1;
+    return clampD(v, 0.0, 1.0);
+}
+
+bool isIdentityCurve(const Curve& c) {
+    if (c.empty()) return true;
+    for (int i = 0; i < 256; ++i)
+        if (toByte(evalCurve(c, i / 255.0) * 255.0) != i) return false;
+    return true;
+}
+
+bool parseCurves(const std::string& data, CurveSet& out) {
+    out = {};
+    if (data.empty()) return true;
+    const nlohmann::json j = nlohmann::json::parse(data, nullptr, /*allow_exceptions=*/false);
+    if (!j.is_object()) return false;
+    auto read = [&](const char* key, Curve& dst) -> bool {
+        auto it = j.find(key);
+        if (it == j.end()) return true;
+        if (!it->is_array()) return false;
+        Curve c;
+        for (const auto& pt : *it) {
+            if (!pt.is_array() || pt.size() != 2 || !pt[0].is_number() || !pt[1].is_number()) return false;
+            c.push_back({pt[0].get<double>(), pt[1].get<double>()});
+        }
+        dst = normalizeCurve(std::move(c));
+        return true;
+    };
+    CurveSet s;
+    if (!read("m", s.master) || !read("r", s.red) || !read("g", s.green) || !read("b", s.blue)) return false;
+    out = std::move(s);
+    return true;
+}
+
+std::string curvesToJson(const CurveSet& set) {
+    nlohmann::json j = nlohmann::json::object();
+    auto put = [&](const char* key, const Curve& c) {
+        if (c.empty()) return;
+        nlohmann::json a = nlohmann::json::array();
+        for (const auto& q : normalizeCurve(c))
+            a.push_back({std::round(q.x * 10000.0) / 10000.0, std::round(q.y * 10000.0) / 10000.0});
+        j[key] = std::move(a);
+    };
+    put("m", set.master);
+    put("r", set.red);
+    put("g", set.green);
+    put("b", set.blue);
+    return j.empty() ? std::string() : j.dump();
+}
+
+namespace detail {
+
+bool registerExternalEffect(const EffectSpec& spec, ExternalEffect fx, std::string* error) {
+    auto fail = [&](const std::string& m) {
+        if (error) *error = m;
+        return false;
+    };
+    auto& reg = registryStorage();
+    if (findEffect(spec.type)) return fail("effect type '" + spec.type + "' is already registered");
+    if (reg.size() >= reg.capacity() || reg.size() >= kMaxRegisteredEffects) return fail("too many effects registered");
+    if (!fx.apply) return fail("no apply function");
+    reg.push_back(spec);  // capacity reserved: existing entries do not move
+    externalEffects().push_back({spec.type, fx});
+    return true;
+}
+
+}  // namespace detail
 
 Image renderScope(const Image& src, ScopeType type, int w, int h) {
     if (w <= 0 || h <= 0) return Image();
@@ -1138,6 +1453,21 @@ bool loadCubeLut(const std::string& utf8Path, Lut3D& out, std::string* error) {
     out = std::move(lut);
     if (error) error->clear();
     return true;
+}
+
+std::vector<std::string> unknownVideoEffectTypes(const Project& project) {
+    std::set<std::string> out;
+    std::function<void(const std::vector<Clip>&)> walk = [&](const std::vector<Clip>& clips) {
+        for (const auto& c : clips) {
+            for (const auto& e : c.effects)
+                if (!findEffect(e.type)) out.insert(e.type);
+            walk(c.anchored);
+            walk(c.spine);
+        }
+    };
+    for (const auto& s : project.sequences) walk(s.primary);
+    for (const auto& [id, s] : project.compounds) walk(s.primary);
+    return {out.begin(), out.end()};
 }
 
 void releaseEffectCaches() {

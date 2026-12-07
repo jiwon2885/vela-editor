@@ -33,9 +33,33 @@ struct Transform2D {
 // Titles are drawn by a host-provided text rasterizer (the app/CLI install a Qt-based
 // one) so this library stays free of UI toolkits. It returns a w x h RGBA image with
 // alpha and must be thread-safe. Without one, title clips render as transparent.
-using TitleRasterizer = std::function<ImagePtr(const TitleSettings&, int w, int h)>;
+// `visibleChars` (typewriter animation) is the number of characters to draw, counted as
+// titleCharacterCount does, in text order; -1 draws everything. The layout is always that
+// of the full text, so revealed characters never move.
+using TitleRasterizer = std::function<ImagePtr(const TitleSettings&, int w, int h, int visibleChars)>;
 void setTitleRasterizer(TitleRasterizer r);
 bool hasTitleRasterizer();
+
+// Characters of a title for the typewriter animation: Unicode code points of the UTF-8
+// text, line breaks ('\n', '\r') not counted.
+int titleCharacterCount(const std::string& utf8Text);
+
+// Title in/out animation at `sinceStart` (clip-local time minus Clip::start) of a title
+// clip lasting `duration`. In progress p = sinceStart / animInDuration and out progress
+// q = (duration - sinceStart) / animOutDuration (both clamped to 0..1; a zero duration
+// means no animation); e(p) = 1 - (1 - p)^3 (ease-out):
+//   Fade        opacity * p
+//   Slide Up    opacity * p, moves up into place from 0.2 frame heights below (out: up)
+//   Slide Left  opacity * p, moves left into place from 0.3 frame widths right (out: left)
+//   Scale       opacity * p, scale 0.3 + 0.7 e(p) about the title's anchor
+//   Typewriter  floor(p * characters) characters visible (out: the same with q)
+struct TitleAnimationState {
+    double opacity = 1.0;
+    double scale = 1.0;       // about the title anchor (TitleSettings::x/y)
+    double dx = 0.0, dy = 0.0;  // offset in normalised frame units (+y up)
+    int visibleChars = -1;    // -1 = all
+};
+TitleAnimationState titleAnimationAt(const TitleSettings& t, Ticks sinceStart, Ticks duration);
 
 // Cumulative time spent in FrameRenderer::render (profiling; a few clock reads per clip).
 struct RenderStats {
@@ -89,11 +113,12 @@ private:
     struct TitleEntry {
         TitleSettings settings;
         int w = 0, h = 0;
+        int visibleChars = -1;
         ImagePtr image;
     };
     VideoDecoder* acquire(const Asset& asset, Ticks sourceTime);
     VideoDecoder* acquireFile(const Asset& asset, const std::string& path, bool proxy, Ticks sourceTime);
-    ImagePtr titleImage(const TitleSettings& t, int w, int h);
+    ImagePtr titleImage(const TitleSettings& t, int w, int h, int visibleChars);
     void drawClip(Image& canvas, const Project& project, const Clip& c, Ticks local, double weight, int depth);
     // Composites every visible clip of `seq` at t over `out` (compound clips recurse).
     void renderInto(Image& out, const Project& project, const Sequence& seq, Ticks t, int depth);

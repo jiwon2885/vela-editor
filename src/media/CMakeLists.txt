@@ -10,10 +10,15 @@ add_library(vela_media STATIC
     src/Bench.cpp
     src/Scale.cpp
     src/Parallel.cpp
+    src/Stabilize.cpp
+    src/Plugins.cpp
 )
 target_include_directories(vela_media PUBLIC include ${FFMPEG_INCLUDE_DIRS})
 target_link_directories(vela_media PUBLIC ${FFMPEG_LIBRARY_DIRS})
 target_link_libraries(vela_media PUBLIC vela_core ${FFMPEG_LIBRARIES})
+if(NOT WIN32)
+    target_link_libraries(vela_media PUBLIC ${CMAKE_DL_LIBS})  # dlopen for plug-ins
+endif()
 if(APPLE)
     target_link_libraries(vela_media PUBLIC "-framework VideoToolbox" "-framework CoreMedia"
         "-framework CoreVideo" "-framework CoreFoundation" "-framework AudioToolbox")

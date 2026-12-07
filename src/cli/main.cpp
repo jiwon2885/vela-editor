@@ -4,6 +4,7 @@
 #include "vela/interchange/Fcpxml.h"
 #include "vela/media/Export.h"
 #include "vela/media/Media.h"
+#include "vela/media/Plugins.h"
 #include "vela/media/Render.h"
 #include "vela/media/TestMedia.h"
 
@@ -18,8 +19,10 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -510,6 +513,24 @@ int run(std::vector<std::string> args) {
     if (cmd == "export" || cmd == "render-frame" || cmd == "bench" || cmd == "soak") {  // titles need a rasterizer
         ensureGuiApplication();
         installTitleRasterizer();
+        // Plug-in effects render here exactly as in the app: "<exe dir>/plugins", then any
+        // folders in VELA_PLUGIN_PATH (';' on Windows, ':' elsewhere).
+        PluginLoadReport plugins;
+        if (const std::string exe = executableDirectory(); !exe.empty()) loadPluginsFrom(exe + "/plugins", plugins);
+        if (const char* env = std::getenv("VELA_PLUGIN_PATH")) {
+#ifdef _WIN32
+            const char sep = ';';
+#else
+            const char sep = ':';
+#endif
+            std::string list = env;
+            for (size_t a = 0; a <= list.size();) {
+                const size_t b = std::min(list.find(sep, a), list.size());
+                if (b > a) loadPluginsFrom(list.substr(a, b - a), plugins);
+                a = b + 1;
+            }
+        }
+        for (const auto& e : plugins.errors) std::cerr << "warning: plug-in " << e << '\n';
     }
     std::vector<std::string> rest(args.begin() + 1, args.end());
     try {

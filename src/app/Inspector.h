@@ -23,6 +23,9 @@ class QVBoxLayout;
 
 namespace vela {
 
+class CurveEditor;
+class StabilizeAnalyzer;
+
 // Shows and edits the selected clip. Only parameters that the renderer and mixer
 // actually apply are exposed. Animatable values show their value at the playhead;
 // the diamond buttons add/remove keyframes at the playhead (clip-local time), and
@@ -35,6 +38,8 @@ public:
     // Timeline playhead (sequence time); drives keyframe editing and displayed values.
     void setPlayhead(Ticks t);
     Ticks playhead() const { return playhead_; }
+    // Background analysis behind the stabilization effect's Analyze button (tests).
+    StabilizeAnalyzer* stabilizer() const { return stab_; }
 
 signals:
     void statusMessage(const QString& msg);
@@ -63,6 +68,9 @@ private:
     struct EffectRow {
         QCheckBox* enabled = nullptr;
         QLabel* lutLabel = nullptr;
+        CurveEditor* curves = nullptr;      // "curves" effect
+        QPushButton* analyze = nullptr;     // "stabilize" effect: Analyze / Cancel
+        QLabel* stabStatus = nullptr;
     };
     // One effect list editor: video effects (Clip::effects) or audio effects
     // (Clip::audioEffects). Widget object names are prefixed "fx" / "afx".
@@ -98,6 +106,9 @@ private:
     void setParam(const ParamRow& row, double v, bool preview);
     void toggleParamKey(const ParamRow& row);
     void chooseLut(size_t effect);
+    void setEffectData(size_t effect, const std::string& payload, const QString& label, bool preview);
+    void analyzeStabilization(size_t effect);
+    void updateStabilizeRows();
     void editTitle(const QString& label, const std::function<void(TitleSettings&)>& change);
     void commitTitleText();
     void pickColor(bool outline);
@@ -139,11 +150,16 @@ private:
     QComboBox* titleAlign_;
     QDoubleSpinBox* titleX_;
     QDoubleSpinBox* titleY_;
+    QComboBox* titleAnimIn_;
+    QComboBox* titleAnimOut_;
+    QDoubleSpinBox* titleAnimInDur_;
+    QDoubleSpinBox* titleAnimOutDur_;
     bool titleDirty_ = false;
     ObjectId titleClip_ = 0;
     // Effects
     FxSection videoFx_;
     FxSection audioFx_;
+    StabilizeAnalyzer* stab_ = nullptr;
     bool updating_ = false;
 };
 

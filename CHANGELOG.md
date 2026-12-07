@@ -1,6 +1,31 @@
 # CHANGELOG
 
 ## [Unreleased]
+### Added — Phase 2 curves, stabilization, title animation, plug-ins
+- Color Curves effect (`curves`): master + red/green/blue monotone cubic (Fritsch–Carlson / PCHIP) curves in
+  `Effect::data` (compact JSON), applied through 256-entry tables, `mix` parameter. Inspector curve editor
+  (`app/CurveEditor`): channel selector, drag points (live preview, one undo step per drag), double-click to
+  add, right-click or Delete to remove, Reset. API: `CurveSet`, `parseCurves`, `curvesToJson`, `evalCurve`.
+- Hue/Saturation (hue range) effect (`hue-sat`): HSL secondary with hue centre, range, softness, hue shift,
+  saturation and lightness (all animatable).
+- Stabilization effect (`stabilize`) with an Inspector **Analyze** button (background job, progress, cancel,
+  one undo step) and analysis status. Own phase-correlation motion estimation (translation + rotation),
+  Gaussian path smoothing (Smoothness), Auto Zoom to hide borders, Extra Zoom, rotation correction; data
+  indexed by media time (retime-safe), identity outside the analysed range. `vela/media/Stabilize.h`;
+  effects now receive the media time (`applyEffects(..., mediaTime)`).
+- Title animations: in/out presets None, Fade, Slide Up, Slide Left, Scale, Typewriter with durations
+  (`TitleSettings::animIn/animOut/...Duration`, project keys written only when used; Inspector Title
+  section). The title rasterizer takes a visible-character count (typewriter, deterministic, full-text
+  layout). FCPXML export writes animated titles static with a warning.
+- Video effect plug-ins: stable C ABI (`vela/media/PluginApi.h`, version 1) and loader
+  (`vela/media/Plugins.h`); loaded at startup from `plugins/` next to the executable and in the app data
+  folder (CLI: also `VELA_PLUGIN_PATH`); registered as `plugin:<id>` in the Effects browser and Inspector.
+  Example plug-in `examples/plugins/invert` (CMake option `VELA_BUILD_EXAMPLE_PLUGINS`, ON). Missing
+  plug-ins: the project opens, the effect is kept and rendered as no-op, with a status-bar/stderr warning.
+  Documentation: `docs/plugins.md`.
+### Changed
+- `TitleRasterizer` gained a `visibleChars` argument (`-1` = all). MSVC flags `/permissive-` and
+  `/Zc:__cplusplus` now apply to C++ only (the example plug-in is C).
 ### Added — Phase 2 proxies, render queue and preferences
 - Proxy media (`vela/media/Proxy.h`, `app/ProxyManager`): Create/Remove Proxy Media (File menu and browser
   context menu) for selected clips, written in the background (one worker, progress and cancel in the status

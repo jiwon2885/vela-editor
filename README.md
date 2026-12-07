@@ -21,6 +21,20 @@ workflow and contains no Apple code or design assets. "Final Cut Pro" is a trade
   Break Apart Clip Items (Ctrl+Shift+G, also for storylines). Exported/imported as FCPXML `ref-clip`.
 - **Compositing:** blend modes per clip (Normal, Multiply, Screen, Overlay, Add, Darken, Lighten,
   Difference, Soft Light) and rectangle/ellipse shape masks (animatable, feathered, invertible).
+- **Color curves:** master (RGB) and per-channel red/green/blue curves (monotone cubic, no overshoot) edited in
+  the Inspector's curve editor: drag points (one undo step, live preview), double-click to add, right-click or
+  Delete to remove, Reset per channel. **Hue/Saturation (hue range):** shift hue, saturation and lightness of
+  one hue range with a soft falloff (animatable).
+- **Stabilization:** add the Stabilization effect, click **Analyze** in the Inspector (background job with
+  progress and cancel; own phase-correlation motion analysis, translation + rotation), then tune Smoothness,
+  Auto Zoom (hides borders), Extra Zoom and rotation correction live. The status line says whether the
+  analysis is current for the clip. Frames outside the analysed range are not corrected.
+- **Title animations:** in/out presets None, Fade, Slide Up, Slide Left, Scale and Typewriter with durations
+  (Inspector Title section). Typewriter reveals characters in place. FCPXML export writes titles static (with
+  a warning).
+- **Effect plug-ins:** third-party video effects from `plugins/` next to the executable or in the app data
+  folder, through a stable C ABI (`PluginApi.h`, see `docs/plugins.md`); they appear in the Effects browser and
+  Inspector like built-ins. Projects using a plug-in that is not installed still open and render without it.
 - **Frame accuracy:** exact integer time, frame-accurate decoding and seeking, and sample-accurate audio.
 - **Playback:** real-time with audio as the master clock, and Full/Half/Quarter preview resolution.
 - **Inspector:** opacity, scale, position and volume, video effects and audio effects (add, enable, reorder,
@@ -99,7 +113,7 @@ See `BUILD.md`. On Windows, run `./scripts/dev.ps1 test`. On macOS, CI produces 
 ## Documentation map
 `CLAUDE.md` (agent rules), `PRD.md`, `ARCHITECTURE.md`, `ROADMAP.md`, `TASKS.md`, `PROGRESS.md`,
 `HARNESS.md`, `TEST_PLAN.md`, `RESEARCH.md` (+ `docs/research/`), `BUGS.md`, `PERFORMANCE.md`,
-`LICENSES.md`, `BUILD.md`, `CHANGELOG.md`.
+`LICENSES.md`, `BUILD.md`, `CHANGELOG.md`, `docs/plugins.md` (video effect plug-in ABI).
 
 ## License
 Proprietary (not yet decided by the owner). Third-party licenses: `LICENSES.md`.

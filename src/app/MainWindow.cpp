@@ -805,6 +805,15 @@ bool MainWindow::openFile(const QString& path) {
         if (qApp->property("vela.nonInteractive").toBool()) statusBar()->showMessage(msg);  // automation: never block
         else QMessageBox::warning(this, tr("Missing Media"), msg);
     }
+    // Effects of plug-ins that are not installed here render as no effect: say so (non-blocking).
+    if (const auto missing = unknownVideoEffectTypes(doc_->project()); !missing.empty()) {
+        QStringList names;
+        for (const auto& t : missing) names << QString::fromStdString(t);
+        const QString msg = tr("This project uses effects that are not installed (%1); they are rendered without them.")
+                                .arg(names.join(", "));
+        qWarning("%s", qPrintable(msg));
+        statusBar()->showMessage(msg, 15000);
+    }
     playback_->seek(0);
     timeline_->zoomToFit();
     return true;

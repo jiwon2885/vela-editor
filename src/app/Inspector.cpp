@@ -1,6 +1,8 @@
 #include "Inspector.h"
 
+#include "CurveEditor.h"
 #include "EffectsBrowser.h"
+#include "StabilizeJob.h"
 
 #include "vela/media/AudioEffects.h"
 #include "vela/media/Effects.h"
@@ -266,6 +268,22 @@ Inspector::Inspector(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc
     titleX_->setObjectName("titleX");
     titleY_ = spin(-100, 100, 1, 1, " %");
     titleY_->setObjectName("titleY");
+    titleAnimIn_ = new QComboBox;
+    titleAnimIn_->setObjectName("titleAnimIn");
+    titleAnimIn_->setToolTip(tr("Animation at the start of the title"));
+    titleAnimOut_ = new QComboBox;
+    titleAnimOut_->setObjectName("titleAnimOut");
+    titleAnimOut_->setToolTip(tr("Animation at the end of the title"));
+    for (TextAnimation a : kTextAnimations) {
+        titleAnimIn_->addItem(tr(textAnimationLabel(a)), QString::fromLatin1(textAnimationName(a)));
+        titleAnimOut_->addItem(tr(textAnimationLabel(a)), QString::fromLatin1(textAnimationName(a)));
+    }
+    titleAnimInDur_ = spin(0.03, 10, 0.1, 2, " s");
+    titleAnimInDur_->setObjectName("titleAnimInDuration");
+    titleAnimInDur_->setToolTip(tr("Duration of the in animation"));
+    titleAnimOutDur_ = spin(0.03, 10, 0.1, 2, " s");
+    titleAnimOutDur_->setObjectName("titleAnimOutDuration");
+    titleAnimOutDur_->setToolTip(tr("Duration of the out animation"));
     tff->addRow(tr("Text"), titleText_);
     tff->addRow(tr("Font"), titleFont_);
     tff->addRow(tr("Size"), titleSize_);
@@ -275,6 +293,8 @@ Inspector::Inspector(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc
     tff->addRow(tr("Alignment"), titleAlign_);
     tff->addRow(tr("Position X"), titleX_);
     tff->addRow(tr("Position Y"), titleY_);
+    tff->addRow(tr("Animate in"), hbox({titleAnimIn_, titleAnimInDur_}));
+    tff->addRow(tr("Animate out"), hbox({titleAnimOut_, titleAnimOutDur_}));
     lay->addWidget(titleBox_);
 
     // ---- Effects (video, audio) ----
@@ -358,6 +378,29 @@ Inspector::Inspector(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc
     });
     connect(titleY_, &QDoubleSpinBox::valueChanged, this, [this](double v) {
         if (!updating_) editTitle(tr("Move Title"), [v](TitleSettings& t) { t.y = v / 100.0; });
+    });
+    for (bool in : {true, false}) {
+        QComboBox* combo = in ? titleAnimIn_ : titleAnimOut_;
+        QDoubleSpinBox* dur = in ? titleAnimInDur_ : titleAnimOutDur_;
+        connect(combo, &QComboBox::activated, this, [this, combo, in](int i) {
+            if (updating_ || i < 0) return;
+            const TextAnimation a = textAnimationFromName(combo->itemData(i).toString().toStdString());
+            editTitle(in ? tr("Change Title Animation In") : tr("Change Title Animation Out"),
+                      [a, in](TitleSettings& t) { (in ? t.animIn : t.animOut) = a; });
+        });
+        connect(dur, &QDoubleSpinBox::valueChanged, this, [this, in](double v) {
+            if (updating_) return;
+            const Ticks d = std::max<Ticks>(1, secondsToTicks(v));
+            editTitle(in ? tr("Change Title Animation In") : tr("Change Title Animation Out"),
+                      [d, in](TitleSettings& t) { (in ? t.animInDuration : t.animOutDuration) = d; });
+        });
+    }
+
+    stab_ = new StabilizeAnalyzer(doc_, this);
+    connect(stab_, &StabilizeAnalyzer::progressChanged, this, &Inspector::updateStabilizeRows);
+    connect(stab_, &StabilizeAnalyzer::finished, this, [this](bool, const QString& message) {
+        emit statusMessage(message);
+        updateStabilizeRows();
     });
 
     connect(doc_, &Document::selectionChanged, this, &Inspector::refresh);
@@ -566,6 +609,47 @@ void Inspector::chooseLut(size_t effect) {
     editEffects(false, tr("Choose LUT"), [&](std::vector<Effect>& fx) {
         if (effect < fx.size()) fx[effect].data = path;
     });
+}
+
+void Inspector::setEffectData(size_t effect, const std::string& payload, const QString& label, bool preview) {
+    editEffects(false, label, [&](std::vector<Effect>& fx) {
+        if (effect < fx.size()) fx[effect].data = payload;
+    }, preview);
+}
+
+void Inspector::analyzeStabilization(size_t effect) {
+    if (stab_->busy()) {
+        if (stab_->clipId() == current() && stab_->effectIndex() == effect) stab_->cancel();
+        else emit statusMessage(tr("A stabilization analysis is already running."));
+        return;
+    }
+    QString err;
+    if (!stab_->start(current(), effect, &err)) emit statusMessage(err);
+    updateStabilizeRows();
+}
+
+void Inspector::updateStabilizeRows() {
+    auto pc = placed();
+    const Clip* c = pc ? pc->clip : nullptr;
+    for (size_t i = 0; i < videoFx_.effectRows.size(); ++i) {
+        const EffectRow& er = videoFx_.effectRows[i];
+        if (!er.analyze || !c || i >= c->effects.size()) continue;
+        const bool mine = stab_->busy() && stab_->clipId() == c->id && stab_->effectIndex() == i;
+        int frames = 0;
+        const StabilizeState st = stabilizeState(doc_->project(), *c, c->effects[i], &frames);
+        if (mine) {
+            er.analyze->setText(tr("Cancel"));
+            er.analyze->setToolTip(tr("Stop the analysis"));
+            er.analyze->setEnabled(true);
+            er.stabStatus->setText(tr("Analyzing… %1%").arg(int(std::lround(stab_->progress() * 100.0))));
+        } else {
+            er.analyze->setText(st == StabilizeState::Current ? tr("Analyze Again") : tr("Analyze"));
+            er.analyze->setToolTip(tr("Estimate the camera motion of the clip's media (runs in the background)"));
+            er.analyze->setEnabled(st != StabilizeState::NotApplicable && !stab_->busy());
+            er.stabStatus->setText(stabilizeStateText(st, frames));
+        }
+        er.stabStatus->setProperty("state", int(st));
+    }
 }
 
 void Inspector::addEffect(bool audio, const std::string& type) {
@@ -839,6 +923,12 @@ void Inspector::refreshValues(bool fromPlayhead) {
             titleAlign_->setCurrentIndex(std::clamp(ts.align, 0, 2));
             titleX_->setValue(ts.x * 100.0);
             titleY_->setValue(ts.y * 100.0);
+            titleAnimIn_->setCurrentIndex(std::max(0, titleAnimIn_->findData(QString::fromLatin1(textAnimationName(ts.animIn)))));
+            titleAnimOut_->setCurrentIndex(std::max(0, titleAnimOut_->findData(QString::fromLatin1(textAnimationName(ts.animOut)))));
+            titleAnimInDur_->setValue(ticksToSeconds(ts.animInDuration));
+            titleAnimOutDur_->setValue(ticksToSeconds(ts.animOutDuration));
+            titleAnimInDur_->setEnabled(ts.animIn != TextAnimation::None);
+            titleAnimOutDur_->setEnabled(ts.animOut != TextAnimation::None);
         }
 
         for (const FxSection* sec : {&videoFx_, &audioFx_}) {
@@ -849,8 +939,14 @@ void Inspector::refreshValues(bool fromPlayhead) {
                 if (sec->effectRows[i].lutLabel)
                     sec->effectRows[i].lutLabel->setText(e.data.empty() ? tr("No .cube file chosen (no effect)")
                                                                         : QFileInfo(QString::fromStdString(e.data)).fileName());
+                if (CurveEditor* ce = sec->effectRows[i].curves) {
+                    CurveSet cs;
+                    parseCurves(e.data, cs);
+                    ce->setCurves(cs);  // ignored while the user drags a point
+                }
             }
         }
+        updateStabilizeRows();
     }
     updating_ = wasUpdating;
 }
@@ -930,7 +1026,12 @@ void Inspector::rebuildEffects(FxSection& sec, const Clip& c) {
         });
 
         if (!spec) {
-            auto* l = new QLabel(audio ? tr("Unknown audio effect type (not applied)") : tr("Unknown effect type (not rendered)"));
+            const bool plugin = e.type.rfind("plugin:", 0) == 0;
+            auto* l = new QLabel(audio    ? tr("Unknown audio effect type (not applied)")
+                                 : plugin ? tr("Plug-in effect %1 is not installed (rendered without it)")
+                                                .arg(QString::fromStdString(e.type.substr(7)))
+                                          : tr("Unknown effect type (not rendered)"));
+            l->setWordWrap(true);
             l->setStyleSheet("color: #c08080;");
             fl->addWidget(l);
         } else {
@@ -942,6 +1043,43 @@ void Inspector::rebuildEffects(FxSection& sec, const Clip& c) {
                 er.lutLabel->setWordWrap(true);
                 fl->addWidget(hbox({choose, er.lutLabel}, 1));
                 connect(choose, &QPushButton::clicked, this, [this, i] { chooseLut(i); });
+            }
+            if (!audio && e.type == "curves") {
+                er.curves = new CurveEditor;
+                er.curves->setObjectName(px + "Curves-" + idx);
+                CurveSet cs;
+                parseCurves(e.data, cs);
+                er.curves->setCurves(cs);
+                fl->addWidget(er.curves);
+                // A drag is one gesture (live preview, one undo step); other edits are single steps.
+                connect(er.curves, &CurveEditor::dragStarted, this, [this] {
+                    if (!updating_ && !doc_->inGesture()) doc_->beginGesture();
+                });
+                connect(er.curves, &CurveEditor::dragMoved, this, [this, i](const CurveSet& set) {
+                    if (doc_->inGesture()) setEffectData(i, curvesToJson(set), tr("Change Curves"), true);
+                });
+                connect(er.curves, &CurveEditor::dragFinished, this, [this, i](const CurveSet& set, bool changed) {
+                    if (!doc_->inGesture()) return;
+                    if (!changed) {
+                        doc_->cancelGesture();
+                        return;
+                    }
+                    setEffectData(i, curvesToJson(set), tr("Change Curves"), true);
+                    doc_->commitGesture(tr("Change Curves"));
+                });
+                connect(er.curves, &CurveEditor::curvesEdited, this, [this, i](const CurveSet& set, const QString& label) {
+                    setEffectData(i, curvesToJson(set), label, false);
+                });
+            }
+            if (!audio && e.type == "stabilize") {
+                er.analyze = new QPushButton(tr("Analyze"));
+                er.analyze->setObjectName(px + "Analyze-" + idx);
+                er.stabStatus = new QLabel;
+                er.stabStatus->setObjectName(px + "StabStatus-" + idx);
+                er.stabStatus->setWordWrap(true);
+                er.stabStatus->setStyleSheet("color: #a0a0a8;");
+                fl->addWidget(hbox({er.analyze, er.stabStatus}, 1));
+                connect(er.analyze, &QPushButton::clicked, this, [this, i] { analyzeStabilization(i); });
             }
             auto* grid = new QGridLayout;
             grid->setContentsMargins(0, 0, 0, 0);

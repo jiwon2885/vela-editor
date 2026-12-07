@@ -239,3 +239,57 @@ TEST_CASE("effect chains round trip through the preset JSON") {
     CHECK_FALSE(effectChainFromJson("{\"format\":\"something\"}", v2, a2).ok);
     CHECK_FALSE(effectChainFromJson("not json", v2, a2).ok);
 }
+
+TEST_CASE("title animations, curves and stabilization data survive a save/load round trip") {
+    Project p = sampleProject();
+    Sequence& s = p.sequences[0];
+    Timeline tl(s, p.nextId);
+    Clip t = tl.makeTitle("Typed", 3 * kTicksPerSecond);
+    t.title.animIn = TextAnimation::Typewriter;
+    t.title.animInDuration = kTicksPerSecond;
+    t.title.animOut = TextAnimation::SlideLeft;
+    t.title.animOutDuration = kTicksPerSecond / 4;
+    REQUIRE(tl.connect(t, 0, 2));
+    Clip plain = tl.makeTitle("Static", kTicksPerSecond);
+    REQUIRE(tl.connect(plain, kTicksPerSecond, 3));
+    Effect curves;
+    curves.type = "curves";
+    curves.params["mix"].value = 1;
+    curves.data = R"({"m":[[0,0],[0.5,0.6],[1,1]],"r":[[0,0.1],[1,0.9]]})";
+    Effect stab;
+    stab.type = "stabilize";
+    stab.params["smoothness"].value = 0.7;
+    stab.data = R"({"v":1,"asset":1,"rate":[30,1],"start":0,"aspect":1.7778,"n":1,"motion":"AAAAAAAA"})";
+    REQUIRE(tl.setEffects(s.primary[0].id, {curves, stab}));
+    const std::string json = projectToJson(p);
+    CHECK(json.find("\"animIn\"") != std::string::npos);
+    CHECK(json.find("\"typewriter\"") != std::string::npos);
+    CHECK(json.find("\"slide-left\"") != std::string::npos);
+    Project q;
+    REQUIRE(projectFromJson(json, q));
+    CHECK(q.sequences[0] == p.sequences[0]);
+    CHECK(projectToJson(q) == json);
+    // A title without animation writes no animation keys (older builds read it unchanged).
+    Project only;
+    Sequence os;
+    os.id = only.allocateId();
+    Timeline otl(os, only.nextId);
+    REQUIRE(otl.append(otl.makeTitle("Static", kTicksPerSecond)));
+    only.sequences.push_back(os);
+    CHECK(projectToJson(only).find("anim") == std::string::npos);
+    // Unknown animation names load as None.
+    std::string odd = json;
+    const size_t at = odd.find("\"typewriter\"");
+    REQUIRE(at != std::string::npos);
+    odd.replace(at, 12, "\"wobble\"");
+    Project r;
+    REQUIRE(projectFromJson(odd, r));
+    bool found = false;
+    for (const auto& pc : layoutSequence(r.sequences[0]))
+        if (pc.clip->isTitle() && pc.clip->title.text == "Typed") {
+            found = true;
+            CHECK(pc.clip->title.animIn == TextAnimation::None);
+            CHECK(pc.clip->title.animOut == TextAnimation::SlideLeft);
+        }
+    CHECK(found);
+}

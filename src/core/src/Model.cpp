@@ -54,4 +54,34 @@ BlendMode blendModeFromName(const std::string& s) {
     return BlendMode::Normal;
 }
 
+const char* textAnimationName(TextAnimation a) {
+    switch (a) {
+        case TextAnimation::None: return "none";
+        case TextAnimation::Fade: return "fade";
+        case TextAnimation::SlideUp: return "slide-up";
+        case TextAnimation::SlideLeft: return "slide-left";
+        case TextAnimation::Scale: return "scale";
+        case TextAnimation::Typewriter: return "typewriter";
+    }
+    return "none";
+}
+
+const char* textAnimationLabel(TextAnimation a) {
+    switch (a) {
+        case TextAnimation::None: return "None";
+        case TextAnimation::Fade: return "Fade";
+        case TextAnimation::SlideUp: return "Slide Up";
+        case TextAnimation::SlideLeft: return "Slide Left";
+        case TextAnimation::Scale: return "Scale";
+        case TextAnimation::Typewriter: return "Typewriter";
+    }
+    return "None";
+}
+
+TextAnimation textAnimationFromName(const std::string& s) {
+    for (TextAnimation a : kTextAnimations)
+        if (s == textAnimationName(a)) return a;
+    return TextAnimation::None;
+}
+
 }  // namespace vela

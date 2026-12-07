@@ -393,3 +393,34 @@ TEST_CASE("an FCP ref-clip with a compound tcStart maps to compound time") {
     for (const auto& w : r.warnings) multicamWarned |= w.find("Multicam") != std::string::npos;
     CHECK(multicamWarned);
 }
+
+TEST_CASE("animated titles export static with a warning") {
+    Project p;
+    Sequence s;
+    s.id = p.allocateId();
+    s.format = {1920, 1080, kNtsc};
+    Timeline tl(s, p.nextId);
+    Clip t = tl.makeTitle("Hello", f(90));
+    t.title.animIn = TextAnimation::Fade;
+    REQUIRE(tl.append(t));
+    p.sequences.push_back(s);
+    std::string xml;
+    auto ex = exportFcpxml(p, p.sequences[0], xml);
+    REQUIRE(ex.ok);
+    bool warned = false;
+    for (const auto& w : ex.warnings) warned |= w.find("Title animations") != std::string::npos;
+    CHECK(warned);
+    CHECK(xml.find("Hello") != std::string::npos);
+    // Without animation: no such warning.
+    Project p2;
+    Sequence s2;
+    s2.id = p2.allocateId();
+    s2.format = {1920, 1080, kNtsc};
+    Timeline tl2(s2, p2.nextId);
+    REQUIRE(tl2.append(tl2.makeTitle("Static", f(30))));
+    p2.sequences.push_back(s2);
+    std::string xml2;
+    auto ex2 = exportFcpxml(p2, p2.sequences[0], xml2);
+    REQUIRE(ex2.ok);
+    for (const auto& w : ex2.warnings) CHECK(w.find("Title animations") == std::string::npos);
+}

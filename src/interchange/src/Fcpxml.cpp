@@ -274,7 +274,11 @@ private:
             if (!s.videoEnabled && s.audioEnabled) n.append_attribute("srcEnable") = "audio";
             if (s.videoEnabled && !s.audioEnabled) n.append_attribute("srcEnable") = "video";
         }
-        if (c.isTitle()) writeTitleText(n, c.title);
+        if (c.isTitle()) {
+            writeTitleText(n, c.title);
+            if (c.title.animIn != TextAnimation::None || c.title.animOut != TextAnimation::None)
+                warnOnce("Title animations (in/out presets) are not exported; titles are written static.");
+        }
         // Intrinsic adjustments.
         if (s.scale != 1.0 || s.positionX != 0 || s.positionY != 0 || s.rotationDeg != 0) {
             auto t = n.append_child("adjust-transform");

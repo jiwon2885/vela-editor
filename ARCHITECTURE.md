@@ -32,7 +32,7 @@ FFmpeg directly. MLT was evaluated on paper but not prototyped; see RESEARCH.md 
 ┌───────────────────────────────▼──── src/media (FFmpeg, no Qt) ─────────────────┐
 │ probeMedia  VideoDecoder  AudioDecoder   FrameRenderer  AudioMixer  AudioFx    │
 │ MediaWriter  exportSequence  encoder selection   TestMedia (frame-code media)  │
-│ createProxy (proxy media, Proxy.h)                                              │
+│ createProxy (proxy media, Proxy.h)  Stabilize (analysis + warp)  Plugins (C ABI)│
 └───────────────────────────────┬─────────────────────────────────────────────────┘
 ┌───────────────────────────────▼──── src/core (pure C++20) ─────────────────────┐
 │ Time (ticks, FrameRate, mulDiv)  Model (Project/Asset/Sequence/Clip)            │
@@ -203,6 +203,64 @@ is an atomic polled by a 100 ms UI timer, cancel is a flag checked per frame (pa
 the window with unfinished jobs asks: wait (modal progress, can stop waiting), cancel them, or keep working;
 destroying the queue cancels and joins. `RenderQueuePanel` (a tool window) shows the jobs; the status bar
 shows a compact progress bar.
+
+### Color curves and hue/saturation
+- **Curves** (`curves` effect): control points live in `Effect::data` as compact JSON
+  (`{"m":[[x,y],...],"r":...,"g":...,"b":...}`, absent channel = identity; `parseCurves` / `curvesToJson`,
+  4-decimal values, at most 16 points per curve). Each curve is a monotone cubic Hermite through the points
+  with Fritsch–Carlson (PCHIP) tangents: weighted harmonic mean of the neighbouring secants, zero at local
+  extrema, then the α²+β² ≤ 9 limit, so monotone points never overshoot; constant outside the end points.
+  Per frame, out = C_channel(M(x)) is baked into three 256-entry tables (`mix` blends with the input).
+- **Curve editor** (`app/CurveEditor`): channel combo, Reset, canvas. A drag is one `Document` gesture
+  (`beginGesture` on press, `previewGesture` per move for live preview, `commitGesture` on release, cancelled
+  if nothing moved); add/remove/reset are single `edit`s. The canvas accepts `ShortcutOverride` for
+  Delete/Backspace while a point is selected (so the window's Delete does not remove the clip).
+- **Hue/Saturation** (`hue-sat`): per-pixel HSL; selection weight = (1 − smoothstep(range, range+softness,
+  hue distance)) × chroma ramp; hue shift, saturation multiplier and lightness offset are scaled by it.
+  Unselected pixels stay bit-identical. Row-parallel on the worker pool.
+
+### Video stabilization (`media/Stabilize.h`)
+- **Analysis** (own implementation; FFmpeg's vidstab is GPL and deshake is not used): the clip's media range
+  plus 1 s handles is decoded on a worker thread (own `VideoDecoder`, software) at ≤ 256×256, converted to
+  luma. Per frame pair: phase correlation (radix-2 FFT, normalised cross-power spectrum, parabolic sub-pixel
+  peak) on a Hann-windowed centre square (≤ 128²) gives the global shift; a 4×3 grid of 64² blocks is
+  correlated around it; a weighted (peak height) least-squares fit of translation + small rotation, one
+  outlier-rejection pass. Flat frames (peak < 0.03) count as no motion.
+- **Data:** `Effect::data` = JSON header (asset id, media frame rate, start media time, aspect, frame count)
+  plus base64 int16 per frame (dx, dy in 1/8192 frame heights, angle in 1e-5 rad): ~8 characters per frame
+  (~140 KB for 10 minutes at 30 fps). Indexed by **media time** (`applyEffects(..., mediaTime)` from
+  `drawClip`, so retimed clips stay correct). Frames outside the analysed range: identity.
+- **Rendering:** camera path = cumulative motion; Gaussian smoothing (σ = smoothness × 2 s, truncated and
+  renormalised at the ends); correction = smoothed − path; auto zoom = the smallest zoom (bisection, ≤ 3×)
+  for which every corrected frame of the range covers the output; total zoom × (1 + extra zoom). The tables
+  are cached per (data, smoothness, rotation, aspect) (4 entries). The warp is an inverse-mapped bilinear
+  resample split by rows over the worker pool (bit-identical for any thread count); uncovered pixels become
+  transparent.
+- **App:** `StabilizeAnalyzer` (Inspector-owned; one job, worker `std::thread`, 100 ms poll, cancel flag);
+  the result is applied with `Document::edit("Analyze Stabilization")` only if the project epoch, clip and
+  asset are unchanged. The Inspector shows whether the data is current (same asset, covers the clip's media
+  span), partial, for other media, or missing.
+
+### Title animation
+`TitleSettings::animIn/animOut` (+ durations; project keys only written when used) are evaluated by
+`titleAnimationAt` at render time from the clip-local time: opacity (fade), offset (slides), scale about the
+title anchor, and a visible-character count (typewriter). The renderer composes the animation transform with
+the clip transform; the rasterizer (`TitleRasterizer(settings, w, h, visibleChars)`) lays out the full text
+and draws only the first N code points (line breaks not counted), so revealed characters never move. The
+title cache is keyed by settings, size and visible count.
+
+### Video effect plug-ins (`media/PluginApi.h`, `media/Plugins.h`, docs/plugins.md)
+A versioned C ABI: `vela_plugin_entry(host_version)` returns static descriptions (id, name, category,
+parameter specs, `apply(user_data, VelaImage*, values, count, time)`). `loadPluginsFrom` (LoadLibraryExW with
+`SEM_FAILCRITICALERRORS`, or dlopen) validates and registers each effect as `plugin:<id>` into the effect
+registry, which reserves capacity up front so registration never moves existing entries (`findEffect`
+pointers stay valid). Loading happens once at startup (app `main`, before any window; CLI render commands
+from `<exe>/plugins` and `VELA_PLUGIN_PATH`); libraries are never unloaded. `applyEffect` calls the plug-in
+on the frame (host-evaluated, clamped parameter values) and restores the input if it returns non-zero.
+apply() may run concurrently on several renderer threads and must be reentrant and deterministic. Unknown
+effect types (plug-in missing) render as no-op with one stderr warning per type; `unknownVideoEffectTypes`
+lets the app warn on open. Example: `examples/plugins/invert` (`VELA_BUILD_EXAMPLE_PLUGINS`, output in
+`<build>/example-plugins`, not shipped).
 
 ### Preferences (app, QSettings per user)
 - **Shortcuts** (`Shortcuts.h`): every menu action is registered after the menus are built (id =

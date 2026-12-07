@@ -26,6 +26,8 @@ add_library(vela_ui STATIC
     Shortcuts.cpp Shortcuts.h
     Workspaces.cpp Workspaces.h
     Presets.cpp Presets.h
+    CurveEditor.cpp CurveEditor.h
+    StabilizeJob.cpp StabilizeJob.h
 )
 set_target_properties(vela_ui PROPERTIES AUTOMOC ON)
 target_include_directories(vela_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

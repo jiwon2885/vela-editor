@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace vela {
 
@@ -19,7 +20,7 @@ QColor argb(uint32_t c) { return QColor::fromRgba(c); }
 
 }  // namespace
 
-ImagePtr rasterizeTitle(const TitleSettings& t, int w, int h) {
+ImagePtr rasterizeTitle(const TitleSettings& t, int w, int h, int visibleChars) {
     QImage canvas(w, h, QImage::Format_RGBA8888_Premultiplied);
     canvas.fill(Qt::transparent);
     {
@@ -37,11 +38,19 @@ ImagePtr rasterizeTitle(const TitleSettings& t, int w, int h) {
         const double ax = w / 2.0 + t.x * w;
         const double ay = h / 2.0 - t.y * h;
         QPainterPath path;
-        for (int i = 0; i < lines.size(); ++i) {
-            double lw = fm.horizontalAdvance(lines[i]);
+        // Typewriter: positions come from the full lines; only a prefix of the characters
+        // (code points, line breaks not counted, as titleCharacterCount) is drawn.
+        int budget = visibleChars < 0 ? std::numeric_limits<int>::max() : visibleChars;
+        for (int i = 0; i < lines.size() && budget > 0; ++i) {
+            QString line = lines[i];
+            line.remove(QChar('\r'));
+            double lw = fm.horizontalAdvance(line);
             double x = t.align == 0 ? ax : t.align == 2 ? ax - lw : ax - lw / 2.0;
             double baseline = ay - blockH / 2.0 + fm.ascent() + i * lineH;
-            path.addText(QPointF(x, baseline), font, lines[i]);
+            const QList<uint> cps = line.toUcs4();
+            if (int(cps.size()) > budget) line = QString::fromUcs4(reinterpret_cast<const char32_t*>(cps.constData()), budget);
+            budget -= std::min<int>(budget, int(cps.size()));
+            path.addText(QPointF(x, baseline), font, line);
         }
         if (t.shadow) {
             QPainterPath shadow = path.translated(font.pixelSize() * 0.06, font.pixelSize() * 0.06);
@@ -72,6 +81,8 @@ void ensureGuiApplication() {
     (void)app;
 }
 
-void installTitleRasterizer() { setTitleRasterizer(rasterizeTitle); }
+void installTitleRasterizer() {
+    setTitleRasterizer([](const TitleSettings& t, int w, int h, int visibleChars) { return rasterizeTitle(t, w, h, visibleChars); });
+}
 
 }  // namespace vela

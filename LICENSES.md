@@ -21,6 +21,14 @@ on 2026-12-07. Not legal advice; a lawyer should review before a commercial rele
 | Apple frameworks (VideoToolbox, CoreMedia, CoreVideo, AudioToolbox) | macOS SDK | Apple SDK terms | System frameworks | — |
 | Microsoft Media Foundation | Windows | OS component | `h264_mf` / `hevc_mf` encoders | — |
 
+No new third-party components were added for color curves, stabilization, title animation or the plug-in
+ABI. Notes:
+- **Stabilization** is Vela's own code (phase correlation, path smoothing, warp). FFmpeg's `vidstab` filter
+  (libvidstab, GPL) is not used and not built; the `deshake` filter is not used either.
+- **Plug-ins** are separate libraries loaded at run time; their licenses are their authors'. Vela ships none
+  (the `examples/plugins/invert` example is Vela's own code and is not packaged). A plug-in bundled with a
+  release would need its license reviewed like any other component.
+
 ## Codec and patent notes (summary)
 - **H.264/AVC and AAC:** patent pools (Via LA). Encoding through the OS's own encoder
   (VideoToolbox, Media Foundation) is generally covered by the OS vendor's license; NVENC depends on the

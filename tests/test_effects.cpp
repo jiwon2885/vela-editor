@@ -133,12 +133,14 @@ std::string cubeText(int n, F f, const std::string& header = "") {
 TEST_CASE("effect registry lists the expected effects with valid specs", "[effects]") {
     const std::vector<std::string> expected = {"color",      "color-wheels", "lut",      "blur",        "sharpen",
                                                "chroma-key", "crop",         "flip",     "vignette",    "black-white",
-                                               "mask-rect",  "mask-ellipse"};
+                                               "mask-rect",  "mask-ellipse", "curves",   "hue-sat",     "stabilize"};
     const auto& list = videoEffects();
-    REQUIRE(list.size() == expected.size());
+    // Built-ins first; plug-in effects (if any were loaded in this process) follow them.
+    REQUIRE(list.size() >= expected.size());
+    for (size_t i = expected.size(); i < list.size(); ++i) CHECK(list[i].type.rfind("plugin:", 0) == 0);
     std::set<std::string> types;
     for (size_t i = 0; i < list.size(); ++i) {
-        CHECK(list[i].type == expected[i]);
+        if (i < expected.size()) CHECK(list[i].type == expected[i]);
         CHECK_FALSE(list[i].name.empty());
         CHECK_FALSE(list[i].category.empty());
         types.insert(list[i].type);
@@ -173,6 +175,9 @@ TEST_CASE("makeEffect creates instances with the specified defaults", "[effects]
         {"flip", {{"horizontal", 1}, {"vertical", 0}}},
         {"vignette", {{"amount", 0.5}, {"size", 0.5}}},
         {"black-white", {{"amount", 1}}},
+        {"curves", {{"mix", 1}}},
+        {"hue-sat", {{"hue", 0}, {"range", 30}, {"softness", 30}, {"hue_shift", 0}, {"saturation", 1}, {"lightness", 0}}},
+        {"stabilize", {{"smoothness", 0.5}, {"zoom", 0}, {"auto_zoom", 1}, {"rotation", 1}}},
     };
     for (const auto& d : defs) {
         INFO(d.type);
@@ -806,4 +811,156 @@ TEST_CASE("ellipse mask: alpha inside, outside and on the feathered edge; animat
     applyEffect(k, a1, kTicksPerSecond);
     CHECK(alphaAt(a0, 50 + 30, 50) == 0);
     CHECK(alphaAt(a1, 50 + 30, 50) == 255);
+}
+
+// ---- Curves and hue/saturation (T2-CURVES) ---------------------------------------------
+
+TEST_CASE("curves: monotone cubic through the control points without overshoot", "[effects][curves]") {
+    const Curve identity;
+    for (double x : {0.0, 0.25, 0.5, 1.0}) CHECK(evalCurve(identity, x) == x);
+    const Curve c = normalizeCurve({{1, 1}, {0, 0}, {0.5, 0.75}, {0.25, 0.3}});
+    REQUIRE(c.size() == 4);
+    CHECK(c[0].x == 0.0);
+    CHECK(c[3].x == 1.0);
+    // Interpolating: passes through every point.
+    for (const auto& p : c) CHECK(evalCurve(c, p.x) == Approx(p.y).margin(1e-12));
+    // Monotone points give a monotone curve.
+    double prev = -1;
+    for (int i = 0; i <= 1000; ++i) {
+        const double x = i / 1000.0, y = evalCurve(c, x);
+        CHECK(y >= prev - 1e-12);
+        prev = y;
+    }
+    // A flat section stays flat (no overshoot, unlike a natural spline).
+    const Curve step = normalizeCurve({{0, 0}, {0.4, 0.5}, {0.6, 0.5}, {1, 1}});
+    for (int i = 0; i <= 100; ++i) {
+        const double x = 0.4 + 0.2 * i / 100.0;
+        CHECK(evalCurve(step, x) == Approx(0.5).margin(1e-12));
+    }
+    // Outside the first/last point: constant (black/white point).
+    const Curve lifted = normalizeCurve({{0.2, 0.1}, {0.8, 0.9}});
+    CHECK(evalCurve(lifted, 0.0) == Approx(0.1));
+    CHECK(evalCurve(lifted, 1.0) == Approx(0.9));
+    CHECK(evalCurve(lifted, 0.5) == Approx(0.5));
+    // Normalisation: clamped, sorted, close duplicates merged (later wins), at most 16 points.
+    const Curve n = normalizeCurve({{-0.5, 2}, {0.5, 0.5}, {0.501, 0.7}, {1.5, 1}});
+    REQUIRE(n.size() == 3);
+    CHECK(n[0].x == 0.0);
+    CHECK(n[0].y == 1.0);
+    CHECK(n[1].y == 0.7);
+    Curve many;
+    for (int i = 0; i < 40; ++i) many.push_back({i / 39.0, i / 39.0});
+    CHECK(normalizeCurve(many).size() == size_t(kMaxCurvePoints));
+    CHECK(isIdentityCurve({}));
+    CHECK(isIdentityCurve({{0, 0}, {1, 1}}));
+    CHECK(isIdentityCurve({{0, 0}, {0.5, 0.5}, {1, 1}}));
+    CHECK_FALSE(isIdentityCurve(c));
+}
+
+TEST_CASE("curves data: compact JSON round trip; malformed data is the identity", "[effects][curves]") {
+    CurveSet set;
+    set.master = {{0, 0}, {0.5, 0.6}, {1, 1}};
+    set.red = {{0, 0.1}, {1, 0.9}};
+    const std::string json = curvesToJson(set);
+    CHECK(json.size() < 80);
+    CurveSet back;
+    REQUIRE(parseCurves(json, back));
+    CHECK(back == set);
+    CHECK(curvesToJson(back) == json);
+    CHECK(curvesToJson(CurveSet{}).empty());
+    CurveSet e;
+    CHECK(parseCurves("", e));
+    CHECK(e == CurveSet{});
+    CHECK_FALSE(parseCurves("{not json", e));
+    CHECK_FALSE(parseCurves(R"({"m":"x"})", e));
+    CHECK_FALSE(parseCurves(R"({"m":[[0,0,0]]})", e));
+    // Rendering with malformed or identity data leaves the picture unchanged.
+    const Image src = pattern(32, 24);
+    Effect fx = makeEffect("curves");
+    fx.data = "{broken";
+    CHECK(samePixels(applied(fx, src), src));
+    fx.data.clear();
+    CHECK(samePixels(applied(fx, src), src));
+    CurveSet straight;
+    straight.master = {{0, 0}, {1, 1}};
+    fx.data = curvesToJson(straight);
+    CHECK(samePixels(applied(fx, src), src));
+}
+
+TEST_CASE("curves effect: master then channel curves through 256-entry tables; mix", "[effects][curves]") {
+    Image src(256, 1);
+    for (int i = 0; i < 256; ++i) {
+        uint8_t* p = src.row(0) + size_t(i) * 4;
+        p[0] = p[1] = p[2] = uint8_t(i);
+        p[3] = 255;
+    }
+    CurveSet set;
+    set.master = {{0, 0}, {0.5, 0.7}, {1, 1}};  // brighten mids
+    set.blue = {{0, 0}, {1, 0.5}};              // halve blue after the master curve
+    Effect fx = makeEffect("curves");
+    fx.data = curvesToJson(set);
+    const Image out = applied(fx, src);
+    for (int i = 0; i < 256; ++i) {
+        const uint8_t* p = out.row(0) + size_t(i) * 4;
+        const double m = evalCurve(set.master, i / 255.0);
+        CHECK(int(p[0]) == int(std::lround(m * 255.0)));
+        CHECK(int(p[1]) == int(p[0]));
+        CHECK(int(p[2]) == int(std::lround(evalCurve(set.blue, m) * 255.0)));
+        CHECK(p[3] == 255);
+    }
+    CHECK(px(out, 128, 0)[0] > 170);  // mids brighter
+    // Mix 0 = unchanged; mix 0.5 = half way.
+    fx.params["mix"].value = 0;
+    CHECK(samePixels(applied(fx, src), src));
+    fx.params["mix"].value = 0.5;
+    const Image half = applied(fx, src);
+    for (int i : {64, 128, 192}) {
+        const double full = px(out, i, 0)[0];
+        CHECK(px(half, i, 0)[0] == Approx((i + full) / 2.0).margin(1.0));
+    }
+    // Alpha is preserved for transparent pictures.
+    Image tr = src;
+    tr.hasAlpha = true;
+    for (int i = 0; i < 256; ++i) tr.row(0)[size_t(i) * 4 + 3] = uint8_t(i);
+    fx.params["mix"].value = 1;
+    const Image ta = applied(fx, tr);
+    for (int i = 0; i < 256; ++i) CHECK(int(px(ta, i, 0)[3]) == i);
+}
+
+TEST_CASE("hue/saturation changes only the selected hue range", "[effects][huesat]") {
+    // Red, green, blue and grey patches.
+    Image src(4, 1);
+    const uint8_t cols[4][3] = {{220, 40, 40}, {40, 200, 60}, {50, 60, 210}, {128, 128, 128}};
+    for (int i = 0; i < 4; ++i) {
+        uint8_t* p = src.row(0) + size_t(i) * 4;
+        p[0] = cols[i][0];
+        p[1] = cols[i][1];
+        p[2] = cols[i][2];
+        p[3] = 255;
+    }
+    CHECK(samePixels(applied(makeEffect("hue-sat"), src), src));  // identity defaults
+    // Desaturate reds only.
+    Effect fx = withParams("hue-sat", {{"hue", 0}, {"range", 30}, {"softness", 20}, {"saturation", 0}});
+    Image out = applied(fx, src);
+    const uint8_t* r = px(out, 0, 0);
+    CHECK(std::abs(int(r[0]) - int(r[1])) <= 2);  // red became grey
+    CHECK(std::abs(int(r[1]) - int(r[2])) <= 2);
+    for (int i = 1; i < 4; ++i)
+        for (int c = 0; c < 4; ++c) CHECK(px(out, i, 0)[c] == px(src, i, 0)[c]);  // others bit-identical
+    // Shift greens towards blue.
+    fx = withParams("hue-sat", {{"hue", 125}, {"range", 20}, {"softness", 20}, {"hue_shift", 100}});
+    out = applied(fx, src);
+    const uint8_t* g = px(out, 1, 0);
+    CHECK(g[2] > g[1]);  // now bluish
+    for (int c = 0; c < 4; ++c) CHECK(px(out, 0, 0)[c] == px(src, 0, 0)[c]);
+    // Lightness on blues; greys are never selected.
+    fx = withParams("hue-sat", {{"hue", 230}, {"range", 30}, {"softness", 10}, {"lightness", 0.5}});
+    out = applied(fx, src);
+    CHECK(int(px(out, 2, 0)[0]) + px(out, 2, 0)[1] + px(out, 2, 0)[2] > int(cols[2][0]) + cols[2][1] + cols[2][2] + 60);
+    for (int c = 0; c < 4; ++c) CHECK(px(out, 3, 0)[c] == px(src, 3, 0)[c]);
+    // Animatable: the shift is a keyframed parameter.
+    fx = withParams("hue-sat", {{"hue", 0}, {"range", 30}, {"softness", 20}});
+    fx.params["hue_shift"].keys = {{0, 0.0}, {kTicksPerSecond, 120.0}};
+    CHECK(samePixels(applied(fx, src, 0), src));
+    CHECK_FALSE(samePixels(applied(fx, src, kTicksPerSecond), src));
 }

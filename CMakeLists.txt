@@ -10,9 +10,10 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(VELA_BUILD_APP   "Build the Qt desktop application" ON)
 option(VELA_BUILD_TESTS "Build automated tests" ON)
 option(VELA_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
+option(VELA_BUILD_EXAMPLE_PLUGINS "Build the example video effect plug-ins (examples/plugins; used by tests)" ON)
 
 if(MSVC)
-    add_compile_options(/utf-8 /W4 /permissive- /Zc:__cplusplus /MP)
+    add_compile_options(/utf-8 /W4 /MP "$<$<COMPILE_LANGUAGE:CXX>:/permissive-;/Zc:__cplusplus>")
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
     if(VELA_WARNINGS_AS_ERRORS)
         add_compile_options(/WX)
@@ -39,6 +40,10 @@ add_subdirectory(src/cli)
 
 if(VELA_BUILD_APP)
     add_subdirectory(src/app)
+endif()
+
+if(VELA_BUILD_EXAMPLE_PLUGINS)
+    add_subdirectory(examples/plugins)
 endif()
 
 if(VELA_BUILD_TESTS)

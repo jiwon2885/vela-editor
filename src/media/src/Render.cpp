@@ -98,6 +98,48 @@ bool hasTitleRasterizer() {
     return bool(gTitleRasterizer);
 }
 
+int titleCharacterCount(const std::string& s) {
+    int n = 0;
+    for (unsigned char c : s)
+        if ((c & 0xC0) != 0x80 && c != '\n' && c != '\r') ++n;  // lead bytes only
+    return n;
+}
+
+TitleAnimationState titleAnimationAt(const TitleSettings& t, Ticks since, Ticks duration) {
+    TitleAnimationState st;
+    const int chars = titleCharacterCount(t.text);
+    auto progress = [](Ticks x, Ticks d) { return d > 0 ? std::clamp(double(x) / double(d), 0.0, 1.0) : 1.0; };
+    auto ease = [](double p) { return 1.0 - (1.0 - p) * (1.0 - p) * (1.0 - p); };
+    auto apply = [&](TextAnimation a, double p, bool in) {
+        if (a == TextAnimation::None || p >= 1.0) return;
+        const double e = ease(p);
+        switch (a) {
+            case TextAnimation::Fade: st.opacity *= p; break;
+            case TextAnimation::SlideUp:
+                st.opacity *= p;
+                st.dy += (in ? -0.2 : 0.2) * (1.0 - e);
+                break;
+            case TextAnimation::SlideLeft:
+                st.opacity *= p;
+                st.dx += (in ? 0.3 : -0.3) * (1.0 - e);
+                break;
+            case TextAnimation::Scale:
+                st.opacity *= p;
+                st.scale *= 0.3 + 0.7 * e;
+                break;
+            case TextAnimation::Typewriter: {
+                const int v = std::clamp(int(std::floor(p * chars)), 0, chars);
+                st.visibleChars = st.visibleChars < 0 ? v : std::min(st.visibleChars, v);
+                break;
+            }
+            case TextAnimation::None: break;
+        }
+    };
+    apply(t.animIn, progress(since, std::min(t.animInDuration, duration)), true);
+    apply(t.animOut, progress(duration - since, std::min(t.animOutDuration, duration)), false);
+    return st;
+}
+
 // =====================================================================================
 // Compositing
 // =====================================================================================
@@ -343,18 +385,18 @@ VideoDecoder* FrameRenderer::acquireFile(const Asset& asset, const std::string& 
     return best->decoder.get();
 }
 
-ImagePtr FrameRenderer::titleImage(const TitleSettings& t, int w, int h) {
+ImagePtr FrameRenderer::titleImage(const TitleSettings& t, int w, int h, int visibleChars) {
     for (auto& e : titleCache_)
-        if (e.settings == t && e.w == w && e.h == h) return e.image;
+        if (e.settings == t && e.w == w && e.h == h && e.visibleChars == visibleChars) return e.image;
     TitleRasterizer r;
     {
         std::lock_guard l(gTitleMutex);
         r = gTitleRasterizer;
     }
     if (!r) return nullptr;
-    ImagePtr img = r(t, w, h);
+    ImagePtr img = r(t, w, h, visibleChars);
     if (titleCache_.size() >= 8) titleCache_.erase(titleCache_.begin());
-    titleCache_.push_back({t, w, h, img});
+    titleCache_.push_back({t, w, h, visibleChars, img});
     return img;
 }
 
@@ -365,14 +407,32 @@ void FrameRenderer::drawClip(Image& canvas, const Project& project, const Clip& 
     Transform2D tr{s.animated(prop::kScale, s.scale, local), s.animated(prop::kPositionX, s.positionX, local),
                    s.animated(prop::kPositionY, s.positionY, local), s.animated(prop::kRotation, s.rotationDeg, local),
                    s.animated(prop::kOpacity, s.opacity, local) * weight, s.blendMode};
+    TitleAnimationState anim;
+    if (c.isTitle()) {
+        anim = titleAnimationAt(c.title, local - c.start, c.duration);
+        tr.opacity *= anim.opacity;
+    }
     if (tr.opacity <= 0) return;
     const double sc = std::clamp(tr.scale, 0.01, 16.0);
     const double decodeScale = std::min(sc, 1.0);
     const int fw = std::max(2, int(std::lround(w * decodeScale))), fh = std::max(2, int(std::lround(h * decodeScale)));
     ImagePtr frame;
+    Ticks mediaTime = local;  // what stabilization data is indexed by (source time for media clips)
+    double titleScale = 1.0;
     auto t0 = ProfClock::now();
     if (c.isTitle()) {
-        frame = titleImage(c.title, w, h);
+        frame = titleImage(c.title, w, h, anim.visibleChars);
+        // Animation transform (scale k about the title anchor A, then offset O) composed with
+        // the clip transform: position += S * R(theta) * ((1 - k) A + O), scale *= k.
+        if (anim.scale != 1.0 || anim.dx != 0.0 || anim.dy != 0.0) {
+            const double k = anim.scale;
+            const double ox = ((1.0 - k) * c.title.x + anim.dx) * w, oy = ((1.0 - k) * c.title.y + anim.dy) * h;  // px, +y up
+            const double th = tr.rotationDeg * std::numbers::pi / 180.0;
+            const double rx = std::cos(th) * ox - std::sin(th) * oy, ry = std::sin(th) * ox + std::cos(th) * oy;
+            tr.x += sc * rx / w;
+            tr.y += sc * ry / h;
+            titleScale = k;
+        }
         stats_.decodeMs += msSince(t0);
     } else if (c.isCompound()) {
         // The contents at the clip's local time (compound time), on a transparent canvas
@@ -387,22 +447,24 @@ void FrameRenderer::drawClip(Image& canvas, const Project& project, const Clip& 
         }
     } else if (const Asset* asset = videoAsset(c, project)) {
         Ticks media = c.mediaTime(local);
+        mediaTime = media;
         if (VideoDecoder* dec = acquire(*asset, media)) frame = dec->frameAt(media, fw, fh);
         stats_.decodeMs += msSince(t0);
     }
     if (!frame) return;
+    const double magnify = c.isTitle() ? sc * titleScale : sc / decodeScale;
     if (!c.effects.empty()) {
         t0 = ProfClock::now();
         Image& work = scratch_[size_t(depth)].effect;  // per nesting level, capacity reused
         work = *frame;  // decoder images are shared/cached: copy before mutating
-        applyEffects(c.effects, work, local);
+        applyEffects(c.effects, work, local, mediaTime);
         stats_.effectsMs += msSince(t0);
         t0 = ProfClock::now();
-        compositeTransformed(canvas, work, tr, c.isTitle() ? sc : sc / decodeScale);
+        compositeTransformed(canvas, work, tr, magnify);
         stats_.compositeMs += msSince(t0);
     } else {
         t0 = ProfClock::now();
-        compositeTransformed(canvas, *frame, tr, c.isTitle() ? sc : sc / decodeScale);
+        compositeTransformed(canvas, *frame, tr, magnify);
         stats_.compositeMs += msSince(t0);
     }
 }

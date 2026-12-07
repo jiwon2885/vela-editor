@@ -152,6 +152,16 @@ json clipJson(const Clip& c) {
                       {"color", t.color},   {"outline", t.outline}, {"outlineColor", t.outlineColor},
                       {"shadow", t.shadow}, {"bold", t.bold},       {"align", t.align},
                       {"x", t.x},           {"y", t.y}};
+        // Animations only when used: files without them stay identical to earlier versions
+        // (older builds ignore the keys and show the title static).
+        if (t.animIn != TextAnimation::None) {
+            j["title"]["animIn"] = textAnimationName(t.animIn);
+            j["title"]["animInDuration"] = t.animInDuration;
+        }
+        if (t.animOut != TextAnimation::None) {
+            j["title"]["animOut"] = textAnimationName(t.animOut);
+            j["title"]["animOutDuration"] = t.animOutDuration;
+        }
     }
     if (c.transitionOut > 0) j["transition"] = {{"duration", c.transitionOut}, {"type", c.transitionType}};
     if (c.isRetimed())
@@ -214,6 +224,10 @@ Clip clipFrom(const json& j) {
         t.align = jt.value("align", t.align);
         t.x = jt.value("x", t.x);
         t.y = jt.value("y", t.y);
+        t.animIn = textAnimationFromName(jt.value("animIn", std::string("none")));
+        t.animOut = textAnimationFromName(jt.value("animOut", std::string("none")));
+        t.animInDuration = std::max<Ticks>(0, jt.value("animInDuration", t.animInDuration));
+        t.animOutDuration = std::max<Ticks>(0, jt.value("animOutDuration", t.animOutDuration));
     }
     if (j.contains("transition")) {
         c.transitionOut = j["transition"].value("duration", Ticks(0));

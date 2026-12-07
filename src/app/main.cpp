@@ -7,6 +7,7 @@
 
 #include "vela/media/Bench.h"
 #include "vela/media/Media.h"
+#include "vela/media/Plugins.h"
 
 #include <QApplication>
 #include <QCommandLineParser>
@@ -15,6 +16,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QStandardPaths>
+#include <QStatusBar>
 #include <QTimer>
 
 #include <algorithm>
@@ -221,7 +224,19 @@ int main(int argc, char** argv) {
     if (parser.isSet(smoke) || parser.isSet(benchStartup) || parser.isSet(benchPlay) || parser.isSet(benchEdit))
         app.setProperty("vela.nonInteractive", true);
 
+    // Video effect plug-ins (docs/plugins.md): loaded once, before any window or renderer
+    // exists, from "plugins" next to the executable and in the per-user app data folder.
+    vela::PluginLoadReport plugins;
+    for (const QString& dir : {QCoreApplication::applicationDirPath() + "/plugins",
+                               QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/plugins"})
+        vela::loadPluginsFrom(dir.toUtf8().toStdString(), plugins);
+    for (const auto& e : plugins.errors) qWarning("plug-in: %s", e.c_str());
+
     vela::MainWindow w;
+    if (!plugins.errors.empty())
+        w.statusBar()->showMessage(QObject::tr("%n plug-in problem(s); see the log. First: %1", nullptr, int(plugins.errors.size()))
+                                       .arg(QString::fromStdString(plugins.errors.front())),
+                                   15000);
     if (parser.isSet(maximized)) w.showMaximized();
     else w.show();
     const QString out = parser.value(benchOut);

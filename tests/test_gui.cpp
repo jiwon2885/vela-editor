@@ -3,6 +3,7 @@
 // Automates TEST_PLAN.md §4 (manual scenario) so it runs on every CI build.
 #include "AiPanel.h"
 #include "AudioMeter.h"
+#include "CurveEditor.h"
 #include "Document.h"
 #include "EffectsBrowser.h"
 #include "ModelManager.h"
@@ -16,13 +17,16 @@
 #include "RenderQueue.h"
 #include "RenderQueuePanel.h"
 #include "Shortcuts.h"
+#include "StabilizeJob.h"
 #include "TitleRenderer.h"
 
 #include "vela/core/ProjectIO.h"
 #include "vela/media/AudioEffects.h"
 #include "vela/media/Effects.h"
 #include "vela/media/Media.h"
+#include "vela/media/Plugins.h"
 #include "vela/media/Render.h"
+#include "vela/media/Stabilize.h"
 #include "vela/media/TestMedia.h"
 
 #define CATCH_CONFIG_RUNNER
@@ -47,6 +51,8 @@
 #include <QToolButton>
 #include <QListWidget>
 #include <QMenu>
+#include <QMouseEvent>
+#include <QStatusBar>
 #include <QSettings>
 #include <QElapsedTimer>
 #include <QSignalSpy>
@@ -1737,6 +1743,314 @@ TEST_CASE("GUI: effect preset saved from one clip and applied to another; user e
         REQUIRE(dlg.deleteUserPreset("Silent Draft"));
         CHECK_FALSE(dlg.presetNames().contains("Silent Draft"));
     }
+}
+
+// ---- Curves, stabilization, title animation, plug-ins (T2-CURVES, T2-STAB, T2-TEXTANIM, T2-PLUGINS) ----
+
+namespace {
+
+void sendMouse(QWidget* w, QEvent::Type type, const QPointF& pos, Qt::MouseButton button, Qt::MouseButtons buttons) {
+    QMouseEvent e(type, pos, w->mapToGlobal(pos), button, buttons, Qt::NoModifier);
+    QApplication::sendEvent(w, &e);
+}
+
+const Effect& firstEffect(Gui& g) {
+    REQUIRE(!g.seq().primary.empty());
+    REQUIRE(!g.seq().primary[0].effects.empty());
+    return g.seq().primary[0].effects[0];
+}
+
+CurveSet curvesOf(Gui& g) {
+    CurveSet cs;
+    REQUIRE(parseCurves(firstEffect(g).data, cs));
+    return cs;
+}
+
+}  // namespace
+
+TEST_CASE("GUI: curves editor drag is one undo step with live preview; add, remove and reset points") {
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    const ObjectId id = g.seq().primary[0].id;
+    g.doc->setSelection({id});
+    auto* fx = g.w.findChild<EffectsBrowser*>();
+    REQUIRE(fx);
+    REQUIRE(fx->selectItem(EffectsBrowser::EffectsPage, "curves"));
+    REQUIRE(fx->applyCurrent());
+    QApplication::processEvents();
+    REQUIRE(firstEffect(g).type == "curves");
+    CHECK(firstEffect(g).data.empty());
+    auto* ed = g.w.findChild<CurveEditor*>("fxCurves-0");
+    REQUIRE(ed);
+    QWidget* canvas = ed->canvas();
+    REQUIRE(canvas->width() > 40);
+    const Ticks t10 = g.rate().frameToTicks(10);
+    const int64_t original = brightness(*renderAt(g, t10));
+
+    // Drag the white point (1, 1) down: live preview while dragging, one undo step.
+    const QString labelBefore = g.doc->undoLabel();
+    sendMouse(canvas, QEvent::MouseButtonPress, ed->toWidget(1, 1), Qt::LeftButton, Qt::LeftButton);
+    CHECK(ed->dragging());
+    CHECK(g.doc->inGesture());
+    sendMouse(canvas, QEvent::MouseMove, ed->toWidget(1, 0.75), Qt::NoButton, Qt::LeftButton);
+    {
+        const CurveSet live = curvesOf(g);
+        REQUIRE(live.master.size() == 2);
+        CHECK(live.master[1].y == Approx(0.75).margin(0.02));
+        CHECK(brightness(*renderAt(g, t10)) < original);  // the preview shows the edit
+    }
+    sendMouse(canvas, QEvent::MouseMove, ed->toWidget(1, 0.5), Qt::NoButton, Qt::LeftButton);
+    sendMouse(canvas, QEvent::MouseButtonRelease, ed->toWidget(1, 0.5), Qt::LeftButton, Qt::NoButton);
+    CHECK_FALSE(ed->dragging());
+    CHECK_FALSE(g.doc->inGesture());
+    CHECK(g.doc->undoLabel() == "Change Curves");
+    CHECK(curvesOf(g).master[1].y == Approx(0.5).margin(0.02));
+    const int64_t darker = brightness(*renderAt(g, t10));
+    CHECK(darker < original);
+    action(g.w, "Undo")->trigger();
+    CHECK(firstEffect(g).data.empty());
+    CHECK(g.doc->undoLabel() == labelBefore);
+    CHECK(brightness(*renderAt(g, t10)) == original);
+    action(g.w, "Redo")->trigger();
+    CHECK(brightness(*renderAt(g, t10)) == darker);
+    QApplication::processEvents();
+    CHECK(ed->curves() == curvesOf(g));  // the editor follows undo/redo
+
+    // Double-click adds a point; right-click removes it.
+    sendMouse(canvas, QEvent::MouseButtonPress, ed->toWidget(0.5, 0.8), Qt::LeftButton, Qt::LeftButton);
+    sendMouse(canvas, QEvent::MouseButtonRelease, ed->toWidget(0.5, 0.8), Qt::LeftButton, Qt::NoButton);
+    sendMouse(canvas, QEvent::MouseButtonDblClick, ed->toWidget(0.5, 0.8), Qt::LeftButton, Qt::LeftButton);
+    REQUIRE(curvesOf(g).master.size() == 3);
+    CHECK(curvesOf(g).master[1].x == Approx(0.5).margin(0.02));
+    CHECK(g.doc->undoLabel() == "Add Curve Point");
+    QApplication::processEvents();
+    sendMouse(canvas, QEvent::MouseButtonPress, ed->toWidget(0.5, 0.8), Qt::RightButton, Qt::RightButton);
+    CHECK(curvesOf(g).master.size() == 2);
+    CHECK(g.doc->undoLabel() == "Remove Curve Point");
+    // Delete key removes the selected point (a curve always keeps two points).
+    sendMouse(canvas, QEvent::MouseButtonDblClick, ed->toWidget(0.3, 0.4), Qt::LeftButton, Qt::LeftButton);
+    REQUIRE(curvesOf(g).master.size() == 3);
+    QApplication::processEvents();
+    sendMouse(canvas, QEvent::MouseButtonPress, ed->toWidget(0.3, 0.4), Qt::LeftButton, Qt::LeftButton);
+    sendMouse(canvas, QEvent::MouseButtonRelease, ed->toWidget(0.3, 0.4), Qt::LeftButton, Qt::NoButton);
+    CHECK(ed->selectedPoint() == 1);
+    CHECK(g.doc->undoLabel() == "Add Curve Point");  // a click without moving is no edit
+    QTest::keyClick(canvas, Qt::Key_Delete);
+    CHECK(curvesOf(g).master.size() == 2);
+
+    // Per-channel curve: red only, then reset.
+    ed->setChannel(CurveEditor::Red);
+    sendMouse(canvas, QEvent::MouseButtonDblClick, ed->toWidget(0.5, 0.2), Qt::LeftButton, Qt::LeftButton);
+    REQUIRE(curvesOf(g).red.size() == 3);
+    CHECK(curvesOf(g).master.size() == 2);
+    auto* reset = ed->findChild<QPushButton*>("curveReset");
+    REQUIRE(reset);
+    reset->click();
+    CHECK(curvesOf(g).red.empty());
+    CHECK(g.doc->undoLabel() == "Reset Curve");
+    CHECK(curvesOf(g).master.size() == 2);  // other channels untouched
+}
+
+TEST_CASE("GUI: stabilization Analyze runs in the background; the result is one undo step") {
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    const ObjectId id = g.seq().primary[0].id;
+    g.doc->setSelection({id});
+    REQUIRE(g.doc->edit("Add Effect", [&](Timeline& t) { return t.setEffects(id, {makeEffect("stabilize")}); }));
+    QApplication::processEvents();
+    auto* status = g.w.findChild<QLabel*>("fxStabStatus-0");
+    auto* analyze = g.w.findChild<QPushButton*>("fxAnalyze-0");
+    REQUIRE(status);
+    REQUIRE(analyze);
+    CHECK(status->text().contains("Not analysed"));
+    REQUIRE(analyze->isEnabled());
+    auto* insp = g.w.findChild<Inspector*>();
+    REQUIRE(insp);
+    StabilizeAnalyzer* stab = insp->stabilizer();
+    REQUIRE(stab);
+
+    // Cancel: the second click on the same button stops the job; nothing changes.
+    const QString labelBefore = g.doc->undoLabel();
+    analyze->click();
+    REQUIRE(stab->busy());
+    CHECK(analyze->text() == "Cancel");
+    analyze->click();
+    REQUIRE(stab->waitForIdle(60000));
+    CHECK(firstEffect(g).data.empty());
+    CHECK(g.doc->undoLabel() == labelBefore);
+    QApplication::processEvents();
+
+    // Analyze: background job, UI stays responsive; the result is applied as one step.
+    QSignalSpy done(stab, &StabilizeAnalyzer::finished);
+    analyze->click();
+    REQUIRE(stab->busy());
+    REQUIRE(stab->waitForIdle(120000));
+    REQUIRE(done.count() == 1);
+    CHECK(done.at(0).at(0).toBool());
+    CHECK(g.doc->undoLabel() == "Analyze Stabilization");
+    StabilizeData d;
+    REQUIRE(parseStabilizeData(firstEffect(g).data, d));
+    CHECK(d.assetId == g.seq().primary[0].assetId);
+    CHECK(d.motion.size() == 90);  // the whole 3 s clip (handles are clamped to the media)
+    QApplication::processEvents();
+    CHECK(status->text().contains("current"));
+    CHECK(analyze->text() == "Analyze Again");
+    // Rendering uses it (the test pattern barely moves: the frame stays valid either way).
+    CHECK(renderAt(g, g.rate().frameToTicks(30)) != nullptr);
+
+    // Trimming the clip beyond the analysed range is reported; undo restores everything.
+    action(g.w, "Undo")->trigger();
+    QApplication::processEvents();
+    CHECK(firstEffect(g).data.empty());
+    CHECK(status->text().contains("Not analysed"));
+    action(g.w, "Redo")->trigger();
+    QApplication::processEvents();
+    CHECK(status->text().contains("current"));
+
+    // A title cannot be analysed (no media): the button is disabled with the reason.
+    g.play->seek(g.rate().frameToTicks(5));
+    action(g.w, "Add Title")->trigger();
+    REQUIRE(g.seq().primary[0].anchored.size() == 1);
+    const ObjectId tid = g.seq().primary[0].anchored[0].id;
+    REQUIRE(g.doc->edit("Add Effect", [&](Timeline& t) { return t.setEffects(tid, {makeEffect("stabilize")}); }));
+    g.doc->setSelection({tid});
+    QApplication::processEvents();
+    auto* tAnalyze = g.w.findChild<QPushButton*>("fxAnalyze-0");
+    auto* tStatus = g.w.findChild<QLabel*>("fxStabStatus-0");
+    REQUIRE(tAnalyze);
+    REQUIRE(tStatus);
+    CHECK_FALSE(tAnalyze->isEnabled());
+    CHECK(tStatus->text().contains("needs a clip with video"));
+}
+
+TEST_CASE("GUI: title animation in/out controls in the Inspector") {
+    Gui g;
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    g.play->seek(g.rate().frameToTicks(10));
+    action(g.w, "Add Title")->trigger();
+    REQUIRE(g.seq().primary[0].anchored.size() == 1);
+    const ObjectId tid = g.seq().primary[0].anchored[0].id;
+    REQUIRE(g.doc->selection() == std::set<ObjectId>{tid});
+    auto title = [&] { return g.doc->timeline().find(tid)->clip->title; };
+    auto* in = g.w.findChild<QComboBox*>("titleAnimIn");
+    auto* out = g.w.findChild<QComboBox*>("titleAnimOut");
+    auto* inDur = g.w.findChild<QDoubleSpinBox*>("titleAnimInDuration");
+    REQUIRE(in);
+    REQUIRE(out);
+    REQUIRE(inDur);
+    REQUIRE(in->isVisible());
+    CHECK(in->currentData().toString() == "none");
+    CHECK_FALSE(inDur->isEnabled());
+
+    const int tw = in->findData("typewriter");
+    REQUIRE(tw >= 0);
+    in->setCurrentIndex(tw);
+    emit in->activated(tw);
+    CHECK(title().animIn == TextAnimation::Typewriter);
+    CHECK(g.doc->undoLabel() == "Change Title Animation In");
+    QApplication::processEvents();
+    REQUIRE(inDur->isEnabled());
+    inDur->setValue(1.5);
+    CHECK(title().animInDuration == secondsToTicks(1.5));
+    const int fade = out->findData("fade");
+    out->setCurrentIndex(fade);
+    emit out->activated(fade);
+    CHECK(title().animOut == TextAnimation::Fade);
+
+    // Rendered: at the title's first frame no character is visible yet (typewriter), so the
+    // frame equals the same frame with the title disabled; later the text is there.
+    const Ticks start = g.rate().frameToTicks(10);
+    auto renderWithoutTitle = [&](Ticks t) {
+        Project p = g.doc->snapshot()->project;
+        Sequence s = g.doc->snapshot()->sequence();
+        Timeline tl(s, p.nextId);
+        ClipSettings cs = tl.find(tid)->clip->settings;
+        cs.enabled = false;
+        REQUIRE(tl.setClipSettings(tid, cs));
+        FrameRenderer fr;
+        return fr.render(p, s, t, 160, 90);
+    };
+    CHECK(renderAt(g, start)->pixels == renderWithoutTitle(start)->pixels);
+    const Ticks later = start + secondsToTicks(2.0);
+    CHECK(renderAt(g, later)->pixels != renderWithoutTitle(later)->pixels);
+
+    // Undo walks back: out, duration, in.
+    action(g.w, "Undo")->trigger();
+    CHECK(title().animOut == TextAnimation::None);
+    action(g.w, "Undo")->trigger();
+    CHECK(title().animInDuration == kTicksPerSecond / 2);
+    action(g.w, "Undo")->trigger();
+    CHECK(title().animIn == TextAnimation::None);
+    QApplication::processEvents();
+    CHECK(in->currentData().toString() == "none");
+}
+
+TEST_CASE("GUI: a plug-in effect appears in the Effects browser and Inspector like a built-in; missing plug-ins warn") {
+#ifndef VELA_EXAMPLE_PLUGIN
+    SKIP("example plug-ins are not built");
+#else
+    if (!findEffect("plugin:example.invert")) {
+        PluginLoadReport r;
+        loadPlugin(VELA_EXAMPLE_PLUGIN, r);
+        for (const auto& e : r.errors) UNSCOPED_INFO(e);
+    }
+    REQUIRE(findEffect("plugin:example.invert"));
+    Gui g;  // built after loading: browsers list registered effects at construction
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    const ObjectId id = g.seq().primary[0].id;
+    g.doc->setSelection({id});
+    const Ticks t10 = g.rate().frameToTicks(10);
+    const ImagePtr before = renderAt(g, t10);
+
+    // Inspector add menu lists it.
+    auto* menu = g.w.findChild<QMenu*>("fxAddMenu");
+    REQUIRE(menu);
+    bool listed = false;
+    for (QAction* a : menu->actions()) listed |= a->data().toString() == "plugin:example.invert";
+    CHECK(listed);
+
+    auto* fx = g.w.findChild<EffectsBrowser*>();
+    REQUIRE(fx);
+    REQUIRE(fx->selectItem(EffectsBrowser::EffectsPage, "plugin:example.invert"));
+    REQUIRE(fx->applyCurrent());
+    REQUIRE(firstEffect(g).type == "plugin:example.invert");
+    QApplication::processEvents();
+    const ImagePtr inverted = renderAt(g, t10);
+    {
+        const uint8_t* a = before->row(45) + 80 * 4;
+        const uint8_t* b = inverted->row(45) + 80 * 4;
+        for (int c = 0; c < 3; ++c) CHECK(int(b[c]) == 255 - int(a[c]));
+    }
+    // Its parameter is an ordinary Inspector row (slider, spin box, keyframe button).
+    auto* amount = g.w.findChild<QDoubleSpinBox*>("fx-0-amount");
+    REQUIRE(amount);
+    CHECK(amount->value() == 1.0);
+    amount->setValue(0.0);
+    CHECK(renderAt(g, t10)->pixels == before->pixels);
+    CHECK(g.w.findChild<QSlider*>("fxSlider-0-amount"));
+    CHECK(g.w.findChild<QToolButton*>("fxKey-0-amount"));
+    action(g.w, "Undo")->trigger();
+    CHECK(renderAt(g, t10)->pixels == inverted->pixels);
+
+    // A project using a plug-in that is not installed opens with a warning and renders
+    // without that effect.
+    Effect missing;
+    missing.type = "plugin:not.installed";
+    REQUIRE(g.doc->edit("Add Effect", [&](Timeline& t) { return t.setEffects(id, {missing}); }));
+    const QString file = QString::fromStdString(pathToUtf8(workDir() / "missing-plugin.vela"));
+    QString err;
+    REQUIRE(g.doc->saveAs(file, &err));
+    REQUIRE(g.w.openFile(file));
+    CHECK(g.w.statusBar()->currentMessage().contains("plugin:not.installed"));
+    REQUIRE(g.seq().primary[0].effects.size() == 1);
+    CHECK(g.seq().primary[0].effects[0].type == "plugin:not.installed");  // kept in the project
+    CHECK(renderAt(g, t10)->pixels == before->pixels);
+    g.doc->setSelection({g.seq().primary[0].id});
+    QApplication::processEvents();
+    bool explained = false;
+    for (auto* l : g.w.findChildren<QLabel*>()) explained |= l->text().contains("is not installed");
+    CHECK(explained);
+#endif
 }
 
 int main(int argc, char** argv) {

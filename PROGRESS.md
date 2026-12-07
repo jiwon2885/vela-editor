@@ -10,6 +10,9 @@
 - **Local Windows:** full build OK; 144 tests pass; NVENC export 60 fps at 1080p; GUI runs on the real desktop
   (window screenshot reviewed 2026-12-07).
 - **Open bugs:** B-029 (reverse retime first frame). See BUGS.md.
+- **Curves, stabilization, title animation, plug-ins (T2-CURVES, T2-STAB, T2-TEXTANIM, T2-PLUGINS):**
+  implemented, Testing (local Windows: MSVC /W4 clean, ctest 219/219 incl. 3 opt-in skips, smoke OK; CI
+  pending, not committed yet). Plug-in ABI documented in docs/plugins.md.
 - **Proxies, render queue, preferences (T2-PROXY, T2-PREFS):** implemented, Testing (local 197/197 incl. 3
   opt-in skips, smoke OK; CI pending, not committed yet).
 - **Next steps:** integrate the audio agent's work → icon/UI polish (src/app/Icons.cpp is ready, not yet in CMake)
