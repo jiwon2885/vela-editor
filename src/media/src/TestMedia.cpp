@@ -26,6 +26,30 @@ void fillRect(Image& img, int x, int y, int w, int h, uint8_t r, uint8_t g, uint
 
 int codeBandHeight(int h) { return std::max(8, h / 6); }
 
+inline uint32_t hash2(uint32_t x, uint32_t y, uint32_t z) {
+    uint32_t h = x * 0x8DA6B343u ^ y * 0xD8163841u ^ z * 0xCB1AB31Fu;
+    h ^= h >> 15;
+    h *= 0x2C1B3C6Du;
+    h ^= h >> 12;
+    return h;
+}
+
+// Texture in 2x2 blocks moving 3 px right and 1 px down per frame (motion-compensable, like
+// a pan over a detailed scene) plus +-3 levels of per-frame noise (sensor noise).
+void addDetail(Image& img, int64_t index) {
+    const uint32_t dx = uint32_t(index * 3), dy = uint32_t(index);
+    for (int y = 0; y < img.height; ++y) {
+        uint8_t* p = img.row(y);
+        const uint32_t ty = (uint32_t(y) + 0x10000u - dy) >> 1;
+        for (int x = 0; x < img.width; ++x, p += 4) {
+            const uint32_t tx = (uint32_t(x) + 0x10000u - dx) >> 1;
+            const int tex = int(hash2(tx, ty, 7) & 63u) - 32;
+            const int noise = int(hash2(uint32_t(x), uint32_t(y), uint32_t(index)) % 7u) - 3;
+            for (int c = 0; c < 3; ++c) p[c] = uint8_t(std::clamp(int(p[c]) + tex + noise, 0, 255));
+        }
+    }
+}
+
 }  // namespace
 
 Image makePatternFrame(const TestPattern& p, int64_t index) {
@@ -36,6 +60,7 @@ Image makePatternFrame(const TestPattern& p, int64_t index) {
     uint8_t bg = uint8_t(60 + 50 * std::sin(phase + 2.1));
     uint8_t bb = uint8_t(60 + 50 * std::sin(phase + 4.2));
     fillRect(img, 0, 0, p.width, p.height, br, bg, bb);
+    if (p.detail) addDetail(img, index);
     // Frame code band.
     int band = codeBandHeight(p.height);
     fillRect(img, 0, 0, p.width, band, 128, 128, 128);

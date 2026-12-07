@@ -81,7 +81,7 @@ private:
     AVFrame* vframe_ = nullptr;
     AVFrame* aframe_ = nullptr;
     AVPacket* pkt_ = nullptr;
-    SwsContext* sws_ = nullptr;
+    std::unique_ptr<detail::Scaler> scaler_;  // RGBA -> encoder format (multi-threaded)
     WriterParams params_;
     std::string encoderName_;
     std::vector<float> audioFifo_;

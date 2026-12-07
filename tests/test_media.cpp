@@ -122,6 +122,24 @@ TEST_CASE("sequential decode returns every frame exactly once") {
     auto codes = decodeCodes(path);
     REQUIRE(codes.size() == 90);
     for (int i = 0; i < 90; ++i) CHECK(codes[size_t(i)] == i);
+
+    // Multi-threaded colour conversion/scaling gives bit-identical pictures (native size,
+    // downscale, odd sizes, upscale).
+    VideoDecoder one, many;
+    REQUIRE(one.open(path));
+    REQUIRE(many.open(path));
+    one.setConversionThreads(1);
+    many.setConversionThreads(4);
+    const FrameRate r = one.info().frameRate;
+    for (auto [w, h] : {std::pair{0, 0}, {160, 90}, {250, 142}, {640, 360}})
+        for (int f : {0, 1, 2, 45}) {
+            auto a = one.frameAt(r.frameToTicks(f), w, h), b = many.frameAt(r.frameToTicks(f), w, h);
+            REQUIRE(a);
+            REQUIRE(b);
+            CHECK(a->width == b->width);
+            CHECK(a->height == b->height);
+            CHECK(a->pixels == b->pixels);
+        }
 }
 
 TEST_CASE("random seeks are frame-accurate") {

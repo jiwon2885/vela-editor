@@ -13,6 +13,7 @@
 #include "vela/ai/Transcribe.h"
 #include "vela/interchange/Srt.h"
 
+#include "Bench.h"
 #include "TitleRenderer.h"
 
 #include <nlohmann/json.hpp>
@@ -40,7 +41,7 @@ int usage() {
                  "  probe <media>                       print media info as JSON\n"
                  "  encoders                            list usable video encoders\n"
                  "  gen-test <out> [--frames N] [--fps N|N/D] [--size WxH] [--seed K]\n"
-                 "                 [--codec mpeg4|ffv1] [--no-audio] [--sync N]\n"
+                 "                 [--codec mpeg4|ffv1|h264|hevc] [--no-audio] [--sync N] [--detail]\n"
                  "  new-project <out.vela> [--fps N|N/D] [--size WxH] <media>...   append media to a new project\n"
                  "  export <project.vela> <out> [--codec h264|hevc|prores|proreshq|mpeg4|ffv1]\n"
                  "                 [--encoder NAME] [--size WxH] [--bitrate BPS]\n"
@@ -53,7 +54,14 @@ int usage() {
                  "  scenes <media> [--min-diff 0.12]    scene cuts as JSON\n"
                  "  loudness <project.vela|media>       EBU R128 integrated loudness as JSON\n"
                  "  transcribe <media> --model <ggml-*.bin> [--lang auto|ko|en|...] [--srt out.srt]\n"
-                 "                 [--threads N]       on-device speech recognition (whisper.cpp)\n";
+                 "                 [--threads N]       on-device speech recognition (whisper.cpp)\n"
+                 "  bench <media|project.vela> [--frames N] [--runs R] [--only decode,seek,render,audio,export]\n"
+                 "                 [--encoders a,b] [--sizes full,preview,native] [--json out.json]\n"
+                 "                 decode/seek/render/mixer/export throughput (PERFORMANCE.md)\n"
+                 "  bench-timeline [--clips 1000] [--runs 15] [--save out.vela --media file] [--json out.json]\n"
+                 "                 edit operation timings on a large timeline\n"
+                 "  soak <project.vela> [--minutes 10] [--sample 10] [--no-export] [--json out.json]\n"
+                 "                 render/seek/mix/export loop sampling memory (leak check)\n";
     return 2;
 }
 
@@ -128,6 +136,7 @@ int cmdGenTest(std::vector<std::string> a) {
         else if (a[i] == "--codec") p.codec = parseCodec(next());
         else if (a[i] == "--no-audio") p.audio = false;
         else if (a[i] == "--sync") p.syncEvery = std::stoi(next());
+        else if (a[i] == "--detail") p.detail = true;
         else return usage();
     }
     if (p.codec == VideoCodec::FFV1 && p.audio) p.audioCodec = AudioCodec::PCM16;
@@ -498,7 +507,7 @@ int run(std::vector<std::string> args) {
     if (args.empty()) return usage();
     initMediaLibrary();
     std::string cmd = args[0];
-    if (cmd == "export" || cmd == "render-frame") {  // title clips need a text rasterizer
+    if (cmd == "export" || cmd == "render-frame" || cmd == "bench" || cmd == "soak") {  // titles need a rasterizer
         ensureGuiApplication();
         installTitleRasterizer();
     }
@@ -521,6 +530,9 @@ int run(std::vector<std::string> args) {
         if (cmd == "scenes" && !rest.empty()) return cmdScenes(rest);
         if (cmd == "loudness" && rest.size() == 1) return cmdLoudness(rest[0]);
         if (cmd == "transcribe" && !rest.empty()) return cmdTranscribe(rest);
+        if (cmd == "bench" && !rest.empty()) return cli::cmdBench(rest);
+        if (cmd == "bench-timeline") return cli::cmdBenchTimeline(rest);
+        if (cmd == "soak" && !rest.empty()) return cli::cmdSoak(rest);
     } catch (const std::exception& e) {
         std::cerr << "error: " << e.what() << "\n";
         return 1;

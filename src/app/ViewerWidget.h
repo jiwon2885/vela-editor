@@ -15,6 +15,15 @@ public:
     void setOverlayText(const QString& text);
     QSize sizeHint() const override { return {640, 360}; }
     QRect imageRect() const;
+    // Paint measurements (benchmarks): frames actually painted and time spent painting.
+    struct PaintStats {
+        int framesPainted = 0;  // paints that showed a frame not painted before
+        int paints = 0;
+        double paintSumMs = 0;
+        double paintMaxMs = 0;
+    };
+    PaintStats paintStats() const { return stats_; }
+    void resetPaintStats() { stats_ = {}; }
 
 signals:
     void resized(QSize devicePixels);
@@ -27,6 +36,8 @@ private:
     QImage frame_;
     int aspectW_ = 16, aspectH_ = 9;
     QString overlay_;
+    bool newFrame_ = false;
+    PaintStats stats_;
 };
 
 }  // namespace vela

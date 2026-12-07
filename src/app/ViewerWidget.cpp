@@ -1,7 +1,10 @@
 #include "ViewerWidget.h"
 
+#include <QElapsedTimer>
 #include <QPainter>
 #include <QResizeEvent>
+
+#include <algorithm>
 
 namespace vela {
 
@@ -12,6 +15,7 @@ ViewerWidget::ViewerWidget(QWidget* parent) : QWidget(parent) {
 
 void ViewerWidget::setFrame(const QImage& img) {
     frame_ = img;
+    newFrame_ = true;
     update();
 }
 
@@ -35,6 +39,8 @@ QRect ViewerWidget::imageRect() const {
 }
 
 void ViewerWidget::paintEvent(QPaintEvent*) {
+    QElapsedTimer timer;
+    timer.start();
     QPainter p(this);
     p.fillRect(rect(), QColor(22, 22, 24));
     QRect r = imageRect();
@@ -47,6 +53,13 @@ void ViewerWidget::paintEvent(QPaintEvent*) {
         p.setPen(QColor(150, 150, 155));
         p.drawText(r, Qt::AlignCenter | Qt::TextWordWrap, overlay_);
     }
+    p.end();
+    if (newFrame_ && !frame_.isNull()) ++stats_.framesPainted;
+    newFrame_ = false;
+    const double ms = double(timer.nsecsElapsed()) * 1e-6;
+    ++stats_.paints;
+    stats_.paintSumMs += ms;
+    stats_.paintMaxMs = std::max(stats_.paintMaxMs, ms);
 }
 
 void ViewerWidget::resizeEvent(QResizeEvent* e) {

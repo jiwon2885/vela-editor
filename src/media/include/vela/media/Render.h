@@ -37,6 +37,17 @@ using TitleRasterizer = std::function<ImagePtr(const TitleSettings&, int w, int 
 void setTitleRasterizer(TitleRasterizer r);
 bool hasTitleRasterizer();
 
+// Cumulative time spent in FrameRenderer::render (profiling; a few clock reads per clip).
+struct RenderStats {
+    uint64_t frames = 0;
+    double totalMs = 0;       // whole render() calls
+    double setupMs = 0;       // output allocation/clear and layer collection
+    double decodeMs = 0;      // decoder frameAt (decode + colour conversion/scaling), titles
+    double effectsMs = 0;     // copy for effects + applyEffects
+    double compositeMs = 0;   // compositeTransformed of clips and transition results
+    double transitionMs = 0;  // transition canvases and mixing (excludes the drawClip work inside)
+};
+
 class FrameRenderer {
 public:
     explicit FrameRenderer(size_t maxDecoders = 6);
@@ -61,6 +72,9 @@ public:
     bool useProxies() const { return useProxies_; }
     // Open decoders reading proxy files (diagnostics and tests).
     size_t proxyDecoderCount() const;
+    // Profiling counters since construction or the last resetStats().
+    const RenderStats& stats() const { return stats_; }
+    void resetStats() { stats_ = {}; }
 
 private:
     struct Entry {
@@ -91,6 +105,13 @@ private:
     uint64_t frame_ = 0;
     bool useProxies_ = false;
     std::unordered_map<std::string, uint64_t> badProxies_;  // proxy path -> render call to retry at
+    RenderStats stats_;
+    std::shared_ptr<detail::ImagePool> outputs_;  // recycled output frames (bounded)
+    struct Scratch {
+        Image effect;  // copy of a decoded frame that effects modify
+        Image a, b;    // transition sides
+    };
+    std::vector<Scratch> scratch_;  // per compound nesting level (renderInto recursion)
 };
 
 class AudioFxChain;

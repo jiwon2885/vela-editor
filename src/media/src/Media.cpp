@@ -1,5 +1,8 @@
 #include "vela/media/Media.h"
 
+#include "ImagePool.h"
+#include "Scale.h"
+
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -13,6 +16,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -23,6 +27,11 @@ namespace vela {
 namespace {
 
 constexpr Ticks kSeekAheadThreshold = 3 * kTicksPerSecond;
+
+using ProfClock = std::chrono::steady_clock;
+double msSince(ProfClock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(ProfClock::now() - t0).count();
+}
 
 std::string avErr(int code) {
     char buf[AV_ERROR_MAX_STRING_SIZE] = {};
@@ -154,6 +163,9 @@ AVCodecContext* openDecoder(AVFormatContext* fmt, int stream, std::string* error
         AVBufferRef* dev = hwFmt != AV_PIX_FMT_NONE ? sharedHwDevice() : nullptr;
         if (dev) {
             ctx->hw_device_ctx = av_buffer_ref(dev);
+            // The decoder keeps up to two decoded surfaces (current + look-ahead) until they are
+            // downloaded on demand (VideoDecoder::convert): reserve them in the surface pool.
+            ctx->extra_hw_frames = 2;
             ctx->opaque = reinterpret_cast<void*>(intptr_t(hwFmt));
             ctx->get_format = pickFormat;
             if (usingHw) *usingHw = true;
@@ -313,15 +325,16 @@ ProbeResult probeMedia(const std::string& path) {
 // VideoDecoder
 // =====================================================================================
 
-VideoDecoder::VideoDecoder() = default;
+VideoDecoder::VideoDecoder()
+    : scaler_(std::make_unique<detail::Scaler>()), images_(detail::ImagePool::create(1)) {}
 
 VideoDecoder::~VideoDecoder() {
     av_frame_free(&current_);
     av_frame_free(&pending_);
+    av_frame_free(&swFrame_);
     av_packet_free(&pkt_);
     avcodec_free_context(&dec_);
     if (fmt_) avformat_close_input(&fmt_);
-    sws_freeContext(sws_);
 }
 
 bool VideoDecoder::isOpen() const { return dec_ != nullptr; }
@@ -374,29 +387,43 @@ bool VideoDecoder::seekTo(Ticks t) {
 
 AVFrame* VideoDecoder::decodeNext() {
     if (eof_) return nullptr;
+    auto t0 = ProfClock::now();
     AVFrame* f = av_frame_alloc();
     int rc = receiveFrame(fmt_, dec_, pkt_, stream_, f, eof_);
+    timing_.decodeMs += msSince(t0);
     if (rc < 0) {
         av_frame_free(&f);
         if (rc != AVERROR_EOF) eof_ = true;
         return nullptr;
     }
     ++decoded_;
+    return f;  // hardware surfaces are downloaded only when shown (downloadFrame)
+}
+
+// GPU surface (NV12/P010) -> system memory for the CPU compositor, done lazily: frames that
+// a seek decodes on the way to its target are never shown, so they are never downloaded.
+// The destination buffer is reused while the surface pool is unchanged. Zero-copy GPU
+// compositing replaces this step in Phase 2.
+const AVFrame* VideoDecoder::downloadFrame(const AVFrame* f) {
     const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(AVPixelFormat(f->format));
-    if (d && (d->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
-        // Download the GPU surface (NV12/P010) for the CPU compositor. Zero-copy GPU
-        // compositing replaces this step in Phase 2.
-        AVFrame* sw = av_frame_alloc();
-        if (av_hwframe_transfer_data(sw, f, 0) < 0 || av_frame_copy_props(sw, f) < 0) {
-            av_frame_free(&sw);
-            av_frame_free(&f);
-            eof_ = true;
-            return nullptr;
-        }
-        av_frame_free(&f);
-        return sw;
+    if (!d || !(d->flags & AV_PIX_FMT_FLAG_HWACCEL) || !f->hw_frames_ctx) return f;
+    const auto t0 = ProfClock::now();
+    if (!swFrame_) swFrame_ = av_frame_alloc();
+    if (!swFrame_) return nullptr;
+    const auto* frames = reinterpret_cast<const AVHWFramesContext*>(f->hw_frames_ctx->data);
+    if (swFramesCtx_ != frames || swFrame_->width != f->width || swFrame_->height != f->height ||
+        !av_frame_is_writable(swFrame_)) {
+        av_frame_unref(swFrame_);  // (re)allocated by the transfer
+        swFramesCtx_ = frames;
     }
-    return f;
+    if (av_hwframe_transfer_data(swFrame_, f, 0) < 0) {
+        av_frame_unref(swFrame_);
+        swFramesCtx_ = nullptr;
+        return nullptr;
+    }
+    timing_.transferMs += msSince(t0);
+    ++timing_.transfers;
+    return swFrame_;
 }
 
 ImagePtr VideoDecoder::frameAt(Ticks t, int maxW, int maxH) {
@@ -455,26 +482,37 @@ ImagePtr VideoDecoder::convert(AVFrame* f, int maxW, int maxH) {
     if (cachedImage_ && cachedPts_ == pts && cachedW_ == (quarter ? h : w) && cachedH_ == (quarter ? w : h))
         return cachedImage_;
 
-    sws_ = sws_getCachedContext(sws_, f->width, f->height, AVPixelFormat(f->format), w, h, AV_PIX_FMT_RGBA,
-                                SWS_BICUBIC, nullptr, nullptr, nullptr);
-    if (!sws_) return nullptr;
+    // Pixels come from the downloaded copy of a hardware frame; timing, aspect and colour
+    // metadata from the decoded frame itself.
+    const AVFrame* px = downloadFrame(f);
+    if (!px) return nullptr;
+    const auto t0 = ProfClock::now();
+    const int threads = convThreads_ > 0 ? convThreads_ : detail::defaultConversionThreads();
+    SwsContext* sws = scaler_->prepare(px->width, px->height, px->format, w, h, AV_PIX_FMT_RGBA, SWS_BICUBIC, threads);
+    if (!sws) return nullptr;
     int cs = f->colorspace == AVCOL_SPC_BT709 || (f->colorspace == AVCOL_SPC_UNSPECIFIED && f->height >= 720)
                  ? SWS_CS_ITU709
                  : SWS_CS_DEFAULT;
     if (f->colorspace == AVCOL_SPC_BT2020_NCL || f->colorspace == AVCOL_SPC_BT2020_CL) cs = SWS_CS_BT2020;
     const int* coeffs = sws_getCoefficients(cs);
     int srcRange = f->color_range == AVCOL_RANGE_JPEG ? 1 : 0;
-    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(AVPixelFormat(f->format));
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(AVPixelFormat(px->format));
     if (desc && (desc->flags & AV_PIX_FMT_FLAG_RGB)) srcRange = 1;
-    sws_setColorspaceDetails(sws_, coeffs, srcRange, sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
+    sws_setColorspaceDetails(sws, coeffs, srcRange, sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
 
-    auto img = std::make_shared<Image>(w, h);
+    // swscale writes every byte (alpha = 255 for opaque sources), so a recycled buffer is fine.
+    std::shared_ptr<Image> img = images_->acquire(w, h);
     img->pts = pts;
     img->hasAlpha = desc && (desc->flags & AV_PIX_FMT_FLAG_ALPHA);
     uint8_t* dst[4] = {img->pixels.data(), nullptr, nullptr, nullptr};
-    int dstStride[4] = {w * 4, 0, 0, 0};
-    sws_scale(sws_, f->data, f->linesize, 0, f->height, dst, dstStride);
+    const int dstStride[4] = {w * 4, 0, 0, 0};
+    AVFrame* view = detail::frameView(w, h, AV_PIX_FMT_RGBA, dst, dstStride);
+    const bool ok = view && scaler_->run(px, view);
+    av_frame_free(&view);
+    if (!ok) return nullptr;
     if (rot != 0) img = std::make_shared<Image>(rotateClockwise(*img, rot));
+    timing_.convertMs += msSince(t0);
+    ++timing_.conversions;
     cachedImage_ = img;
     cachedPts_ = pts;
     cachedW_ = img->width;
@@ -603,10 +641,10 @@ bool AudioDecoder::decodeMore() {
         AVChannelLayout outLayout;
         av_channel_layout_default(&outLayout, outCh_);
         swr_free(&swr_);
-        int rc = swr_alloc_set_opts2(&swr_, &outLayout, AV_SAMPLE_FMT_FLT, outRate_, &frame_->ch_layout,
-                                     AVSampleFormat(frame_->format), frame_->sample_rate, 0, nullptr);
+        const int cfg = swr_alloc_set_opts2(&swr_, &outLayout, AV_SAMPLE_FMT_FLT, outRate_, &frame_->ch_layout,
+                                            AVSampleFormat(frame_->format), frame_->sample_rate, 0, nullptr);
         av_channel_layout_uninit(&outLayout);
-        if (rc < 0 || swr_init(swr_) < 0) {
+        if (cfg < 0 || swr_init(swr_) < 0) {
             av_frame_unref(frame_);
             eof_ = true;
             return false;

@@ -44,6 +44,24 @@ struct AudioLevels {
 };
 inline constexpr double kMeterFloorDb = -120.0;
 
+// Playback measurements since the last play() or resetStats() (benchmarks, diagnostics).
+struct PlaybackStats {
+    int presented = 0;          // frames handed to the viewer while playing
+    int dropped = 0;            // frames skipped (rendered too late, or never rendered in time)
+    int intervals = 0;          // presented-frame intervals measured
+    double intervalSumMs = 0;   // wall-clock time between consecutive presented frames
+    double intervalMaxMs = 0;
+    int longIntervals = 0;      // intervals longer than 1.5 frame durations (visible stutter)
+    int rendered = 0;           // frames rendered by the video worker for playback
+    double renderSumMs = 0;     // FrameRenderer::render + QImage wrap, per frame
+    double renderMaxMs = 0;
+    int ticks = 0;              // presentation timer ticks
+    int clockSteps = 0;         // ticks on which the playback clock advanced
+    double clockStepMaxMs = 0;  // largest single advance of the clock between ticks
+    int clockStepsOverFrame = 0;  // advances longer than one frame (each can drop a frame)
+    int queueEmptyTicks = 0;    // ticks with no rendered frame waiting (renderer behind)
+};
+
 class PlaybackEngine : public QObject {
     Q_OBJECT
 public:
@@ -75,6 +93,8 @@ public:
     bool isPlaying() const { return playing_; }
     Ticks position() const { return position_; }
     int droppedFrames() const { return dropped_; }
+    PlaybackStats stats();
+    void resetStats();
     bool hasAudioOutput() const { return audioOk_; }
     // Latest meter reading (also emitted as levelsChanged at ~30 Hz while playing and for
     // ~2 s after stopping, so meters fall back to silence).
@@ -136,6 +156,18 @@ private:
     Ticks position_ = 0;
     std::atomic<int> dropped_{0};
     std::atomic<Ticks> clockShared_{0};  // latest clock, read by the video worker
+    // Measurements (render fields guarded by mutex_; presentation fields main thread only).
+    PlaybackStats stats_;
+    QElapsedTimer presentClock_;
+    qint64 lastPresentNs_ = -1;
+    Ticks lastTickClock_ = INT64_MIN;
+    qint64 lastPositionNs_ = 0;  // presentClock_ time of the last positionChanged while playing
+    // Audio clock smoothing (main thread, see clockNow): last distinct audio position, the
+    // wall time it was seen, the last step size, and the last value returned.
+    mutable Ticks smoothAudio_ = INT64_MIN;
+    mutable qint64 smoothAudioNs_ = 0;
+    mutable Ticks smoothStep_ = 0;
+    mutable Ticks smoothLast_ = INT64_MIN;
 
     // Level metering (blocks written by the audio worker, read by the main thread).
     struct MeterBlock {

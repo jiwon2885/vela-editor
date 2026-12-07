@@ -162,7 +162,10 @@ slower than whisper.cpp's native builds (measured: tiny model, 11 s of speech in
   pixels centred on the edge (≥ 1 px).
 - **Playback:** a video worker renders ahead into a bounded queue (8 frames). An audio worker mixes into a
   ring buffer (~250 ms). `QAudioSink` pulls from that buffer, and the device's processed time is the master
-  clock. A 4 ms UI timer presents the newest due frame and drops late frames (counted). Scrubbing is
+  clock. The device position only moves once per backend period (WASAPI: 2048-sample steps), so between
+  updates the clock advances with the wall clock (at most ~1.25 observed steps, never backwards; every
+  update re-anchors it on the audio position). A 4 ms UI timer presents the newest due frame and drops late
+  frames (counted); the playhead/timecode follow presented frames (fallback every 40 ms). Scrubbing is
   coalesced: the latest request wins. Edits during playback swap the snapshot and re-render the queue.
   Without an audio device the clock is a monotonic timer, and the ring is still filled by the audio worker
   and drained at the wall-clock rate, so the mixer path (and the level meters) run the same way.
@@ -297,7 +300,12 @@ Reconsider only if the custom engine fails Phase 0/1 validation.
   thread on decode or encode.
 - Threads share only immutable `Snapshot`s plus mutex-guarded queues. FFmpeg contexts are never shared
   between threads; each worker owns its own decoders.
-- FFmpeg decoders use at most 8 threads each.
+- FFmpeg decoders use at most 8 threads each; colour conversion (swscale) is sliced over up to 8 threads
+  per context (bit-identical to single-threaded).
+- Per-pixel work (compositing, transitions, effects) runs on one shared bounded worker pool in `vela_media`
+  (`Parallel.h`: min(hardware threads, 8) − 1 workers plus the calling thread; joined at process exit).
+  Rows/columns are split so each pixel gets the serial arithmetic: output never depends on the thread count.
+- Export renders on its own thread up to 3 frames ahead of conversion/encoding (same frames, same order).
 
 ## 7. Platform separation
 | Concern | Windows | macOS | Abstraction |

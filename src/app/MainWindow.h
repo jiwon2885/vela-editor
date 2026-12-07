@@ -46,6 +46,13 @@ public:
     ProxyManager* proxyManager() const { return proxies_; }
     RenderQueue* renderQueue() const { return queue_; }
     ShortcutManager* shortcutManager() const { return shortcuts_; }
+    // Benchmarks (--bench-* options) and GUI tests.
+    Document* document() const { return doc_; }
+    PlaybackEngine* playbackEngine() const { return playback_; }
+    ViewerWidget* viewerWidget() const { return viewer_; }
+    TimelineWidget* timelineWidget() const { return timeline_; }
+    // Preview resolution factor (1, 0.5 or 0.25), as the viewer's quality menu sets it.
+    bool setPreviewQuality(double factor);
     // Queues an export of the current timeline (a snapshot taken now). Returns the job id
     // (0 on error, with the reason in `error`) and shows the Render Queue.
     int queueExport(const ExportSettings& s, QString* error = nullptr);

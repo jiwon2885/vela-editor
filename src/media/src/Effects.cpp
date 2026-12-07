@@ -8,7 +8,12 @@
 //  * Parameters are evaluated at clip-local time `t` and clamped to their spec range.
 //  * Every effect leaves alpha untouched unless it is a keying/transform effect.
 //  * Nothing is O(radius) per pixel: blurs are separable running-sum box filters.
+//  * Pixel loops run on the shared worker pool split by rows (or columns for vertical
+//    passes); each pixel gets exactly the serial arithmetic, so output is thread-count
+//    independent.
 #include "vela/media/Effects.h"
+
+#include "Parallel.h"
 
 #include <algorithm>
 #include <array>
@@ -69,6 +74,13 @@ fs::path utf8ToPath(const std::string& s) {
 }
 
 size_t pixelCount(const Image& img) { return size_t(img.width) * size_t(img.height); }
+
+// Calls fn(firstPixel, count) for row-aligned pixel ranges covering the image, in parallel.
+template <class F>
+void forPixelRanges(size_t pixels, int width, F&& fn) {
+    const int rows = width > 0 ? int(pixels / size_t(width)) : 0;
+    detail::parallelFor(rows, 8, [&](int y0, int y1) { fn(size_t(y0) * size_t(width), size_t(y1 - y0) * size_t(width)); });
+}
 
 // ---- Registry --------------------------------------------------------------------
 
@@ -156,13 +168,14 @@ private:
 
 // Applies three per-channel byte tables to RGB (alpha untouched).
 void applyTables(Image& img, const uint8_t* tr, const uint8_t* tg, const uint8_t* tb) {
-    uint8_t* p = img.pixels.data();
-    const size_t n = pixelCount(img);
-    for (size_t i = 0; i < n; ++i, p += 4) {
-        p[0] = tr[p[0]];
-        p[1] = tg[p[1]];
-        p[2] = tb[p[2]];
-    }
+    forPixelRanges(pixelCount(img), img.width, [&](size_t first, size_t n) {
+        uint8_t* p = img.pixels.data() + first * 4;
+        for (size_t i = 0; i < n; ++i, p += 4) {
+            p[0] = tr[p[0]];
+            p[1] = tg[p[1]];
+            p[2] = tb[p[2]];
+        }
+    });
 }
 
 // ---- Color -----------------------------------------------------------------------
@@ -204,15 +217,16 @@ void applyColor(Image& img, const Params& p) {
             scaled[c][i] = static_cast<float>(tab[c][i] * sat);
             luma[c][i] = static_cast<float>(tab[c][i] * w[c] * (1.0 - sat));
         }
-    uint8_t* px = img.pixels.data();
-    const size_t n = pixelCount(img);
-    for (size_t i = 0; i < n; ++i, px += 4) {
-        const uint8_t r = px[0], g = px[1], b = px[2];
-        const float y = luma[0][r] + luma[1][g] + luma[2][b];
-        px[0] = toByte(scaled[0][r] + y);
-        px[1] = toByte(scaled[1][g] + y);
-        px[2] = toByte(scaled[2][b] + y);
-    }
+    forPixelRanges(pixelCount(img), img.width, [&](size_t first, size_t n) {
+        uint8_t* px = img.pixels.data() + first * 4;
+        for (size_t i = 0; i < n; ++i, px += 4) {
+            const uint8_t r = px[0], g = px[1], b = px[2];
+            const float y = luma[0][r] + luma[1][g] + luma[2][b];
+            px[0] = toByte(scaled[0][r] + y);
+            px[1] = toByte(scaled[1][g] + y);
+            px[2] = toByte(scaled[2][b] + y);
+        }
+    });
 }
 
 // ---- Color wheels ------------------------------------------------------------------
@@ -302,30 +316,31 @@ void applyLut(Image& img, const Effect& e, const Params& p) {
     const float* L = lut.rgb.data();
     const size_t sR = strides[0], sG = strides[1], sB = strides[2];
     const float kk = static_cast<float>(k);
-    uint8_t* px = img.pixels.data();
-    const size_t n = pixelCount(img);
-    for (size_t i = 0; i < n; ++i, px += 4) {
-        const float fr = frac[0][px[0]], fg = frac[1][px[1]], fb = frac[2][px[2]];
-        const float* b000 = L + idx[0][px[0]] + idx[1][px[1]] + idx[2][px[2]];
-        const float* b100 = b000 + sR;
-        const float* b010 = b000 + sG;
-        const float* b110 = b010 + sR;
-        const float* b001 = b000 + sB;
-        const float* b101 = b001 + sR;
-        const float* b011 = b001 + sG;
-        const float* b111 = b011 + sR;
-        for (int c = 0; c < 3; ++c) {
-            const float c00 = b000[c] + (b100[c] - b000[c]) * fr;
-            const float c10 = b010[c] + (b110[c] - b010[c]) * fr;
-            const float c01 = b001[c] + (b101[c] - b001[c]) * fr;
-            const float c11 = b011[c] + (b111[c] - b011[c]) * fr;
-            const float c0 = c00 + (c10 - c00) * fg;
-            const float c1 = c01 + (c11 - c01) * fg;
-            const float v = (c0 + (c1 - c0) * fb) * 255.f;
-            const float src = px[c];
-            px[c] = toByte(src + (v - src) * kk);
+    forPixelRanges(pixelCount(img), img.width, [&](size_t first, size_t n) {
+        uint8_t* px = img.pixels.data() + first * 4;
+        for (size_t i = 0; i < n; ++i, px += 4) {
+            const float fr = frac[0][px[0]], fg = frac[1][px[1]], fb = frac[2][px[2]];
+            const float* b000 = L + idx[0][px[0]] + idx[1][px[1]] + idx[2][px[2]];
+            const float* b100 = b000 + sR;
+            const float* b010 = b000 + sG;
+            const float* b110 = b010 + sR;
+            const float* b001 = b000 + sB;
+            const float* b101 = b001 + sR;
+            const float* b011 = b001 + sG;
+            const float* b111 = b011 + sR;
+            for (int c = 0; c < 3; ++c) {
+                const float c00 = b000[c] + (b100[c] - b000[c]) * fr;
+                const float c10 = b010[c] + (b110[c] - b010[c]) * fr;
+                const float c01 = b001[c] + (b101[c] - b001[c]) * fr;
+                const float c11 = b011[c] + (b111[c] - b011[c]) * fr;
+                const float c0 = c00 + (c10 - c00) * fg;
+                const float c1 = c01 + (c11 - c01) * fg;
+                const float v = (c0 + (c1 - c0) * fb) * 255.f;
+                const float src = px[c];
+                px[c] = toByte(src + (v - src) * kk);
+            }
         }
-    }
+    });
 }
 
 // ---- Blur --------------------------------------------------------------------------
@@ -333,42 +348,48 @@ void applyLut(Image& img, const Effect& e, const Params& p) {
 // clamp-to-edge, so the cost per pixel is constant regardless of radius.
 void boxBlurH(const float* src, float* dst, int w, int h, int nc, int r) {
     const double inv = 1.0 / (2.0 * r + 1.0);
-    for (int y = 0; y < h; ++y) {
-        const float* s = src + size_t(y) * size_t(w) * size_t(nc);
-        float* d = dst + size_t(y) * size_t(w) * size_t(nc);
-        double acc[4] = {0, 0, 0, 0};
-        for (int k = -r; k <= r; ++k) {
-            const int xi = std::clamp(k, 0, w - 1);
-            for (int c = 0; c < nc; ++c) acc[c] += s[size_t(xi) * size_t(nc) + size_t(c)];
-        }
-        for (int x = 0; x < w; ++x) {
-            const size_t add = size_t(std::min(x + r + 1, w - 1)) * size_t(nc);
-            const size_t sub = size_t(std::max(x - r, 0)) * size_t(nc);
-            for (int c = 0; c < nc; ++c) {
-                d[size_t(x) * size_t(nc) + size_t(c)] = static_cast<float>(acc[c] * inv);
-                acc[c] += double(s[add + size_t(c)]) - double(s[sub + size_t(c)]);
+    detail::parallelFor(h, 4, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            const float* s = src + size_t(y) * size_t(w) * size_t(nc);
+            float* d = dst + size_t(y) * size_t(w) * size_t(nc);
+            double acc[4] = {0, 0, 0, 0};
+            for (int k = -r; k <= r; ++k) {
+                const int xi = std::clamp(k, 0, w - 1);
+                for (int c = 0; c < nc; ++c) acc[c] += s[size_t(xi) * size_t(nc) + size_t(c)];
+            }
+            for (int x = 0; x < w; ++x) {
+                const size_t add = size_t(std::min(x + r + 1, w - 1)) * size_t(nc);
+                const size_t sub = size_t(std::max(x - r, 0)) * size_t(nc);
+                for (int c = 0; c < nc; ++c) {
+                    d[size_t(x) * size_t(nc) + size_t(c)] = static_cast<float>(acc[c] * inv);
+                    acc[c] += double(s[add + size_t(c)]) - double(s[sub + size_t(c)]);
+                }
             }
         }
-    }
+    });
 }
 
 void boxBlurV(const float* src, float* dst, int w, int h, int nc, int r) {
     const double inv = 1.0 / (2.0 * r + 1.0);
     const size_t rowLen = size_t(w) * size_t(nc);
-    std::vector<double> acc(rowLen, 0.0);
-    for (int k = -r; k <= r; ++k) {
-        const float* s = src + size_t(std::clamp(k, 0, h - 1)) * rowLen;
-        for (size_t i = 0; i < rowLen; ++i) acc[i] += s[i];
-    }
-    for (int y = 0; y < h; ++y) {
-        float* d = dst + size_t(y) * rowLen;
-        const float* add = src + size_t(std::min(y + r + 1, h - 1)) * rowLen;
-        const float* sub = src + size_t(std::max(y - r, 0)) * rowLen;
-        for (size_t i = 0; i < rowLen; ++i) {
-            d[i] = static_cast<float>(acc[i] * inv);
-            acc[i] += double(add[i]) - double(sub[i]);
+    // Columns are independent: each range of columns runs its own accumulators.
+    detail::parallelFor(int(rowLen), 64, [&](int c0, int c1) {
+        const size_t n = size_t(c1 - c0);
+        std::vector<double> acc(n, 0.0);
+        for (int k = -r; k <= r; ++k) {
+            const float* s = src + size_t(std::clamp(k, 0, h - 1)) * rowLen + size_t(c0);
+            for (size_t i = 0; i < n; ++i) acc[i] += s[i];
         }
-    }
+        for (int y = 0; y < h; ++y) {
+            float* d = dst + size_t(y) * rowLen + size_t(c0);
+            const float* add = src + size_t(std::min(y + r + 1, h - 1)) * rowLen + size_t(c0);
+            const float* sub = src + size_t(std::max(y - r, 0)) * rowLen + size_t(c0);
+            for (size_t i = 0; i < n; ++i) {
+                d[i] = static_cast<float>(acc[i] * inv);
+                acc[i] += double(add[i]) - double(sub[i]);
+            }
+        }
+    });
 }
 
 // Radii of three successive box filters approximating a Gaussian of `sigma`
@@ -386,6 +407,53 @@ std::array<int, 3> boxRadiiForSigma(double sigma) {
     for (int i = 0; i < n; ++i) r[size_t(i)] = ((i < m ? wl : wu) - 1) / 2;
     return r;
 }
+
+// Float working buffers of the blurs, recycled between frames: a fresh multi-megabyte
+// allocation per frame costs its zero fill and page faults (measured ~30 % of a 1080p
+// blur). At most kMaxRetained bytes stay cached when no blur runs (bounded memory).
+class FloatScratch {
+public:
+    FloatScratch() = default;
+    FloatScratch(const FloatScratch&) = delete;
+    FloatScratch& operator=(const FloatScratch&) = delete;
+    ~FloatScratch() {
+        if (v.capacity() * sizeof(float) > kMaxRetained) return;  // too large to keep
+        std::lock_guard l(mutex());
+        auto& f = cache();
+        size_t bytes = v.capacity() * sizeof(float);
+        for (const auto& c : f) bytes += c.capacity() * sizeof(float);
+        if (bytes <= kMaxRetained) f.push_back(std::move(v));
+    }
+    // Contents are unspecified (callers overwrite every element).
+    std::vector<float>& get(size_t n) {
+        {
+            std::lock_guard l(mutex());
+            auto& f = cache();
+            auto best = f.end();
+            for (auto it = f.begin(); it != f.end(); ++it)
+                if (it->capacity() >= n && (best == f.end() || it->capacity() < best->capacity())) best = it;
+            if (best == f.end() && !f.empty()) best = f.begin();  // grow a cached one
+            if (best != f.end()) {
+                v = std::move(*best);
+                f.erase(best);
+            }
+        }
+        v.resize(n);
+        return v;
+    }
+
+private:
+    static constexpr size_t kMaxRetained = size_t(128) << 20;
+    static std::mutex& mutex() {
+        static std::mutex m;
+        return m;
+    }
+    static std::vector<std::vector<float>>& cache() {
+        static std::vector<std::vector<float>> c;
+        return c;
+    }
+    std::vector<float> v;
+};
 
 // Blurs `buf` (w*h*nc floats) in place with three box passes; `tmp` is scratch.
 void tripleBoxBlur(std::vector<float>& buf, std::vector<float>& tmp, int w, int h, int nc,
@@ -408,30 +476,36 @@ void applyBlur(Image& img, const Params& p) {
     const size_t n = pixelCount(img);
     const bool alpha = img.hasAlpha;
     const size_t nc = alpha ? 4 : 3;  // alpha is constant 255 otherwise
-    std::vector<float> buf(n * nc), tmp;
+    FloatScratch bufScratch, tmpScratch;
+    std::vector<float>& buf = bufScratch.get(n * nc);
+    std::vector<float>& tmp = tmpScratch.get(n * nc);
     const uint8_t* s = img.pixels.data();
     // Straight alpha: blur premultiplied colour so transparent pixels do not bleed in.
-    for (size_t i = 0; i < n; ++i) {
-        const float a = alpha ? s[i * 4 + 3] / 255.f : 1.f;
-        float* b = &buf[i * nc];
-        b[0] = s[i * 4 + 0] * a;
-        b[1] = s[i * 4 + 1] * a;
-        b[2] = s[i * 4 + 2] * a;
-        if (alpha) b[3] = s[i * 4 + 3];
-    }
+    forPixelRanges(n, w, [&](size_t first, size_t count) {
+        for (size_t i = first; i < first + count; ++i) {
+            const float a = alpha ? s[i * 4 + 3] / 255.f : 1.f;
+            float* b = &buf[i * nc];
+            b[0] = s[i * 4 + 0] * a;
+            b[1] = s[i * 4 + 1] * a;
+            b[2] = s[i * 4 + 2] * a;
+            if (alpha) b[3] = s[i * 4 + 3];
+        }
+    });
     tripleBoxBlur(buf, tmp, w, h, static_cast<int>(nc), radii);
     uint8_t* d = img.pixels.data();
-    for (size_t i = 0; i < n; ++i) {
-        const float* b = &buf[i * nc];
-        float scale = 1.f;
-        if (alpha) {
-            scale = b[3] > 0.001f ? 255.f / b[3] : 0.f;
-            d[i * 4 + 3] = toByte(b[3]);
+    forPixelRanges(n, w, [&](size_t first, size_t count) {
+        for (size_t i = first; i < first + count; ++i) {
+            const float* b = &buf[i * nc];
+            float scale = 1.f;
+            if (alpha) {
+                scale = b[3] > 0.001f ? 255.f / b[3] : 0.f;
+                d[i * 4 + 3] = toByte(b[3]);
+            }
+            d[i * 4 + 0] = toByte(b[0] * scale);
+            d[i * 4 + 1] = toByte(b[1] * scale);
+            d[i * 4 + 2] = toByte(b[2] * scale);
         }
-        d[i * 4 + 0] = toByte(b[0] * scale);
-        d[i * 4 + 1] = toByte(b[1] * scale);
-        d[i * 4 + 2] = toByte(b[2] * scale);
-    }
+    });
 }
 
 // Unsharp mask: out = src + amount * (src - blur(src)) on RGB, with a small Gaussian
@@ -447,28 +521,32 @@ void applySharpen(Image& img, const Params& p) {
     if (radii[0] <= 0 && radii[1] <= 0 && radii[2] <= 0) {
         const std::vector<uint8_t> src = img.pixels;  // unmodified neighbours
         const size_t stride = size_t(w) * 4;
-        std::vector<int> col(size_t(w) * 3);
-        for (int y = 0; y < h; ++y) {
-            const uint8_t* a = src.data() + size_t(std::max(y - 1, 0)) * stride;
-            const uint8_t* b = src.data() + size_t(y) * stride;
-            const uint8_t* c = src.data() + size_t(std::min(y + 1, h - 1)) * stride;
-            for (size_t x = 0; x < size_t(w); ++x)
-                for (size_t ch = 0; ch < 3; ++ch)
-                    col[x * 3 + ch] = a[x * 4 + ch] + 2 * b[x * 4 + ch] + c[x * 4 + ch];
-            uint8_t* d = img.row(y);
-            for (int x = 0; x < w; ++x) {
-                const size_t xl = size_t(std::max(x - 1, 0)) * 3, xc = size_t(x) * 3,
-                             xr = size_t(std::min(x + 1, w - 1)) * 3;
-                for (size_t ch = 0; ch < 3; ++ch) {
-                    const float blur = float(col[xl + ch] + 2 * col[xc + ch] + col[xr + ch]) * (1.f / 16.f);
-                    const float v = b[size_t(x) * 4 + ch];
-                    d[size_t(x) * 4 + ch] = toByte(v + (v - blur) * k);
+        detail::parallelFor(h, 8, [&](int y0, int y1) {
+            std::vector<int> col(size_t(w) * 3);
+            for (int y = y0; y < y1; ++y) {
+                const uint8_t* a = src.data() + size_t(std::max(y - 1, 0)) * stride;
+                const uint8_t* b = src.data() + size_t(y) * stride;
+                const uint8_t* c = src.data() + size_t(std::min(y + 1, h - 1)) * stride;
+                for (size_t x = 0; x < size_t(w); ++x)
+                    for (size_t ch = 0; ch < 3; ++ch)
+                        col[x * 3 + ch] = a[x * 4 + ch] + 2 * b[x * 4 + ch] + c[x * 4 + ch];
+                uint8_t* d = img.row(y);
+                for (int x = 0; x < w; ++x) {
+                    const size_t xl = size_t(std::max(x - 1, 0)) * 3, xc = size_t(x) * 3,
+                                 xr = size_t(std::min(x + 1, w - 1)) * 3;
+                    for (size_t ch = 0; ch < 3; ++ch) {
+                        const float blur = float(col[xl + ch] + 2 * col[xc + ch] + col[xr + ch]) * (1.f / 16.f);
+                        const float v = b[size_t(x) * 4 + ch];
+                        d[size_t(x) * 4 + ch] = toByte(v + (v - blur) * k);
+                    }
                 }
             }
-        }
+        });
         return;
     }
-    std::vector<float> buf(n * 3), tmp;
+    FloatScratch bufScratch, tmpScratch;
+    std::vector<float>& buf = bufScratch.get(n * 3);
+    std::vector<float>& tmp = tmpScratch.get(n * 3);
     const uint8_t* s = img.pixels.data();
     for (size_t i = 0; i < n; ++i)
         for (size_t c = 0; c < 3; ++c) buf[i * 3 + c] = s[i * 4 + c];
@@ -517,52 +595,53 @@ void applyChromaKey(Image& img, const Params& p) {
     const float fspill = static_cast<float>(spill);
     const float wr = float(kLumaR), wg = float(kLumaG), wb = float(kLumaB);
     const float softEnd = tol + soft;
-    uint8_t* px = img.pixels.data();
-    const size_t n = pixelCount(img);
     const bool hadAlpha = img.hasAlpha;
     constexpr float inv255 = 1.f / 255.f;
-    for (size_t i = 0; i < n; ++i, px += 4) {
-        const float r = px[0] * inv255, g = px[1] * inv255, b = px[2] * inv255;
-        const float mx = std::max(r, std::max(g, b)), mn = std::min(r, std::min(g, b));
-        const float chroma = mx - mn;
-        float hueDist = 1.f;
-        if (chroma > 1e-6f) {
-            const float ic = 60.f / chroma;
-            float hue;
-            if (mx == r) {
-                hue = (g - b) * ic;
-                if (hue < 0.f) hue += 360.f;
-            } else if (mx == g) {
-                hue = (b - r) * ic + 120.f;
-            } else {
-                hue = (r - g) * ic + 240.f;
+    forPixelRanges(pixelCount(img), img.width, [&](size_t first, size_t n) {
+        uint8_t* px = img.pixels.data() + first * 4;
+        for (size_t i = 0; i < n; ++i, px += 4) {
+            const float r = px[0] * inv255, g = px[1] * inv255, b = px[2] * inv255;
+            const float mx = std::max(r, std::max(g, b)), mn = std::min(r, std::min(g, b));
+            const float chroma = mx - mn;
+            float hueDist = 1.f;
+            if (chroma > 1e-6f) {
+                const float ic = 60.f / chroma;
+                float hue;
+                if (mx == r) {
+                    hue = (g - b) * ic;
+                    if (hue < 0.f) hue += 360.f;
+                } else if (mx == g) {
+                    hue = (b - r) * ic + 120.f;
+                } else {
+                    hue = (r - g) * ic + 240.f;
+                }
+                float d = std::abs(hue - keyHue);  // both in [0, 360]
+                if (d > 180.f) d = 360.f - d;
+                hueDist = d * (1.f / 180.f);
             }
-            float d = std::abs(hue - keyHue);  // both in [0, 360]
-            if (d > 180.f) d = 360.f - d;
-            hueDist = d * (1.f / 180.f);
-        }
-        const float sat = std::min(1.f, chroma / std::max(mx, 0.2f));
-        const float a1 = 2.f * hueDist, a2 = 0.5f * (1.f - sat);
-        const float dist = std::sqrt(a1 * a1 + a2 * a2);
-        const float alpha = smoothstep(tol, softEnd, dist);
+            const float sat = std::min(1.f, chroma / std::max(mx, 0.2f));
+            const float a1 = 2.f * hueDist, a2 = 0.5f * (1.f - sat);
+            const float dist = std::sqrt(a1 * a1 + a2 * a2);
+            const float alpha = smoothstep(tol, softEnd, dist);
 
-        if (fspill > 0.f && chroma > 1e-6f) {
-            const float y = wr * r + wg * g + wb * b;
-            float cb = (b - y) * (1.f / 1.8556f), cr = (r - y) * (1.f / 1.5748f);
-            const float proj = cb * fux + cr * fuy;
-            if (proj > 0.f) {
-                cb -= fspill * proj * fux;
-                cr -= fspill * proj * fuy;
-                const float nr = y + 1.5748f * cr, nb = y + 1.8556f * cb;
-                const float ng = (y - wr * nr - wb * nb) / wg;
-                px[0] = toByte(nr * 255.f);
-                px[1] = toByte(ng * 255.f);
-                px[2] = toByte(nb * 255.f);
+            if (fspill > 0.f && chroma > 1e-6f) {
+                const float y = wr * r + wg * g + wb * b;
+                float cb = (b - y) * (1.f / 1.8556f), cr = (r - y) * (1.f / 1.5748f);
+                const float proj = cb * fux + cr * fuy;
+                if (proj > 0.f) {
+                    cb -= fspill * proj * fux;
+                    cr -= fspill * proj * fuy;
+                    const float nr = y + 1.5748f * cr, nb = y + 1.8556f * cb;
+                    const float ng = (y - wr * nr - wb * nb) / wg;
+                    px[0] = toByte(nr * 255.f);
+                    px[1] = toByte(ng * 255.f);
+                    px[2] = toByte(nb * 255.f);
+                }
             }
+            const float oldA = hadAlpha ? px[3] : 255.f;
+            px[3] = toByte(alpha * oldA);
         }
-        const float oldA = hadAlpha ? px[3] : 255.f;
-        px[3] = toByte(alpha * oldA);
-    }
+    });
     img.hasAlpha = true;
 }
 
@@ -620,20 +699,22 @@ void applyVignette(Image& img, const Params& p) {
         dx2[size_t(x)] = d * d * 0.5f;
     }
     const float amt = static_cast<float>(amount);
-    for (int y = 0; y < h; ++y) {
-        const float dy = ((y + 0.5f) - h * 0.5f) / (h * 0.5f);
-        const float dy2 = dy * dy * 0.5f;
-        uint8_t* row = img.row(y);
-        for (int x = 0; x < w; ++x) {
-            const float r = std::sqrt(dx2[size_t(x)] + dy2);
-            const float gain = 1.f - amt * smoothstep(start, end, r);
-            if (gain >= 1.f) continue;
-            uint8_t* q = row + size_t(x) * 4;
-            q[0] = toByte(q[0] * gain);
-            q[1] = toByte(q[1] * gain);
-            q[2] = toByte(q[2] * gain);
+    detail::parallelFor(h, 8, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            const float dy = ((y + 0.5f) - h * 0.5f) / (h * 0.5f);
+            const float dy2 = dy * dy * 0.5f;
+            uint8_t* row = img.row(y);
+            for (int x = 0; x < w; ++x) {
+                const float r = std::sqrt(dx2[size_t(x)] + dy2);
+                const float gain = 1.f - amt * smoothstep(start, end, r);
+                if (gain >= 1.f) continue;
+                uint8_t* q = row + size_t(x) * 4;
+                q[0] = toByte(q[0] * gain);
+                q[1] = toByte(q[1] * gain);
+                q[2] = toByte(q[2] * gain);
+            }
         }
-    }
+    });
 }
 
 // ---- Shape masks ---------------------------------------------------------------------
@@ -649,38 +730,40 @@ void applyShapeMask(Image& img, const Params& p, bool ellipse) {
     const double f = std::max(1.0, p("feather") * h);
     const bool invert = p("invert") >= 0.5;
     const bool hadAlpha = img.hasAlpha;
-    for (int y = 0; y < h; ++y) {
-        uint8_t* px = img.row(y);
-        const double py = y + 0.5 - cy;
-        for (int x = 0; x < w; ++x, px += 4) {
-            const double qx0 = x + 0.5 - cx;
-            // Into the shape's own (unrotated) frame, as compositing does for rotation.
-            const double u = cs * qx0 - sn * py, v = sn * qx0 + cs * py;
-            double d;
-            if (ellipse) {
-                if (hw <= 1e-9 || hh <= 1e-9) {
-                    d = 1e9;
-                } else {
-                    const double nx = u / hw, ny = v / hh;
-                    const double r = std::sqrt(nx * nx + ny * ny);
-                    if (r < 1e-12) {
-                        d = -std::min(hw, hh);
+    detail::parallelFor(h, 8, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            uint8_t* px = img.row(y);
+            const double py = y + 0.5 - cy;
+            for (int x = 0; x < w; ++x, px += 4) {
+                const double qx0 = x + 0.5 - cx;
+                // Into the shape's own (unrotated) frame, as compositing does for rotation.
+                const double u = cs * qx0 - sn * py, v = sn * qx0 + cs * py;
+                double d;
+                if (ellipse) {
+                    if (hw <= 1e-9 || hh <= 1e-9) {
+                        d = 1e9;
                     } else {
-                        const double gx = u / (hw * hw), gy = v / (hh * hh);
-                        const double g = std::sqrt(gx * gx + gy * gy) / r;  // |grad r|
-                        d = (r - 1.0) / g;                                   // first-order distance
+                        const double nx = u / hw, ny = v / hh;
+                        const double r = std::sqrt(nx * nx + ny * ny);
+                        if (r < 1e-12) {
+                            d = -std::min(hw, hh);
+                        } else {
+                            const double gx = u / (hw * hw), gy = v / (hh * hh);
+                            const double g = std::sqrt(gx * gx + gy * gy) / r;  // |grad r|
+                            d = (r - 1.0) / g;                                   // first-order distance
+                        }
                     }
+                } else {
+                    const double qx = std::abs(u) - hw, qy = std::abs(v) - hh;
+                    d = std::hypot(std::max(qx, 0.0), std::max(qy, 0.0)) + std::min(std::max(qx, qy), 0.0);
                 }
-            } else {
-                const double qx = std::abs(u) - hw, qy = std::abs(v) - hh;
-                d = std::hypot(std::max(qx, 0.0), std::max(qy, 0.0)) + std::min(std::max(qx, qy), 0.0);
+                double cov = clampD(0.5 - d / f, 0.0, 1.0);
+                if (invert) cov = 1.0 - cov;
+                const double oldA = hadAlpha ? px[3] : 255.0;
+                px[3] = toByte(oldA * cov);
             }
-            double cov = clampD(0.5 - d / f, 0.0, 1.0);
-            if (invert) cov = 1.0 - cov;
-            const double oldA = hadAlpha ? px[3] : 255.0;
-            px[3] = toByte(oldA * cov);
         }
-    }
+    });
     img.hasAlpha = true;
 }
 
@@ -694,16 +777,17 @@ void applyBlackWhite(Image& img, const Params& p) {
         wb[i] = static_cast<float>(kLumaB * double(i));
     }
     const float k = static_cast<float>(amount);
-    uint8_t* px = img.pixels.data();
-    const size_t n = pixelCount(img);
-    for (size_t i = 0; i < n; ++i, px += 4) {
-        const float y = wr[px[0]] + wg[px[1]] + wb[px[2]];
-        if (k >= 1.f) {
-            px[0] = px[1] = px[2] = toByte(y);
-        } else {
-            for (int c = 0; c < 3; ++c) px[c] = toByte(px[c] + (y - px[c]) * k);
+    forPixelRanges(pixelCount(img), img.width, [&](size_t first, size_t n) {
+        uint8_t* px = img.pixels.data() + first * 4;
+        for (size_t i = 0; i < n; ++i, px += 4) {
+            const float y = wr[px[0]] + wg[px[1]] + wb[px[2]];
+            if (k >= 1.f) {
+                px[0] = px[1] = px[2] = toByte(y);
+            } else {
+                for (int c = 0; c < 3; ++c) px[c] = toByte(px[c] + (y - px[c]) * k);
+            }
         }
-    }
+    });
 }
 
 // ---- Scopes helpers ----------------------------------------------------------------

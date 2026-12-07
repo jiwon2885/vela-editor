@@ -7,6 +7,9 @@ add_library(vela_media STATIC
     src/Effects.cpp
     src/AudioEffects.cpp
     src/Proxy.cpp
+    src/Bench.cpp
+    src/Scale.cpp
+    src/Parallel.cpp
 )
 target_include_directories(vela_media PUBLIC include ${FFMPEG_INCLUDE_DIRS})
 target_link_directories(vela_media PUBLIC ${FFMPEG_LIBRARY_DIRS})

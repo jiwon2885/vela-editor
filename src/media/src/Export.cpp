@@ -4,6 +4,8 @@
 #include "vela/core/Timeline.h"
 #include "vela/media/Render.h"
 
+#include "Scale.h"
+
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -17,7 +19,12 @@ extern "C" {
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <exception>
 #include <filesystem>
+#include <mutex>
+#include <thread>
 
 namespace vela {
 
@@ -206,7 +213,7 @@ std::vector<std::string> availableEncoders(VideoCodec c, int width, int height) 
 // MediaWriter
 // =====================================================================================
 
-MediaWriter::MediaWriter() = default;
+MediaWriter::MediaWriter() : scaler_(std::make_unique<detail::Scaler>()) {}
 
 MediaWriter::~MediaWriter() {
     if (fmt_) {
@@ -218,7 +225,6 @@ MediaWriter::~MediaWriter() {
     av_frame_free(&vframe_);
     av_frame_free(&aframe_);
     av_packet_free(&pkt_);
-    sws_freeContext(sws_);
 }
 
 bool MediaWriter::open(const std::string& path, const WriterParams& p, std::string* error) {
@@ -364,15 +370,18 @@ bool MediaWriter::encodeAudio(AVFrame* f) {
 bool MediaWriter::writeVideo(const Image& img) {
     if (failed_ || !venc_) return false;
     if (av_frame_make_writable(vframe_) < 0) return !(failed_ = true);
-    sws_ = sws_getCachedContext(sws_, img.width, img.height, AV_PIX_FMT_RGBA, params_.width, params_.height,
-                                venc_->pix_fmt, SWS_BICUBIC, nullptr, nullptr, nullptr);
-    if (!sws_) return !(failed_ = true);
+    SwsContext* sws = scaler_->prepare(img.width, img.height, AV_PIX_FMT_RGBA, params_.width, params_.height,
+                                       venc_->pix_fmt, SWS_BICUBIC, detail::defaultConversionThreads());
+    if (!sws) return !(failed_ = true);
     int cs = params_.height >= 720 ? SWS_CS_ITU709 : SWS_CS_ITU601;
-    sws_setColorspaceDetails(sws_, sws_getCoefficients(SWS_CS_DEFAULT), 1, sws_getCoefficients(cs), 0, 0, 1 << 16,
+    sws_setColorspaceDetails(sws, sws_getCoefficients(SWS_CS_DEFAULT), 1, sws_getCoefficients(cs), 0, 0, 1 << 16,
                              1 << 16);
-    const uint8_t* src[4] = {img.pixels.data(), nullptr, nullptr, nullptr};
-    int srcStride[4] = {img.width * 4, 0, 0, 0};
-    sws_scale(sws_, src, srcStride, 0, img.height, vframe_->data, vframe_->linesize);
+    uint8_t* src[4] = {const_cast<uint8_t*>(img.pixels.data()), nullptr, nullptr, nullptr};  // read only
+    const int srcStride[4] = {img.width * 4, 0, 0, 0};
+    AVFrame* view = detail::frameView(img.width, img.height, AV_PIX_FMT_RGBA, src, srcStride);
+    const bool converted = view && scaler_->run(view, vframe_);
+    av_frame_free(&view);
+    if (!converted) return !(failed_ = true);
     vframe_->pts = videoFrames_++;
     vframe_->duration = 1;  // one frame in the encoder time base (muxers need the last frame's length)
     if (!encodeVideo(vframe_)) return !(failed_ = true);
@@ -440,6 +449,88 @@ bool MediaWriter::finish(std::string* error) {
 // Sequence export
 // =====================================================================================
 
+namespace {
+
+// Renders the export frames in order on a worker thread, at most kDepth frames ahead of
+// the encoder (pipelining: rendering frame n+1 overlaps converting/encoding frame n).
+// The frames are exactly those a serial loop would render (same renderer, same order).
+class RenderAhead {
+public:
+    RenderAhead(const Project& project, const Sequence& seq, Ticks start, FrameRate rate, int w, int h, int64_t total)
+        : project_(project), seq_(seq), start_(start), rate_(rate), w_(w), h_(h), total_(total) {
+        worker_ = std::thread([this] { run(); });
+    }
+    ~RenderAhead() {
+        {
+            std::lock_guard l(m_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        worker_.join();
+    }
+    RenderAhead(const RenderAhead&) = delete;
+    RenderAhead& operator=(const RenderAhead&) = delete;
+
+    // The next frame (null if it could not be rendered). Rethrows a worker exception.
+    ImagePtr next() {
+        std::unique_lock l(m_);
+        cv_.wait(l, [&] { return !queue_.empty() || finished_; });
+        if (queue_.empty()) {
+            if (error_) std::rethrow_exception(error_);
+            return nullptr;
+        }
+        ImagePtr img = std::move(queue_.front());
+        queue_.pop_front();
+        l.unlock();
+        cv_.notify_all();
+        return img;
+    }
+
+private:
+    static constexpr size_t kDepth = 3;
+    void run() {
+        try {
+            FrameRenderer renderer;
+            for (int64_t n = 0; n < total_; ++n) {
+                {
+                    std::unique_lock l(m_);
+                    cv_.wait(l, [&] { return stop_ || queue_.size() < kDepth; });
+                    if (stop_) break;
+                }
+                ImagePtr img = renderer.render(project_, seq_, start_ + rate_.frameToTicks(n), w_, h_);
+                {
+                    std::lock_guard l(m_);
+                    queue_.push_back(std::move(img));
+                }
+                cv_.notify_all();
+            }
+        } catch (...) {
+            std::lock_guard l(m_);
+            error_ = std::current_exception();
+        }
+        {
+            std::lock_guard l(m_);
+            finished_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    const Project& project_;
+    const Sequence& seq_;
+    const Ticks start_;
+    const FrameRate rate_;
+    const int w_, h_;
+    const int64_t total_;
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::deque<ImagePtr> queue_;
+    bool stop_ = false, finished_ = false;
+    std::exception_ptr error_;
+    std::thread worker_;
+};
+
+}  // namespace
+
 ExportResult exportSequence(const Project& project, const Sequence& seq, const ExportSettings& s,
                             const std::function<bool(double)>& progress) {
     ExportResult r;
@@ -480,15 +571,14 @@ ExportResult exportSequence(const Project& project, const Sequence& seq, const E
             r.error = err;
         } else {
             r.encoder = w.videoEncoderName();
-            FrameRenderer renderer;
+            RenderAhead frames(project, seq, range.start, p.frameRate, p.width, p.height, totalFrames);
             AudioMixer mixer(p.sampleRate, p.channels);
             const int64_t audioStart = ticksToSamples(range.start, p.sampleRate);
             int64_t audioPos = 0;  // samples written, relative to range start
             std::vector<float> abuf;
             bool ok = true;
             for (int64_t n = 0; n < totalFrames && ok; ++n) {
-                Ticks t = range.start + p.frameRate.frameToTicks(n);
-                ImagePtr img = renderer.render(project, seq, t, p.width, p.height);
+                ImagePtr img = frames.next();
                 ok = img && w.writeVideo(*img);
                 if (ok && p.audioCodec != AudioCodec::None) {
                     int64_t audioEnd = ticksToSamples(p.frameRate.frameToTicks(n + 1), p.sampleRate);

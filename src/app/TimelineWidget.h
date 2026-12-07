@@ -36,6 +36,14 @@ public:
     Ticks skimTime() const { return skimTime_; }
     // On-screen rectangle of a clip (empty if not found); used by GUI tests and tooltips.
     QRectF clipRectFor(ObjectId id) const;
+    // Paint measurements (benchmarks).
+    struct PaintStats {
+        int paints = 0;
+        double paintSumMs = 0;
+        double paintMaxMs = 0;
+    };
+    PaintStats paintStats() const { return paintStats_; }
+    void resetPaintStats() { paintStats_ = {}; }
 
     static constexpr const char* kAssetMime = "application/x-vela-asset-ids";
 
@@ -63,6 +71,7 @@ protected:
     void dropEvent(QDropEvent*) override;
 
 private:
+    PaintStats paintStats_;
     enum class Drag { None, Scrub, TrimStart, TrimEnd, Roll, MovePrimary, MoveConnected, Slip, Slide, Pending, RangeSelect };
     struct Hit {
         ObjectId id = 0;

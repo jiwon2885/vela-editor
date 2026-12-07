@@ -55,6 +55,8 @@
 #include <QUuid>
 #include <QVBoxLayout>
 
+#include <cmath>
+
 namespace vela {
 
 namespace {
@@ -734,6 +736,16 @@ void MainWindow::updateTimecode(Ticks t) {
     const auto& seq = doc_->sequence();
     timecode_->setText(QString::fromStdString(formatTimecode(t, seq.format.frameRate)));
     durationLabel_->setText(" / " + QString::fromStdString(formatTimecode(sequenceDuration(seq), seq.format.frameRate)));
+}
+
+bool MainWindow::setPreviewQuality(double factor) {
+    for (int i = 0; i < quality_->count(); ++i)
+        if (std::abs(quality_->itemData(i).toDouble() - factor) < 1e-6) {
+            quality_->setCurrentIndex(i);
+            applyPreviewQuality();
+            return true;
+        }
+    return false;
 }
 
 void MainWindow::applyPreviewQuality() {

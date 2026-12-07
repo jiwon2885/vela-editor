@@ -3,7 +3,11 @@
 #include "vela/media/AudioEffects.h"
 #include "vela/media/Effects.h"
 
+#include "ImagePool.h"
+#include "Parallel.h"
+
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -69,6 +73,11 @@ std::optional<ActiveTransition> transitionAt(const Sequence& seq, Ticks t) {
         if (t >= begin && t < begin + d) return ActiveTransition{i, double(t - begin) / double(d), pos};
     }
     return std::nullopt;
+}
+
+using ProfClock = std::chrono::steady_clock;
+double msSince(ProfClock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(ProfClock::now() - t0).count();
 }
 
 Ticks primaryPosition(const Sequence& seq, size_t index) {
@@ -164,29 +173,32 @@ void compositeAffine(Image& dst, const Image& src, const Transform2D& tr, double
     double bx = std::abs(hw * cs) + std::abs(hh * sn), by = std::abs(hw * sn) + std::abs(hh * cs);
     const int dx0 = std::max(0, int(std::floor(cx - bx))), dx1 = std::min(W, int(std::ceil(cx + bx)));
     const int dy0 = std::max(0, int(std::floor(cy - by))), dy1 = std::min(H, int(std::ceil(cy + by)));
-    for (int dy = dy0; dy < dy1; ++dy) {
-        uint8_t* dp = dst.row(dy) + size_t(dx0) * 4;
-        const double py = dy + 0.5 - cy;
-        for (int dx = dx0; dx < dx1; ++dx, dp += 4) {
-            const double px = dx + 0.5 - cx;
-            // Inverse rotation, then inverse scale into source pixel space.
-            const double u = (cs * px - sn * py) / k + src.width / 2.0 - 0.5;
-            const double v = (sn * px + cs * py) / k + src.height / 2.0 - 0.5;
-            if (u < -0.5 || v < -0.5 || u > src.width - 0.5 || v > src.height - 0.5) continue;
-            int ix = std::clamp(int(std::floor(u)), 0, src.width - 1), iy = std::clamp(int(std::floor(v)), 0, src.height - 1);
-            int ix1 = std::min(ix + 1, src.width - 1), iy1 = std::min(iy + 1, src.height - 1);
-            double fx = std::clamp(u - ix, 0.0, 1.0), fy = std::clamp(v - iy, 0.0, 1.0);
-            const uint8_t* r0 = src.row(iy);
-            const uint8_t* r1 = src.row(iy1);
-            double out[4];
-            for (int ch = 0; ch < 4; ++ch) {
-                double top = r0[ix * 4 + ch] * (1 - fx) + r0[ix1 * 4 + ch] * fx;
-                double bot = r1[ix * 4 + ch] * (1 - fx) + r1[ix1 * 4 + ch] * fx;
-                out[ch] = top * (1 - fy) + bot * fy;
+    // Rows are independent: split them over the worker pool (same arithmetic per pixel).
+    detail::parallelFor(dy1 - dy0, 8, [&](int rowBegin, int rowEnd) {
+        for (int dy = dy0 + rowBegin; dy < dy0 + rowEnd; ++dy) {
+            uint8_t* dp = dst.row(dy) + size_t(dx0) * 4;
+            const double py = dy + 0.5 - cy;
+            for (int dx = dx0; dx < dx1; ++dx, dp += 4) {
+                const double px = dx + 0.5 - cx;
+                // Inverse rotation, then inverse scale into source pixel space.
+                const double u = (cs * px - sn * py) / k + src.width / 2.0 - 0.5;
+                const double v = (sn * px + cs * py) / k + src.height / 2.0 - 0.5;
+                if (u < -0.5 || v < -0.5 || u > src.width - 0.5 || v > src.height - 0.5) continue;
+                int ix = std::clamp(int(std::floor(u)), 0, src.width - 1), iy = std::clamp(int(std::floor(v)), 0, src.height - 1);
+                int ix1 = std::min(ix + 1, src.width - 1), iy1 = std::min(iy + 1, src.height - 1);
+                double fx = std::clamp(u - ix, 0.0, 1.0), fy = std::clamp(v - iy, 0.0, 1.0);
+                const uint8_t* r0 = src.row(iy);
+                const uint8_t* r1 = src.row(iy1);
+                double out[4];
+                for (int ch = 0; ch < 4; ++ch) {
+                    double top = r0[ix * 4 + ch] * (1 - fx) + r0[ix1 * 4 + ch] * fx;
+                    double bot = r1[ix * 4 + ch] * (1 - fx) + r1[ix1 * 4 + ch] * fx;
+                    out[ch] = top * (1 - fy) + bot * fy;
+                }
+                blendPixel(dp, out, opacity, tr.blend);
             }
-            blendPixel(dp, out, opacity, tr.blend);
         }
-    }
+    });
 }
 
 }  // namespace
@@ -208,27 +220,30 @@ void compositeTransformed(Image& dst, const Image& src, const Transform2D& tr, d
     }
     const int sx0 = std::max(0, -x0), sy0 = std::max(0, -y0);
     const int sx1 = std::min(src.width, W - x0), sy1 = std::min(src.height, H - y0);
-    for (int sy = sy0; sy < sy1; ++sy) {
-        const uint8_t* sp = src.row(sy) + size_t(sx0) * 4;
-        uint8_t* dp = dst.row(sy + y0) + size_t(sx0 + x0) * 4;
-        if (normal && opacity == 255 && !src.hasAlpha) {
-            std::memcpy(dp, sp, size_t(sx1 - sx0) * 4);
-            continue;
-        }
-        for (int sx = sx0; sx < sx1; ++sx, sp += 4, dp += 4) {
-            int a = (sp[3] * opacity + 127) / 255;
-            if (a == 0) continue;
-            if (normal && dp[3] == 255) {  // common case: integer lerp over an opaque backdrop
-                int ia = 255 - a;
-                dp[0] = uint8_t((sp[0] * a + dp[0] * ia + 127) / 255);
-                dp[1] = uint8_t((sp[1] * a + dp[1] * ia + 127) / 255);
-                dp[2] = uint8_t((sp[2] * a + dp[2] * ia + 127) / 255);
+    if (sx1 <= sx0) return;
+    detail::parallelFor(sy1 - sy0, 16, [&](int rowBegin, int rowEnd) {
+        for (int sy = sy0 + rowBegin; sy < sy0 + rowEnd; ++sy) {
+            const uint8_t* sp = src.row(sy) + size_t(sx0) * 4;
+            uint8_t* dp = dst.row(sy + y0) + size_t(sx0 + x0) * 4;
+            if (normal && opacity == 255 && !src.hasAlpha) {
+                std::memcpy(dp, sp, size_t(sx1 - sx0) * 4);
                 continue;
             }
-            const double rgb[3] = {double(sp[0]), double(sp[1]), double(sp[2])};
-            blendOver(dp, rgb, a, tr.blend);
+            for (int sx = sx0; sx < sx1; ++sx, sp += 4, dp += 4) {
+                int a = (sp[3] * opacity + 127) / 255;
+                if (a == 0) continue;
+                if (normal && dp[3] == 255) {  // common case: integer lerp over an opaque backdrop
+                    int ia = 255 - a;
+                    dp[0] = uint8_t((sp[0] * a + dp[0] * ia + 127) / 255);
+                    dp[1] = uint8_t((sp[1] * a + dp[1] * ia + 127) / 255);
+                    dp[2] = uint8_t((sp[2] * a + dp[2] * ia + 127) / 255);
+                    continue;
+                }
+                const double rgb[3] = {double(sp[0]), double(sp[1]), double(sp[2])};
+                blendOver(dp, rgb, a, tr.blend);
+            }
         }
-    }
+    });
 }
 
 void compositeOver(Image& dst, const Image& src, const ClipSettings& s, double magnify) {
@@ -239,13 +254,39 @@ void compositeOver(Image& dst, const Image& src, const ClipSettings& s, double m
 // FrameRenderer
 // =====================================================================================
 
-FrameRenderer::FrameRenderer(size_t maxDecoders) : max_(std::max<size_t>(1, maxDecoders)) {}
+namespace {
+// Opaque black (alpha 255) without per-byte strided stores: one row, then row copies.
+void fillOpaqueBlack(Image& im) {
+    if (im.empty()) return;
+    const size_t rowBytes = size_t(im.width) * 4;
+    uint8_t* first = im.pixels.data();
+    for (size_t i = 0; i < rowBytes; i += 4) {
+        first[i] = first[i + 1] = first[i + 2] = 0;
+        first[i + 3] = 255;
+    }
+    for (int y = 1; y < im.height; ++y) std::memcpy(im.row(y), first, rowBytes);
+}
+
+// Reusable scratch canvas: w x h opaque black (capacity is kept between frames).
+void prepareOpaque(Image& im, int w, int h) {
+    im.width = w;
+    im.height = h;
+    im.hasAlpha = false;
+    im.pixels.resize(size_t(w) * size_t(h) * 4);
+    fillOpaqueBlack(im);
+}
+}  // namespace
+
+FrameRenderer::FrameRenderer(size_t maxDecoders)
+    : max_(std::max<size_t>(1, maxDecoders)), outputs_(detail::ImagePool::create(3)),
+      scratch_(size_t(kMaxCompoundDepth) + 2) {}
 FrameRenderer::~FrameRenderer() = default;
 
 void FrameRenderer::clear() {
     pool_.clear();
     titleCache_.clear();
     badProxies_.clear();
+    for (auto& s : scratch_) s = {};
 }
 
 size_t FrameRenderer::proxyDecoderCount() const {
@@ -329,8 +370,10 @@ void FrameRenderer::drawClip(Image& canvas, const Project& project, const Clip& 
     const double decodeScale = std::min(sc, 1.0);
     const int fw = std::max(2, int(std::lround(w * decodeScale))), fh = std::max(2, int(std::lround(h * decodeScale)));
     ImagePtr frame;
+    auto t0 = ProfClock::now();
     if (c.isTitle()) {
         frame = titleImage(c.title, w, h);
+        stats_.decodeMs += msSince(t0);
     } else if (c.isCompound()) {
         // The contents at the clip's local time (compound time), on a transparent canvas
         // at the decode size: below-100 % scales render the contents smaller, not larger.
@@ -345,18 +388,27 @@ void FrameRenderer::drawClip(Image& canvas, const Project& project, const Clip& 
     } else if (const Asset* asset = videoAsset(c, project)) {
         Ticks media = c.mediaTime(local);
         if (VideoDecoder* dec = acquire(*asset, media)) frame = dec->frameAt(media, fw, fh);
+        stats_.decodeMs += msSince(t0);
     }
     if (!frame) return;
     if (!c.effects.empty()) {
-        Image work = *frame;  // decoder images are shared/cached: copy before mutating
+        t0 = ProfClock::now();
+        Image& work = scratch_[size_t(depth)].effect;  // per nesting level, capacity reused
+        work = *frame;  // decoder images are shared/cached: copy before mutating
         applyEffects(c.effects, work, local);
+        stats_.effectsMs += msSince(t0);
+        t0 = ProfClock::now();
         compositeTransformed(canvas, work, tr, c.isTitle() ? sc : sc / decodeScale);
+        stats_.compositeMs += msSince(t0);
     } else {
+        t0 = ProfClock::now();
         compositeTransformed(canvas, *frame, tr, c.isTitle() ? sc : sc / decodeScale);
+        stats_.compositeMs += msSince(t0);
     }
 }
 
 ImagePtr FrameRenderer::render(const Project& project, const Sequence& seq, Ticks t, int w, int h) {
+    const auto start = ProfClock::now();
     ++frame_;
     // Close proxy decoders that are no longer wanted (preview switched to the originals, or
     // the asset's proxy was removed or replaced) so their files can be deleted or rewritten.
@@ -365,14 +417,19 @@ ImagePtr FrameRenderer::render(const Project& project, const Sequence& seq, Tick
         if (it->proxy && (!useProxies_ || !a || a->proxyPath != it->path)) it = pool_.erase(it);
         else ++it;
     }
-    auto out = std::make_shared<Image>(w, h);
+    // A recycled buffer (released by the consumer of an earlier frame) or a new one.
+    std::shared_ptr<Image> out = outputs_->acquire(w, h);
     out->pts = t;
-    for (size_t i = 3; i < out->pixels.size(); i += 4) out->pixels[i] = 255;  // opaque black
+    fillOpaqueBlack(*out);
+    stats_.setupMs += msSince(start);
     renderInto(*out, project, seq, t, 0);
+    ++stats_.frames;
+    stats_.totalMs += msSince(start);
     return out;
 }
 
 void FrameRenderer::renderInto(Image& out, const Project& project, const Sequence& seq, Ticks t, int depth) {
+    auto t0 = ProfClock::now();
     const int w = out.width, h = out.height;
     // Collect layers: every visual clip covering t, in lane order.
     std::vector<Layer> layers;
@@ -402,37 +459,55 @@ void FrameRenderer::renderInto(Image& out, const Project& project, const Sequenc
     std::stable_sort(layers.begin(), layers.end(), [](const Layer& x, const Layer& y) {
         return x.lane != y.lane ? x.lane < y.lane : x.order < y.order;
     });
+    stats_.setupMs += msSince(t0);
 
     for (const auto& L : layers) {
         if (!L.partner) {
             drawClip(out, project, *L.clip, L.local, 1.0, depth);
             continue;
         }
-        // Transition: render both sides on black, then mix.
-        Image A(w, h), B(w, h);
-        for (Image* im : {&A, &B})
-            for (size_t i = 3; i < im->pixels.size(); i += 4) im->pixels[i] = 255;
+        // Transition: render both sides on black (reused per-level canvases), then mix.
+        t0 = ProfClock::now();
+        Image& A = scratch_[size_t(depth)].a;
+        Image& B = scratch_[size_t(depth)].b;
+        prepareOpaque(A, w, h);
+        prepareOpaque(B, w, h);
+        stats_.transitionMs += msSince(t0);
         if (isVisualClip(*L.clip, project)) drawClip(A, project, *L.clip, L.local, 1.0, depth);
         if (isVisualClip(*L.partner, project)) drawClip(B, project, *L.partner, L.partnerLocal, 1.0, depth);
+        t0 = ProfClock::now();
+        // The mix is opaque and full-frame, so compositing it (Normal, opacity 1) is a plain
+        // copy over `out`: write it there directly. Rows are independent (worker pool).
         const double p = std::clamp(L.progress, 0.0, 1.0);
-        Image mixed(w, h);
+        const size_t rowBytes = size_t(w) * 4;
         if (L.transition == "dip-to-black") {
             const Image& src = p < 0.5 ? A : B;
             const double g = p < 0.5 ? 1.0 - 2.0 * p : 2.0 * p - 1.0;
-            for (size_t i = 0; i < mixed.pixels.size(); ++i)
-                mixed.pixels[i] = (i % 4 == 3) ? 255 : uint8_t(std::lround(src.pixels[i] * g));
+            detail::parallelFor(h, 16, [&](int y0, int y1) {
+                for (int y = y0; y < y1; ++y) {
+                    const uint8_t* sp = src.row(y);
+                    uint8_t* dp = out.row(y);
+                    for (size_t i = 0; i < rowBytes; ++i) dp[i] = (i % 4 == 3) ? 255 : uint8_t(std::lround(sp[i] * g));
+                }
+            });
         } else if (L.transition == "wipe") {
             const int edge = int(std::lround(p * w));
             for (int y = 0; y < h; ++y) {
-                std::memcpy(mixed.row(y), B.row(y), size_t(edge) * 4);
-                std::memcpy(mixed.row(y) + size_t(edge) * 4, A.row(y) + size_t(edge) * 4, size_t(w - edge) * 4);
+                std::memcpy(out.row(y), B.row(y), size_t(edge) * 4);
+                std::memcpy(out.row(y) + size_t(edge) * 4, A.row(y) + size_t(edge) * 4, size_t(w - edge) * 4);
             }
         } else {  // cross-dissolve
             const int wb = int(std::lround(p * 256)), wa = 256 - wb;
-            for (size_t i = 0; i < mixed.pixels.size(); ++i)
-                mixed.pixels[i] = uint8_t((A.pixels[i] * wa + B.pixels[i] * wb + 128) >> 8);
+            detail::parallelFor(h, 16, [&](int y0, int y1) {
+                for (int y = y0; y < y1; ++y) {
+                    const uint8_t* ap = A.row(y);
+                    const uint8_t* bp = B.row(y);
+                    uint8_t* dp = out.row(y);
+                    for (size_t i = 0; i < rowBytes; ++i) dp[i] = uint8_t((ap[i] * wa + bp[i] * wb + 128) >> 8);
+                }
+            });
         }
-        compositeTransformed(out, mixed, Transform2D{}, 1.0);
+        stats_.transitionMs += msSince(t0);
     }
 }
 

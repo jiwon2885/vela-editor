@@ -215,7 +215,16 @@ void PlaybackEngine::play() {
         clockShared_ = playStart_;
         playing_ = true;
         dropped_ = 0;
+        stats_ = {};
     }
+    lastPresentNs_ = -1;
+    lastTickClock_ = INT64_MIN;
+    lastPositionNs_ = INT64_MIN / 2;
+    smoothAudio_ = INT64_MIN;
+    smoothAudioNs_ = 0;
+    smoothStep_ = 0;
+    smoothLast_ = INT64_MIN;
+    presentClock_.start();
     {
         std::lock_guard l(meterMutex_);
         meterBlocks_.clear();
@@ -335,7 +344,24 @@ Ticks PlaybackEngine::clockNow() const {
         const QAudioFormat f = sink_->format();
         int64_t queuedFrames = f.bytesPerFrame() > 0 ? (sink_->bufferSize() - sink_->bytesFree()) / f.bytesPerFrame() : 0;
         int64_t heard = std::max<int64_t>(0, ring_->consumedFrames() - queuedFrames);
-        return playStart_ + samplesToTicks(heard, kRate);
+        const Ticks audio = playStart_ + samplesToTicks(heard, kRate);
+        // The device position only moves when the audio backend processes a period (measured
+        // on Windows/WASAPI: 2048 samples = 42.7 ms steps), so a 30 fps picture following
+        // it directly showed two frames on some steps and dropped one (~1 in 5). Between
+        // updates, advance with the wall clock from the moment the audio position last
+        // changed, by at most ~1.25 observed steps (an underrun still stops the clock), and
+        // never backwards. Each update re-anchors on the audio position: audio stays master.
+        const qint64 nowNs = wallClock_.nsecsElapsed();
+        if (audio != smoothAudio_) {
+            if (smoothAudio_ != INT64_MIN && audio > smoothAudio_) smoothStep_ = audio - smoothAudio_;
+            smoothAudio_ = audio;
+            smoothAudioNs_ = nowNs;
+        }
+        const Ticks maxLead = std::clamp<Ticks>(smoothStep_ + smoothStep_ / 4, kTicksPerSecond / 100, kTicksPerSecond / 10);
+        Ticks t = smoothAudio_ + std::min<Ticks>(Ticks(double(nowNs - smoothAudioNs_) * 0.7056), maxLead);
+        t = std::max(t, smoothLast_);
+        smoothLast_ = t;
+        return t;
     }
     return playStart_ + Ticks(double(wallClock_.nsecsElapsed()) * 0.7056 * rate_);
 }
@@ -350,6 +376,16 @@ void PlaybackEngine::onTick() {
         std::lock_guard l(mutex_);
         if (!snapshot_) return;
         end = sequenceDuration(snapshot_->sequence());
+        ++stats_.ticks;
+        if (queue_.empty()) ++stats_.queueEmptyTicks;
+        if (lastTickClock_ != INT64_MIN && now != lastTickClock_) {
+            const double stepMs = double(std::abs(now - lastTickClock_)) * 1000.0 / double(kTicksPerSecond);
+            ++stats_.clockSteps;
+            stats_.clockStepMaxMs = std::max(stats_.clockStepMaxMs, stepMs);
+            if (std::abs(now - lastTickClock_) > snapshot_->sequence().format.frameRate.frameDuration())
+                ++stats_.clockStepsOverFrame;
+        }
+        lastTickClock_ = now;
         while (!queue_.empty() && (direction_ > 0 ? queue_.front().time <= now : queue_.front().time >= now)) {
             if (show.index >= 0) ++dropped_;
             show = std::move(queue_.front());
@@ -359,9 +395,32 @@ void PlaybackEngine::onTick() {
     cv_.notify_all();
     // No audio device (or it failed): consume the mixed audio at the wall-clock rate.
     if (!audioOk_ && ring_) ring_->discardTo(std::max<int64_t>(0, ticksToSamples(now - playStart_, kRate)));
-    if (show.index >= 0) emit frameReady(show.image, show.time);
+    if (show.index >= 0) {
+        const qint64 ns = presentClock_.nsecsElapsed();
+        {
+            std::lock_guard l(mutex_);
+            ++stats_.presented;
+            if (lastPresentNs_ >= 0) {
+                const double ms = double(ns - lastPresentNs_) * 1e-6;
+                ++stats_.intervals;
+                stats_.intervalSumMs += ms;
+                stats_.intervalMaxMs = std::max(stats_.intervalMaxMs, ms);
+                if (ms > 1.5 * 1000.0 * double(snapshot_->sequence().format.frameRate.frameDuration()) / double(kTicksPerSecond))
+                    ++stats_.longIntervals;
+            }
+        }
+        lastPresentNs_ = ns;
+        emit frameReady(show.image, show.time);
+    }
     position_ = std::clamp<Ticks>(now, 0, end);
-    emit positionChanged(position_);
+    // The playhead (timeline, timecode, Inspector) follows the picture: update it with each
+    // presented frame, or every 40 ms when no frame is due (e.g. empty timeline regions), not
+    // on every 4 ms tick (the smoothed clock moves on every tick: 250 repaints/s otherwise).
+    const qint64 tickNs = presentClock_.nsecsElapsed();
+    if (show.index >= 0 || tickNs - lastPositionNs_ >= 40'000'000) {
+        lastPositionNs_ = tickNs;
+        emit positionChanged(position_);
+    }
     if (direction_ > 0 && now >= end) {
         pause();
         seek(end > 0 && snapshot_ ? snapshot_->sequence().format.frameRate.floorToFrame(end - 1) : 0);
@@ -430,11 +489,31 @@ void PlaybackEngine::videoLoop() {
                 continue;
             }
             l.unlock();
+            QElapsedTimer rt;
+            rt.start();
             QImage q = renderSafe(*snap, t, rw, rh);
+            const double renderMs = double(rt.nsecsElapsed()) * 1e-6;
             l.lock();
+            ++stats_.rendered;
+            stats_.renderSumMs += renderMs;
+            stats_.renderMaxMs = std::max(stats_.renderMaxMs, renderMs);
             if (gen == generation_ && playing_) queue_.push_back({t, idx, q});
         }
     }
+}
+
+PlaybackStats PlaybackEngine::stats() {
+    std::lock_guard l(mutex_);
+    PlaybackStats s = stats_;
+    s.dropped = dropped_;
+    return s;
+}
+
+void PlaybackEngine::resetStats() {
+    std::lock_guard l(mutex_);
+    stats_ = {};
+    dropped_ = 0;
+    lastPresentNs_ = -1;
 }
 
 void PlaybackEngine::audioLoop() {

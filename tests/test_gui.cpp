@@ -48,6 +48,7 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QSettings>
+#include <QElapsedTimer>
 #include <QSignalSpy>
 #include <QSplitter>
 #include <QTabWidget>
@@ -958,9 +959,15 @@ TEST_CASE("GUI: the level meter shows the mixed audio during playback") {
     // The test media: 440 Hz tone at -26 dBFS plus a -2 dBFS burst every second.
     double maxPeak = kMeterFloorDb;
     QTest::qWait(1200);  // includes the bursts at 0 s and 1 s
+    // ~30 Hz nominal; slow CI VMs deliver fewer timer ticks, so wait (bounded) for 20.
+    // (Plain loop, not QTRY_VERIFY: under Catch2 a failing QVERIFY would silently return.)
+    QElapsedTimer waited;
+    waited.start();
+    while ((levels.count() < 20 || meter->updateCount() - updatesBefore < 20) && waited.elapsed() < 5000)
+        QTest::qWait(50);
     INFO("audio device: " << (g.play->hasAudioOutput() ? "yes" : "no (wall clock; the meters use the mixer path)"));
     for (const auto& args : levels) maxPeak = std::max({maxPeak, args.at(0).toDouble(), args.at(1).toDouble()});
-    CHECK(levels.count() >= 20);                     // ~30 Hz for 1.2 s
+    CHECK(levels.count() >= 20);
     CHECK(meter->updateCount() - updatesBefore >= 20);
     CHECK(maxPeak > -30.0);                          // something audible was measured
     CHECK(maxPeak <= 0.0);

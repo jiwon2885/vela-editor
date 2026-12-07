@@ -24,6 +24,11 @@ extern "C" {
 
 namespace vela {
 
+namespace detail {
+class Scaler;
+class ImagePool;
+}
+
 // 8-bit RGBA image, tightly packed (stride = width * 4).
 struct Image {
     int width = 0;
@@ -65,6 +70,9 @@ public:
     bool open(const std::string& utf8Path, std::string* error = nullptr, bool hardware = false);
     bool isOpen() const;
     bool usingHardware() const { return hw_; }
+    // Threads used for colour conversion/scaling (0 = default: one per hardware thread, up
+    // to 8). The output does not depend on it.
+    void setConversionThreads(int n) { convThreads_ = n; }
     const MediaInfo& info() const { return info_; }
 
     // Returns the frame displayed at source-local time t (the last frame whose
@@ -74,28 +82,41 @@ public:
     // Statistics for performance checks.
     int seekCount() const { return seeks_; }
     int decodedCount() const { return decoded_; }
+    // Cumulative wall time (profiling): packet read + decode, GPU->CPU download of hardware
+    // frames, colour conversion/scaling to RGBA (incl. rotation).
+    struct Timing {
+        double decodeMs = 0, transferMs = 0, convertMs = 0;
+        int transfers = 0, conversions = 0;
+    };
+    const Timing& timing() const { return timing_; }
 
 private:
     bool seekTo(Ticks t);
     AVFrame* decodeNext();  // returns owned frame or null at EOF/error
+    const AVFrame* downloadFrame(const AVFrame* f);  // system-memory pixels of f (hardware frames)
     ImagePtr convert(AVFrame* f, int maxW, int maxH);
     Ticks framePts(const AVFrame* f) const;
 
     AVFormatContext* fmt_ = nullptr;
     AVCodecContext* dec_ = nullptr;
     AVPacket* pkt_ = nullptr;
-    SwsContext* sws_ = nullptr;
+    std::unique_ptr<detail::Scaler> scaler_;
+    std::shared_ptr<detail::ImagePool> images_;  // recycled RGBA output buffers
+    int convThreads_ = 0;
     int stream_ = -1;
     Ticks origin_ = 0;  // stream pts (ticks) of local time 0
     MediaInfo info_;
 
     AVFrame* current_ = nullptr;  // last frame with pts <= requested time
     AVFrame* pending_ = nullptr;  // decoded look-ahead frame (pts > requested time)
+    AVFrame* swFrame_ = nullptr;  // downloaded copy of a hardware frame (reused buffer)
+    const void* swFramesCtx_ = nullptr;  // surface pool swFrame_'s buffer was sized for
     bool eof_ = false;
     ImagePtr cachedImage_;
     int cachedW_ = -1, cachedH_ = -1;
     Ticks cachedPts_ = INT64_MIN;
     int seeks_ = 0, decoded_ = 0;
+    Timing timing_;
     Ticks tolerance_ = 0;  // timestamp slack for coarse container time bases
     bool hw_ = false;
 };
