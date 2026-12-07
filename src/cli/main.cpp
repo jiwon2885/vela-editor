@@ -171,7 +171,7 @@ int cmdNewProject(std::vector<std::string> a) {
         }
         Asset asset;
         asset.id = proj.allocateId();
-        asset.path = m;
+        asset.path = pathToUtf8(std::filesystem::absolute(pathFromUtf8(m)).lexically_normal());  // never store cwd-relative paths
         asset.name = pathToUtf8(pathFromUtf8(m).filename());
         asset.info = r.info;
         if (proj.assets.empty() && r.info.hasVideo) {  // first clip defines the format unless overridden

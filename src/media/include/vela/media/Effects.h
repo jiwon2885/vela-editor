@@ -36,6 +36,8 @@ Effect makeEffect(const std::string& type);
 // Unknown or disabled effects leave the image unchanged. May set img.hasAlpha.
 void applyEffect(const Effect& e, Image& img, Ticks t);
 void applyEffects(const std::vector<Effect>& effects, Image& img, Ticks t);
+// Frees cached working buffers (blur scratch, up to 128 MB) e.g. when a project closes.
+void releaseEffectCaches();
 
 // ---- Scopes -------------------------------------------------------------------------
 enum class ScopeType { Histogram, Waveform, Vectorscope, RGBParade };

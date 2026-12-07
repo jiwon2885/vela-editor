@@ -417,9 +417,15 @@ const AVFrame* VideoDecoder::downloadFrame(const AVFrame* f) {
         swFramesCtx_ = frames;
     }
     if (av_hwframe_transfer_data(swFrame_, f, 0) < 0) {
+        // Retry once into a fresh buffer (e.g. the surface format changed after a decoder
+        // reinit that reused the same pool address), then give up for this frame.
         av_frame_unref(swFrame_);
         swFramesCtx_ = nullptr;
-        return nullptr;
+        if (av_hwframe_transfer_data(swFrame_, f, 0) < 0) {
+            av_frame_unref(swFrame_);
+            return nullptr;
+        }
+        swFramesCtx_ = frames;
     }
     timing_.transferMs += msSince(t0);
     ++timing_.transfers;
@@ -485,7 +491,7 @@ ImagePtr VideoDecoder::convert(AVFrame* f, int maxW, int maxH) {
     // Pixels come from the downloaded copy of a hardware frame; timing, aspect and colour
     // metadata from the decoded frame itself.
     const AVFrame* px = downloadFrame(f);
-    if (!px) return nullptr;
+    if (!px) return cachedImage_;  // GPU transfer failed (device reset...): hold the last picture
     const auto t0 = ProfClock::now();
     const int threads = convThreads_ > 0 ? convThreads_ : detail::defaultConversionThreads();
     SwsContext* sws = scaler_->prepare(px->width, px->height, px->format, w, h, AV_PIX_FMT_RGBA, SWS_BICUBIC, threads);

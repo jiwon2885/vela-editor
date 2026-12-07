@@ -217,6 +217,9 @@ int main(int argc, char** argv) {
                           &maximized})
         parser.addOption(*o);
     parser.process(app);
+    // Automated modes must never block on a modal dialog (missing media, recovery prompt).
+    if (parser.isSet(smoke) || parser.isSet(benchStartup) || parser.isSet(benchPlay) || parser.isSet(benchEdit))
+        app.setProperty("vela.nonInteractive", true);
 
     vela::MainWindow w;
     if (parser.isSet(maximized)) w.showMaximized();

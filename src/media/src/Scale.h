@@ -25,16 +25,28 @@ public:
     Scaler(const Scaler&) = delete;
     Scaler& operator=(const Scaler&) = delete;
 
-    // (Re)creates the context when any parameter changed. Null on failure.
+    // Returns a context for these parameters, reusing one of a few cached contexts
+    // (animated scales alternate sizes). `threads` is an upper bound: small outputs and
+    // freshly (re)created contexts during size churn run single-threaded, so animated
+    // sizes never spawn a new thread pool per frame. Thread count never changes output.
+    // Null on failure.
     SwsContext* prepare(int srcW, int srcH, int srcFormat, int dstW, int dstH, int dstFormat, int flags, int threads);
     // Converts `src` (reference-counted frame) into `dst` (reference-counted frame with
-    // buffers). Returns false on error.
+    // buffers) with the context returned by the last prepare(). Returns false on error.
     bool run(const AVFrame* src, AVFrame* dst);
-    SwsContext* context() const { return sws_; }
+    SwsContext* context() const { return current_; }
 
 private:
-    SwsContext* sws_ = nullptr;
-    int key_[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    struct Entry {
+        int key[7];
+        SwsContext* sws = nullptr;
+        uint64_t lastUse = 0;
+    };
+    static constexpr size_t kMaxContexts = 3;
+    Entry entries_[kMaxContexts];
+    SwsContext* current_ = nullptr;
+    uint64_t clock_ = 0;
+    uint64_t lastCreate_ = 0;  // clock_ value of the last context creation
 };
 
 // A reference-counted AVFrame that only views caller memory (nothing is freed or copied;

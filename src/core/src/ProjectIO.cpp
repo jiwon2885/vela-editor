@@ -388,6 +388,11 @@ IOResult projectFromJson(const std::string& text, Project& out, const fs::path& 
             a.info = mediaInfoFrom(ja.value("info", json::object()));
             if (ja.contains("marked")) a.marked = {ja["marked"].at(0).get<Ticks>(), ja["marked"].at(1).get<Ticks>()};
             std::error_code ec;
+            // A relative "path" (hand-written or older tools) means relative to the project file.
+            if (!a.path.empty() && pathFromUtf8(a.path).is_relative() && !baseDir.empty()) {
+                auto candidate = (baseDir / pathFromUtf8(a.path)).lexically_normal();
+                if (fs::exists(candidate, ec)) a.path = pathToUtf8(candidate);
+            }
             if (!fs::exists(pathFromUtf8(a.path), ec) && !a.relativePath.empty() && !baseDir.empty()) {
                 auto candidate = (baseDir / pathFromUtf8(a.relativePath)).lexically_normal();
                 if (fs::exists(candidate, ec)) a.path = pathToUtf8(candidate);

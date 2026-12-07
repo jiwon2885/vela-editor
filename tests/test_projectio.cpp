@@ -110,6 +110,19 @@ TEST_CASE("media is relinked relative to a moved project folder") {
     CHECK(pathFromUtf8(q.assets.at(1).path) == (moved / "media" / "a.mov").lexically_normal());
 }
 
+TEST_CASE("a relative media path is resolved against the project folder") {
+    auto dir = tempDir("relpath");
+    { std::ofstream(dir / "clip.mov") << "x"; }
+    Project p = sampleProject();
+    p.assets.at(1).path = "clip.mov";  // as written by hand or by older tools
+    p.assets.at(1).relativePath.clear();
+    REQUIRE(saveProject(p, dir / "p.vela"));
+    Project q;
+    REQUIRE(loadProject(dir / "p.vela", q));
+    CHECK(q.assets.at(1).online);
+    CHECK(pathFromUtf8(q.assets.at(1).path) == (dir / "clip.mov").lexically_normal());
+}
+
 TEST_CASE("missing media is reported offline, not fatal") {
     auto dir = tempDir("offline");
     Project p = sampleProject();

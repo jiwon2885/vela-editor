@@ -142,6 +142,27 @@ TEST_CASE("sequential decode returns every frame exactly once") {
         }
 }
 
+TEST_CASE("threaded conversion is bit-identical for HD (BT.709 path, >0.5 MP outputs)") {
+    // One output size per decoder so the threaded context is actually used (size churn
+    // and small outputs fall back to one thread by design).
+    auto path = makeClip("hd-threads.mp4", 12, 13, FrameRate(30, 1), VideoCodec::MPEG4, 1280, 720);
+    for (auto [w, h] : {std::pair{0, 0}, {1920, 1080}}) {
+        VideoDecoder one, many;
+        REQUIRE(one.open(path));
+        REQUIRE(many.open(path));
+        one.setConversionThreads(1);
+        many.setConversionThreads(6);
+        const FrameRate r = one.info().frameRate;
+        for (int f : {0, 5, 11}) {
+            auto a = one.frameAt(r.frameToTicks(f), w, h), b = many.frameAt(r.frameToTicks(f), w, h);
+            REQUIRE(a);
+            REQUIRE(b);
+            CHECK(a->width == b->width);
+            CHECK(a->pixels == b->pixels);
+        }
+    }
+}
+
 TEST_CASE("random seeks are frame-accurate") {
     auto path = makeClip("seek.mp4", 300, 2);
     VideoDecoder dec;

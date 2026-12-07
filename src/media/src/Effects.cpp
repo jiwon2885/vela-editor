@@ -442,16 +442,18 @@ public:
         return v;
     }
 
-private:
-    static constexpr size_t kMaxRetained = size_t(128) << 20;
+    // Shared cache (leaked on purpose: safe to use from any thread during process exit).
     static std::mutex& mutex() {
-        static std::mutex m;
-        return m;
+        static std::mutex* m = new std::mutex;
+        return *m;
     }
     static std::vector<std::vector<float>>& cache() {
-        static std::vector<std::vector<float>> c;
-        return c;
+        static auto* c = new std::vector<std::vector<float>>;
+        return *c;
     }
+
+private:
+    static constexpr size_t kMaxRetained = size_t(128) << 20;
     std::vector<float> v;
 };
 
@@ -1136,6 +1138,12 @@ bool loadCubeLut(const std::string& utf8Path, Lut3D& out, std::string* error) {
     out = std::move(lut);
     if (error) error->clear();
     return true;
+}
+
+void releaseEffectCaches() {
+    std::lock_guard l(FloatScratch::mutex());
+    FloatScratch::cache().clear();
+    FloatScratch::cache().shrink_to_fit();
 }
 
 }  // namespace vela

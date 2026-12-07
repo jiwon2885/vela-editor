@@ -21,6 +21,7 @@
 #include "Workspaces.h"
 
 #include "vela/interchange/Fcpxml.h"
+#include "vela/media/Effects.h"
 #include "vela/interchange/Srt.h"
 
 #include <QActionGroup>
@@ -775,6 +776,7 @@ void MainWindow::newProject() {
     playback_->pause();
     QFile::remove(autosavePath());
     cache_->clear();
+    releaseEffectCaches();
     doc_->newProject();
     playback_->seek(0);
 }
@@ -790,6 +792,7 @@ bool MainWindow::openFile(const QString& path) {
     playback_->pause();
     QString err;
     cache_->clear();
+    releaseEffectCaches();
     if (!doc_->open(path, &err)) {
         QMessageBox::critical(this, tr("Cannot Open Project"), err);
         return false;
@@ -797,9 +800,11 @@ bool MainWindow::openFile(const QString& path) {
     QSettings().setValue("lastDir", QFileInfo(path).absolutePath());
     int offline = 0;
     for (const auto& [id, a] : doc_->project().assets) offline += a.online ? 0 : 1;
-    if (offline)
-        QMessageBox::warning(this, tr("Missing Media"),
-                             tr("%1 media file(s) could not be found. They are shown in red and render as black.").arg(offline));
+    if (offline) {
+        const QString msg = tr("%1 media file(s) could not be found. They are shown in red and render as black.").arg(offline);
+        if (qApp->property("vela.nonInteractive").toBool()) statusBar()->showMessage(msg);  // automation: never block
+        else QMessageBox::warning(this, tr("Missing Media"), msg);
+    }
     playback_->seek(0);
     timeline_->zoomToFit();
     return true;
@@ -890,6 +895,7 @@ void MainWindow::importFcpxml() {
         if (asset.online)
             if (auto pr = probeMedia(asset.path); pr.ok) asset.info = pr.info;
     cache_->clear();
+    releaseEffectCaches();
     doc_->replaceProject(std::move(p));
     playback_->seek(0);
     timeline_->zoomToFit();
@@ -1007,6 +1013,7 @@ void MainWindow::autosave() {
 }
 
 void MainWindow::checkRecovery() {
+    if (qApp->property("vela.nonInteractive").toBool()) return;  // automation: leave autosaves for a real session
     QDir dir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/Autosave");
     auto files = dir.entryInfoList({"*.vela"}, QDir::Files, QDir::Time);
     for (const auto& fi : files) {

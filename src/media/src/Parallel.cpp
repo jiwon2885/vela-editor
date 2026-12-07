@@ -112,9 +112,12 @@ int configuredThreads() {
     return int(std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
 }
 
+// Deliberately leaked: idle workers blocked on a condition variable are harmless at exit,
+// whereas destroying (joining) them during static destruction could race late callers or
+// deadlock under the Windows loader lock if this code ever lives in a DLL.
 Pool& pool() {
-    static Pool p(configuredThreads());
-    return p;
+    static Pool* p = new Pool(configuredThreads());
+    return *p;
 }
 
 }  // namespace
