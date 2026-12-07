@@ -30,13 +30,13 @@ inline QColor primaryLaneBg() { return {33, 33, 37}; }
 inline QColor rulerBg() { return {40, 40, 45}; }
 inline QColor rulerLine() { return {86, 86, 94}; }
 inline QColor rulerText() { return {170, 170, 178}; }
-inline QColor clipVideo() { return {52, 92, 150}; }
+inline QColor clipVideo() { return {58, 98, 156}; }
 inline QColor clipAudio() { return {48, 120, 88}; }
 inline QColor clipGap() { return {46, 46, 50}; }
 inline QColor clipOffline() { return {140, 46, 46}; }
 inline QColor clipText() { return {236, 238, 242}; }
 inline QColor textDim() { return {140, 140, 148}; }
-inline QColor selection() { return {242, 170, 60}; }
+inline QColor selection() { return {247, 196, 32}; }  // Final Cut Pro's selection yellow
 inline QColor stem() { return {150, 150, 160}; }
 inline QColor playhead() { return {238, 238, 240}; }
 inline QColor skimmer() { return {226, 92, 82}; }

@@ -184,6 +184,14 @@ public:
     EditResult setTitle(ObjectId id, const TitleSettings& t);
     Clip makeTitle(const std::string& text, Ticks duration);
     EditResult duplicateAfter(ObjectId id);              // copy placed right after original
+    // Copy / paste (Cmd+C / Cmd+V / Option+V). copyClips returns copies of the clips in
+    // timeline order; clips connected to a copied clip travel with it (and are not listed
+    // again). pasteInsert inserts them one after another into the primary storyline at `at`
+    // (Cmd+V); pasteConnected connects them at `at`, keeping their relative timing (Option+V).
+    // Pasted clips get new ids. Gaps are not copied.
+    std::vector<Clip> copyClips(const std::vector<ObjectId>& ids) const;
+    EditResult pasteInsert(std::vector<Clip> clips, Ticks at);
+    EditResult pasteConnected(std::vector<Clip> clips, Ticks at);
 
     // ---- compound clips (§3.2) ----------------------------------------------------
     // Option-G. From a contiguous range of storyline items of this sequence's primary

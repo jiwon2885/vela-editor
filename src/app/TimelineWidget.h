@@ -49,6 +49,9 @@ public:
     // Where the clip is painted right now: differs from clipRectFor only while it glides.
     QRectF paintedClipRect(ObjectId id) const;
     double pixelsPerSecond() const { return pxPerSecond_; }
+    // Zoom to `px` pixels per second around the playhead (toolbar zoom slider), unanimated.
+    void setZoom(double px);
+    static constexpr double kMinZoom = 0.5, kMaxZoom = 4000.0;  // pixels per second
     double scrollPosition() const { return scrollX_; }
     // Zoom and scroll as painted right now (equal to the above when no view animation runs).
     double paintedPixelsPerSecond() const;
@@ -76,6 +79,8 @@ signals:
     void skimEnded();
     // Double-click on a compound clip (FCP: opens it in the timeline).
     void compoundOpenRequested(qint64 clipId);
+    void zoomChanged(double pixelsPerSecond);  // final value of every zoom change
+    void contextMenuRequested(const QPoint& globalPos, bool onClip);  // right-click (clip selected first)
 
 protected:
     bool event(QEvent*) override;  // native gestures: trackpad pinch zoom (macOS)
@@ -87,6 +92,7 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent*) override;
     void wheelEvent(QWheelEvent*) override;
     void leaveEvent(QEvent*) override;
+    void contextMenuEvent(QContextMenuEvent*) override;
     void dragEnterEvent(QDragEnterEvent*) override;
     void dragMoveEvent(QDragMoveEvent*) override;
     void dragLeaveEvent(QDragLeaveEvent*) override;
@@ -94,11 +100,15 @@ protected:
 
 private:
     PaintStats paintStats_;
-    enum class Drag { None, Scrub, TrimStart, TrimEnd, Roll, MovePrimary, MoveConnected, Slip, Slide, Pending, RangeSelect };
+    enum class Drag {
+        None, Scrub, TrimStart, TrimEnd, Roll, MovePrimary, MoveConnected, Slip, Slide, Pending, RangeSelect,
+        MarqueePending, Marquee,     // box selection from an empty area
+        Volume, FadeIn, FadeOut,     // volume line and audio fade handles on a clip
+    };
     struct Hit {
         ObjectId id = 0;
         PlacedClip placed;
-        enum Part { Body, StartEdge, EndEdge } part = Body;
+        enum Part { Body, StartEdge, EndEdge, VolumeLine, FadeInHandle, FadeOutHandle } part = Body;
     };
 
     double xOf(Ticks t) const;
@@ -133,6 +143,15 @@ private:
     Drag pendingDrag_ = Drag::None;
     Hit dragHit_;
     QPointF pressPos_;
+    QString dragInfo_;             // feedback next to the pointer while dragging (delta, duration, dB)
+    QPointF dragInfoPos_;
+    QRectF marquee_;               // box selection being dragged (empty when none)
+    std::set<ObjectId> marqueeBase_;  // selection kept while box-selecting with Ctrl/Shift
+    // Audio band of a clip as painted (bottom part of clips with video, all of audio-only
+    // clips below the name line); false when the clip has no audio band.
+    bool audioBand(const PlacedClip& pc, const QRectF& body, QRectF* band) const;
+    static double volumeY(const QRectF& band, double db);
+    static double dbAtY(const QRectF& band, double y);
     Ticks pressTime_ = 0;
     Ticks snapLine_ = -1;
     double hoverX_ = -1;

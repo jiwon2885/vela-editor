@@ -52,8 +52,8 @@ QString formatDuration(double secs) {
 
 }  // namespace
 
-ExportDialog::ExportDialog(SnapshotPtr snapshot, QString defaultPath, QWidget* parent)
-    : QDialog(parent), snap_(std::move(snapshot)) {
+ExportDialog::ExportDialog(SnapshotPtr snapshot, QString defaultPath, QWidget* parent, TimeRange selection)
+    : QDialog(parent), snap_(std::move(snapshot)), selection_(selection) {
     setWindowTitle(tr("Export"));
     setMinimumWidth(520);
     const auto& seq = snap_->sequence();
@@ -87,13 +87,24 @@ ExportDialog::ExportDialog(SnapshotPtr snapshot, QString defaultPath, QWidget* p
     size_ = new QComboBox;
     size_->setObjectName("exportSize");
     size_->addItem(tr("Sequence (%1×%2)").arg(seq.format.width).arg(seq.format.height), QSize(0, 0));
-    for (QSize s : {QSize(1280, 720), QSize(1920, 1080), QSize(3840, 2160)}) {
-        if (s.width() == seq.format.width && s.height() == seq.format.height) continue;
-        // Keep the sequence aspect ratio.
-        int h = int(std::lround(double(s.width()) * seq.format.height / seq.format.width)) & ~1;
-        size_->addItem(QString("%1×%2").arg(s.width()).arg(h), QSize(s.width(), h));
+    // 720p / 1080p / 4K name the short side, in the sequence's shape (a vertical short at
+    // "1080p" is 1080×1920, not 1920×1080).
+    for (int shortSide : {720, 1080, 2160}) {
+        const QSize sz = sizeForShortSide(shortSide);
+        if (sz.width() == seq.format.width && sz.height() == seq.format.height) continue;
+        const QString name = shortSide == 2160 ? QStringLiteral("4K") : QStringLiteral("%1p").arg(shortSide);
+        size_->addItem(QStringLiteral("%1 (%2×%3)").arg(name).arg(sz.width()).arg(sz.height()), sz);
     }
     form->addRow(tr("Resolution"), size_);
+    range_ = new QComboBox;
+    range_->setObjectName("exportRange");
+    range_->addItem(tr("Entire timeline"), false);
+    if (selection_.duration > 0) {
+        range_->addItem(tr("Selected range (%1)").arg(QString::fromStdString(formatTimecode(selection_.duration, seq.format.frameRate))),
+                        true);
+        range_->setCurrentIndex(1);  // like Final Cut Pro: a range selection exports just that range
+    }
+    form->addRow(tr("Range"), range_);
     form->addRow(tr("Frame rate"), new QLabel(QString::fromStdString(seq.format.frameRate.toString()) + " fps"));
 
     bitrate_ = new QSpinBox;
@@ -202,12 +213,23 @@ void ExportDialog::rebuildPresets(const QString& select) {
     deletePreset_->setEnabled(sel > 0 && !presets_[size_t(sel - 1)].builtIn);
 }
 
+QSize ExportDialog::sizeForShortSide(int shortSide) const {
+    const auto& f = snap_->sequence().format;
+    if (f.width <= 0 || f.height <= 0) return {shortSide * 16 / 9 & ~1, shortSide};
+    if (f.height > f.width) return {shortSide, int(std::lround(double(shortSide) * f.height / f.width)) & ~1};
+    return {int(std::lround(double(shortSide) * f.width / f.height)) & ~1, shortSide};
+}
+
 void ExportDialog::applyPreset(const ExportPreset& p) {
     int ci = codec_->findData(int(p.codec));
     if (ci >= 0 && !codec_->itemText(ci).endsWith(tr(" — unavailable"))) codec_->setCurrentIndex(ci);
-    int si = size_->findData(p.size);
-    if (si < 0 && p.size.width() > 0 && p.size.height() > 0) {  // a user size not in the list
-        size_->addItem(QString("%1×%2").arg(p.size.width()).arg(p.size.height()), p.size);
+    // Built-in presets name a quality class (1080p...): apply it in the sequence's shape.
+    const QSize want = p.builtIn && p.size.width() > 0 && p.size.height() > 0
+                           ? sizeForShortSide(std::min(p.size.width(), p.size.height()))
+                           : p.size;
+    int si = want == QSize(snap_->sequence().format.width, snap_->sequence().format.height) ? 0 : size_->findData(want);
+    if (si < 0 && want.width() > 0 && want.height() > 0) {  // a user size not in the list
+        size_->addItem(QString("%1×%2").arg(want.width()).arg(want.height()), want);
         si = size_->count() - 1;
     }
     size_->setCurrentIndex(si >= 0 ? si : 0);  // same as sequence size => "Sequence"
@@ -291,6 +313,7 @@ ExportSettings ExportDialog::settings() const {
     int ab = audio_->currentData().toInt();
     s.audioCodec = ab > 0 ? AudioCodec::AAC : AudioCodec::None;
     s.audioBitrate = ab;
+    if (range_->currentData().toBool()) s.range = selection_;
     return s;
 }
 

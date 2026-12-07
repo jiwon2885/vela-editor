@@ -54,6 +54,7 @@
 #include <QPushButton>
 #include <QSettings>
 #include <QSignalBlocker>
+#include <QSlider>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStandardPaths>
@@ -439,7 +440,15 @@ void MainWindow::buildActions() {
     undoAct_ = add(edit, tr("&Undo"), QKeySequence::Undo, [this] { doc_->undo(); });
     redoAct_ = add(edit, tr("&Redo"), QKeySequence("Ctrl+Shift+Z"), [this] { doc_->redo(); });
     edit->addSeparator();
+    cutAct_ = add(edit, tr("Cu&t"), QKeySequence::Cut, [this] {
+        if (copySelection()) deleteSelection(0);
+    });
+    copyAct_ = add(edit, tr("&Copy"), QKeySequence::Copy, [this] { copySelection(); });
+    pasteAct_ = add(edit, tr("&Paste"), QKeySequence::Paste, [this] { paste(false); });
+    pasteConnectedAct_ = add(edit, tr("Paste as Connected Clip"), QKeySequence("Alt+V"), [this] { paste(true); });
+    edit->addSeparator();
     QAction* del = add(edit, tr("&Delete"), QKeySequence(Qt::Key_Delete), [this] { deleteSelection(0); });
+    deleteAct_ = del;
     del->setShortcuts({QKeySequence(Qt::Key_Delete), QKeySequence(Qt::Key_Backspace)});
     add(edit, tr("Replace with &Gap"), QKeySequence("Shift+Del"), [this] { deleteSelection(1); });
     add(edit, tr("Delete, Keep Connected Clips"), QKeySequence("Alt+Del"), [this] { deleteSelection(2); });
@@ -492,7 +501,7 @@ void MainWindow::buildActions() {
             report(doc_->edit(tr("Break Apart"), [id](Timeline& t) { return t.breakApart(id); }));
     });
     clip->addSeparator();
-    add(clip, tr("New Compound Clip"), QKeySequence("Alt+G"), [this] { newCompoundClip(); });
+    compoundAct_ = add(clip, tr("New Compound Clip"), QKeySequence("Alt+G"), [this] { newCompoundClip(); });
     add(clip, tr("Open Compound Clip"), QKeySequence(), [this] {
         ObjectId id = clipUnderPlayhead();
         if (!doc_->openCompound(id)) statusBar()->showMessage(tr("Select a compound clip to open"), 3000);
@@ -523,14 +532,15 @@ void MainWindow::buildActions() {
         for (ObjectId id : std::vector<ObjectId>(doc_->selection().begin(), doc_->selection().end()))
             report(doc_->edit(tr("Overwrite to Primary"), [id](Timeline& t) { return t.overwriteToPrimary(id); }));
     });
-    add(clip, tr("Detach Audio"), QKeySequence("Ctrl+Alt+S"), [this] {
+    enableAct_ = add(clip, tr("Enable/Disable Clip"), QKeySequence(Qt::Key_V), [this] { toggleClipsEnabled(); });
+    detachAudioAct_ = add(clip, tr("Detach Audio"), QKeySequence("Ctrl+Alt+S"), [this] {
         for (ObjectId id : std::vector<ObjectId>(doc_->selection().begin(), doc_->selection().end()))
             report(doc_->edit(tr("Detach Audio"), [id](Timeline& t) { return t.detachAudio(id); }));
     });
     clip->addSeparator();
-    add(clip, tr("Add Cross Dissolve"), QKeySequence("Ctrl+T"), [this] { addCrossDissolve(); });
+    dissolveAct_ = add(clip, tr("Add Cross Dissolve"), QKeySequence("Ctrl+T"), [this] { addCrossDissolve(); });
     add(clip, tr("Fade Audio In/Out"), QKeySequence(), [this] { fadeAudio(); });
-    QMenu* retime = clip->addMenu(tr("Retime"));
+    QMenu* retime = retimeMenu_ = clip->addMenu(tr("Retime"));
     add(retime, tr("Normal Speed (100%)"), QKeySequence("Shift+N"), [this] { retimeSelection({1, 1}, tr("Normal Speed")); });
     add(retime, tr("Slow 50%"), QKeySequence(), [this] { retimeSelection({1, 2}, tr("Slow 50%")); });
     add(retime, tr("Fast 200%"), QKeySequence(), [this] { retimeSelection({2, 1}, tr("Fast 200%")); });
@@ -597,10 +607,10 @@ void MainWindow::buildActions() {
     snapAct_ = add(view, tr("Snapping"), QKeySequence(Qt::Key_N), [this] { timeline_->setSnapping(snapAct_->isChecked()); });
     snapAct_->setCheckable(true);
     snapAct_->setChecked(true);
-    QAction* skimAct = add(view, tr("Skimming"), QKeySequence(Qt::Key_S), [] {});
-    skimAct->setCheckable(true);
-    skimAct->setChecked(true);
-    connect(skimAct, &QAction::toggled, timeline_, &TimelineWidget::setSkimming);
+    skimAct_ = add(view, tr("Skimming"), QKeySequence(Qt::Key_S), [] {});
+    skimAct_->setCheckable(true);
+    skimAct_->setChecked(true);
+    connect(skimAct_, &QAction::toggled, timeline_, &TimelineWidget::setSkimming);
     // Interface motion (Motion.h): timeline glides, fades and smooth zoom/scroll. Persisted.
     QAction* motionAct = add(view, tr("Interface Animations"), QKeySequence(), [] {});
     motionAct->setCheckable(true);
@@ -734,18 +744,6 @@ void MainWindow::buildActions() {
     tbar->addAction(bladeToolAct_);
     tbar->addAction(rangeToolAct_);
     tbar->addSeparator();
-    tbar->addAction(snapAct_);
-    tbar->addSeparator();
-    QAction* zi = tbar->addAction(icons::icon(icons::Id::ZoomIn), tr("Zoom +"));
-    zi->setToolTip(tr("Zoom in (Ctrl+=)"));
-    connect(zi, &QAction::triggered, timeline_, &TimelineWidget::zoomIn);
-    QAction* zo = tbar->addAction(icons::icon(icons::Id::ZoomOut), tr("Zoom −"));
-    zo->setToolTip(tr("Zoom out (Ctrl+-)"));
-    connect(zo, &QAction::triggered, timeline_, &TimelineWidget::zoomOut);
-    QAction* zf = tbar->addAction(icons::icon(icons::Id::ZoomFit), tr("Fit"));
-    zf->setToolTip(tr("Zoom to fit (Shift+Z)"));
-    connect(zf, &QAction::triggered, timeline_, &TimelineWidget::zoomToFit);
-    tbar->addSeparator();
     // Compound clip navigation: back button and the path of opened compound clips.
     compoundBack_ = new QToolButton;
     compoundBack_->setObjectName("compoundBack");
@@ -765,6 +763,49 @@ void MainWindow::buildActions() {
     sequenceCombo_->setSizeAdjustPolicy(QComboBox::AdjustToContents);
     tbar->addWidget(sequenceCombo_);
     connect(sequenceCombo_, &QComboBox::activated, this, [this](int i) { switchSequence(i); });
+    // Final Cut Pro's timeline bar: tools on the left, the sequence and its duration in the
+    // middle, skimming / snapping and the zoom slider on the right.
+    auto spacer = [] {
+        auto* w = new QWidget;
+        w->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        return w;
+    };
+    tbar->addWidget(spacer());
+    timelineInfo_ = new QLabel;
+    timelineInfo_->setObjectName("timelineInfo");
+    timelineInfo_->setStyleSheet("color: #b4b4bc;");
+    tbar->addWidget(timelineInfo_);
+    tbar->addWidget(spacer());
+    decorate(skimAct_, icons::Id::Skimming, tr("Skimming (S)"));
+    tbar->addAction(skimAct_);
+    tbar->addAction(snapAct_);
+    tbar->addSeparator();
+    QAction* zo = tbar->addAction(icons::icon(icons::Id::ZoomOut), tr("Zoom Out"));
+    zo->setToolTip(tr("Zoom out (Ctrl+-)"));
+    connect(zo, &QAction::triggered, timeline_, &TimelineWidget::zoomOut);
+    zoomSlider_ = new QSlider(Qt::Horizontal);
+    zoomSlider_->setObjectName("timelineZoom");
+    zoomSlider_->setRange(0, 1000);
+    zoomSlider_->setFixedWidth(120);
+    zoomSlider_->setToolTip(tr("Timeline zoom"));
+    tbar->addWidget(zoomSlider_);
+    QAction* zi = tbar->addAction(icons::icon(icons::Id::ZoomIn), tr("Zoom In"));
+    zi->setToolTip(tr("Zoom in (Ctrl+=)"));
+    connect(zi, &QAction::triggered, timeline_, &TimelineWidget::zoomIn);
+    QAction* zf = tbar->addAction(icons::icon(icons::Id::ZoomFit), tr("Fit"));
+    zf->setToolTip(tr("Zoom to fit (Shift+Z)"));
+    connect(zf, &QAction::triggered, timeline_, &TimelineWidget::zoomToFit);
+    // The slider is logarithmic over the timeline's zoom range and follows every zoom change.
+    const double lmin = std::log(TimelineWidget::kMinZoom), lmax = std::log(TimelineWidget::kMaxZoom);
+    auto syncZoom = [this, lmin, lmax](double px) {
+        QSignalBlocker b(zoomSlider_);
+        zoomSlider_->setValue(int(std::lround((std::log(px) - lmin) / (lmax - lmin) * 1000.0)));
+    };
+    connect(timeline_, &TimelineWidget::zoomChanged, this, syncZoom);
+    connect(zoomSlider_, &QSlider::valueChanged, this, [this, lmin, lmax](int v) {
+        timeline_->setZoom(std::exp(lmin + (lmax - lmin) * v / 1000.0));
+    });
+    syncZoom(timeline_->pixelsPerSecond());
     connect(doc_, &Document::sequencesChanged, this, [this] {
         navPlayheads_.clear();
         rebuildSequenceUi();
@@ -791,6 +832,7 @@ void MainWindow::buildActions() {
         timeline_->zoomToFit();
         playback_->seek(t);
     });
+    connect(timeline_, &TimelineWidget::contextMenuRequested, this, &MainWindow::showTimelineMenu);
     connect(timeline_, &TimelineWidget::compoundOpenRequested, this, [this](qint64 id) {
         if (!doc_->openCompound(ObjectId(id))) statusBar()->showMessage(tr("Not a compound clip"), 3000);
     });
@@ -896,7 +938,12 @@ void MainWindow::updateActions() {
 void MainWindow::updateTimecode(Ticks t) {
     const auto& seq = doc_->sequence();
     timecode_->setText(QString::fromStdString(formatTimecode(t, seq.format.frameRate)));
-    durationLabel_->setText(" / " + QString::fromStdString(formatTimecode(sequenceDuration(seq), seq.format.frameRate)));
+    const QString total = QString::fromStdString(formatTimecode(sequenceDuration(seq), seq.format.frameRate));
+    durationLabel_->setText(" / " + total);
+    if (timelineInfo_) {
+        const QString info = QString::fromStdString(seq.name) + QStringLiteral("   ") + total;
+        if (timelineInfo_->text() != info) timelineInfo_->setText(info);
+    }
 }
 
 bool MainWindow::setPreviewQuality(double factor) {
@@ -1034,7 +1081,7 @@ void MainWindow::exportMovie() {
     QString base = doc_->filePath().isEmpty() ? QDir::homePath() + "/Untitled"
                                               : QFileInfo(doc_->filePath()).absolutePath() + "/" +
                                                     QFileInfo(doc_->filePath()).completeBaseName();
-    ExportDialog dlg(doc_->snapshot(), base + ".mp4", this);
+    ExportDialog dlg(doc_->snapshot(), base + ".mp4", this, doc_->timelineRange());
     if (dlg.exec() != QDialog::Accepted) return;
     if (dlg.addToQueue()) {
         QString err;
@@ -1387,6 +1434,80 @@ void MainWindow::markClipRange() {
 Ticks MainWindow::editTime() const {
     Ticks s = timeline_->skimTime();
     return s >= 0 ? s : playback_->position();
+}
+
+bool MainWindow::copySelection() {
+    std::vector<ObjectId> ids(doc_->selection().begin(), doc_->selection().end());
+    clipboard_ = ids.empty() ? std::vector<Clip>{} : doc_->timeline().copyClips(ids);
+    clipboardEpoch_ = doc_->snapshot()->projectEpoch;
+    if (clipboard_.empty()) {
+        statusBar()->showMessage(tr("Select clips to copy"), 3000);
+        return false;
+    }
+    statusBar()->showMessage(tr("%n clip(s) copied", nullptr, int(clipboard_.size())), 3000);
+    return true;
+}
+
+void MainWindow::paste(bool connected) {
+    if (clipboard_.empty() || clipboardEpoch_ != doc_->snapshot()->projectEpoch) {
+        statusBar()->showMessage(tr("Nothing to paste: copy clips of this project first"), 3000);
+        return;
+    }
+    const Ticks at = editTime();
+    std::vector<Clip> clips = clipboard_;
+    report(doc_->edit(connected ? tr("Paste as Connected Clip") : tr("Paste"), [&](Timeline& t) {
+        return connected ? t.pasteConnected(std::move(clips), at) : t.pasteInsert(std::move(clips), at);
+    }));
+}
+
+void MainWindow::toggleClipsEnabled() {
+    std::vector<ObjectId> ids;
+    bool anyEnabled = false;
+    std::set<ObjectId> want = doc_->selection();
+    if (want.empty())
+        if (ObjectId id = clipUnderPlayhead()) want.insert(id);
+    for (const auto& pc : layoutSequence(doc_->sequence()))
+        if (want.count(pc.clip->id) && !pc.clip->isGap() && !pc.clip->isStoryline()) {
+            ids.push_back(pc.clip->id);
+            anyEnabled = anyEnabled || pc.clip->settings.enabled;
+        }
+    if (ids.empty()) return;
+    const bool enable = !anyEnabled;  // like Final Cut Pro: any enabled clip -> disable all
+    report(doc_->edit(enable ? tr("Enable Clip") : tr("Disable Clip"), [&](Timeline& t) -> EditResult {
+        for (ObjectId id : ids) {
+            auto pc = t.find(id);
+            if (!pc) return EditResult::fail("Clip not found");
+            ClipSettings st = pc->clip->settings;
+            st.enabled = enable;
+            if (EditResult r = t.setClipSettings(id, st); !r) return r;
+        }
+        return {};
+    }));
+}
+
+void MainWindow::showTimelineMenu(const QPoint& globalPos, bool onClip) {
+    QMenu menu(this);
+    if (onClip) {
+        menu.addAction(cutAct_);
+        menu.addAction(copyAct_);
+    }
+    menu.addAction(pasteAct_);
+    menu.addAction(pasteConnectedAct_);
+    if (onClip) {
+        menu.addAction(deleteAct_);
+        menu.addSeparator();
+        menu.addAction(enableAct_);
+        menu.addAction(detachAudioAct_);
+        menu.addAction(compoundAct_);
+        menu.addAction(dissolveAct_);
+        menu.addMenu(retimeMenu_);
+    }
+    const bool canPaste = !clipboard_.empty() && clipboardEpoch_ == doc_->snapshot()->projectEpoch;
+    pasteAct_->setEnabled(canPaste);
+    pasteConnectedAct_->setEnabled(canPaste);
+    menu.exec(globalPos);
+    pasteAct_->setEnabled(true);
+    pasteConnectedAct_->setEnabled(true);
 }
 
 ObjectId MainWindow::clipUnderPlayhead() const {

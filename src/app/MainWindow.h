@@ -11,6 +11,7 @@ class QAction;
 class QSplitter;
 class QComboBox;
 class QToolButton;
+class QSlider;
 class QTabWidget;
 class QMenu;
 
@@ -103,6 +104,10 @@ private:
     void updateTitle();
     void updateViewerTitle();  // viewer title bar: sequence, or the source clip shown
     void setColorBarVisible(bool on);  // View > Color Adjustments
+    bool copySelection();                // Edit > Copy (in-app clipboard of this project)
+    void paste(bool connected);          // Edit > Paste / Paste as Connected Clip
+    void toggleClipsEnabled();           // Clip > Enable/Disable Clip (V)
+    void showTimelineMenu(const QPoint& globalPos, bool onClip);
     void updateActions();
     void updateTimecode(Ticks t);
     bool maybeSave();
@@ -195,6 +200,15 @@ private:
     std::vector<Ticks> navPlayheads_;  // parent playheads while compound clips are open
     QMenu* sequencesMenu_ = nullptr;
     QAction* scopesAct_ = nullptr;
+    QAction* skimAct_ = nullptr;
+    QAction *cutAct_ = nullptr, *copyAct_ = nullptr, *pasteAct_ = nullptr, *pasteConnectedAct_ = nullptr;
+    QAction *deleteAct_ = nullptr, *enableAct_ = nullptr, *detachAudioAct_ = nullptr, *compoundAct_ = nullptr;
+    QAction* dissolveAct_ = nullptr;
+    QMenu* retimeMenu_ = nullptr;
+    std::vector<Clip> clipboard_;      // copied clips (this project's assets)
+    uint64_t clipboardEpoch_ = 0;      // project the clipboard belongs to
+    QLabel* timelineInfo_ = nullptr;   // timeline bar: sequence name and duration
+    QSlider* zoomSlider_ = nullptr;
     QAction* browserAct_ = nullptr;
     QAction* inspectorAct_ = nullptr;
     QAction* metersAct_ = nullptr;

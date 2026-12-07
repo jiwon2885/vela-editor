@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <functional>
 #include <iterator>
 #include <set>
 
@@ -1111,6 +1112,72 @@ EditResult Timeline::duplicateAfter(ObjectId id) {
         attachAt(std::move(copy), placed->range.end(), true);
     }
     normalizePrimary();
+    return {};
+}
+
+// ---------------------------------------------------------------------------------
+// Copy / paste
+// ---------------------------------------------------------------------------------
+
+std::vector<Clip> Timeline::copyClips(const std::vector<ObjectId>& ids) const {
+    const std::set<ObjectId> want(ids.begin(), ids.end());
+    std::vector<std::pair<Ticks, Clip>> picked;
+    // Absolute start of every clip, and whether an ancestor is picked (it then travels inside).
+    std::function<void(const Clip&, Ticks, bool)> walk = [&](const Clip& c, Ticks absStart, bool ancestorPicked) {
+        const bool pick = !ancestorPicked && want.count(c.id) && !c.isGap() && !c.isStoryline();
+        if (pick) {
+            Clip copy = c;
+            copy.transitionOut = 0;  // a transition belongs to its edit point
+            picked.push_back({absStart, std::move(copy)});
+        }
+        for (const Clip& a : c.anchored) walk(a, absStart + (a.offset - c.start), ancestorPicked || pick);
+        if (c.isStoryline()) {
+            Ticks t = absStart;
+            for (const Clip& sp : c.spine) {
+                walk(sp, t, ancestorPicked || pick);
+                t += sp.duration;
+            }
+        }
+    };
+    Ticks t = 0;
+    for (const Clip& c : seq_.primary) {
+        walk(c, t, false);
+        t += c.duration;
+    }
+    std::stable_sort(picked.begin(), picked.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<Clip> out;
+    out.reserve(picked.size());
+    for (auto& [start, c] : picked) {
+        c.offset = start;  // absolute start (relative timing for pasteConnected)
+        out.push_back(std::move(c));
+    }
+    return out;
+}
+
+EditResult Timeline::pasteInsert(std::vector<Clip> clips, Ticks at) {
+    if (clips.empty()) return EditResult::fail("Nothing to paste");
+    at = seq_.format.frameRate.roundToFrame(std::max<Ticks>(0, at));
+    for (Clip& c : clips) {
+        if (c.isStoryline()) return EditResult::fail("Nothing to paste");
+        reassignIds(c, nextId_);
+        const Ticks len = c.duration;
+        if (EditResult r = insert(std::move(c), at); !r) return r;
+        at += len;
+    }
+    return {};
+}
+
+EditResult Timeline::pasteConnected(std::vector<Clip> clips, Ticks at) {
+    if (clips.empty()) return EditResult::fail("Nothing to paste");
+    at = seq_.format.frameRate.roundToFrame(std::max<Ticks>(0, at));
+    const Ticks first = clips.front().offset;
+    for (Clip& c : clips) {
+        if (c.isStoryline()) return EditResult::fail("Nothing to paste");
+        reassignIds(c, nextId_);
+        const Ticks where = at + (c.offset - first);
+        const int lane = c.lane != 0 ? c.lane : 1;
+        if (EditResult r = connect(std::move(c), where, lane); !r) return r;
+    }
     return {};
 }
 

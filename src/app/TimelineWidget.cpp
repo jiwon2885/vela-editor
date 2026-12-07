@@ -8,6 +8,7 @@
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QNativeGestureEvent>
+#include <QContextMenuEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QWheelEvent>
@@ -21,8 +22,8 @@ namespace vela {
 namespace {
 constexpr int kRulerH = 26;
 constexpr int kTopPad = 10;
-constexpr int kConnH = 34;
-constexpr int kPrimaryH = 58;
+constexpr int kConnH = 46;
+constexpr int kPrimaryH = 72;
 constexpr int kLaneGap = 4;
 constexpr int kEdgePx = 7;
 constexpr int kSnapPx = 8;
@@ -143,6 +144,30 @@ QRectF TimelineWidget::clipRectFor(ObjectId id) const {
     return {};
 }
 
+bool TimelineWidget::audioBand(const PlacedClip& pc, const QRectF& body, QRectF* band) const {
+    const Clip& c = *pc.clip;
+    if (c.kind != ClipKind::Media || body.height() <= 30) return false;
+    const Asset* a = doc_->project().findAsset(c.assetId);
+    if (!a || !a->online || !a->info.hasAudio) return false;
+    const double top = a->info.hasVideo ? body.top() + 1 : body.top() + 16;
+    const double waveH = a->info.hasVideo ? std::round(body.height() * 0.34) : body.bottom() - top - 1;
+    if (waveH < 8) return false;
+    *band = QRectF(body.left(), body.bottom() - 1 - waveH, body.width(), waveH);
+    return true;
+}
+
+// Volume line position: 0 dB at three quarters of the band, +12 dB at the top, -36 dB and
+// below at the bottom (linear in dB, like Final Cut Pro's line).
+double TimelineWidget::volumeY(const QRectF& band, double db) {
+    const double norm = std::clamp(0.75 + db / 48.0, 0.0, 1.0);
+    return band.bottom() - 2 - norm * (band.height() - 4);
+}
+
+double TimelineWidget::dbAtY(const QRectF& band, double y) {
+    const double norm = std::clamp((band.bottom() - 2 - y) / std::max(1.0, band.height() - 4), 0.0, 1.0);
+    return norm <= 0.0 ? -96.0 : (norm - 0.75) * 48.0;
+}
+
 std::optional<TimelineWidget::Hit> TimelineWidget::hitTest(QPointF p) const {
     auto placed = layoutSequence(doc_->sequence());
     // Connected clips are drawn on top: test them first.
@@ -163,6 +188,27 @@ std::optional<TimelineWidget::Hit> TimelineWidget::hitTest(QPointF p) const {
         Hit h;
         h.id = pc.clip->id;
         h.placed = pc;
+        // Select tool: the fade handles (top corners of the audio band) and the volume line.
+        QRectF band;
+        if (tool_ == EditTool::Select && audioBand(pc, r.adjusted(0.5, 0.5, -0.5, -0.5), &band) && band.adjusted(0, -4, 0, 0).contains(p)) {
+            const Clip& c = *pc.clip;
+            const double xin = r.left() + ticksToSeconds(c.settings.fadeIn) * pxPerSecond_ + 4;
+            const double xout = r.right() - ticksToSeconds(c.settings.fadeOut) * pxPerSecond_ - 4;
+            if (std::abs(p.y() - (band.top() + 4)) <= 6) {
+                if (std::abs(p.x() - xin) <= 6) {
+                    h.part = Hit::FadeInHandle;
+                    return h;
+                }
+                if (std::abs(p.x() - xout) <= 6) {
+                    h.part = Hit::FadeOutHandle;
+                    return h;
+                }
+            }
+            if (std::abs(p.y() - volumeY(band, c.settings.volumeDb)) <= 3 && p.x() > r.left() + kEdgePx && p.x() < r.right() - kEdgePx) {
+                h.part = Hit::VolumeLine;
+                return h;
+            }
+        }
         if (r.width() > 3 * kEdgePx) {
             if (p.x() < r.left() + kEdgePx) h.part = Hit::StartEdge;
             else if (p.x() > r.right() - kEdgePx) h.part = Hit::EndEdge;
@@ -304,7 +350,8 @@ void TimelineWidget::setView(double px, double scroll, double anchorX, double an
     double px0, sc0;
     displayView(now, &px0, &sc0);
     programmaticScroll_ = true;
-    pxPerSecond_ = std::clamp(px, 0.5, 4000.0);
+    const double oldPx = pxPerSecond_;
+    pxPerSecond_ = std::clamp(px, kMinZoom, kMaxZoom);
     updateScrollRange();
     hbar_->setValue(int(std::max(0.0, scroll)));
     scrollX_ = hbar_->value();
@@ -320,6 +367,11 @@ void TimelineWidget::setView(double px, double scroll, double anchorX, double an
         view_.active = false;
     }
     update();
+    if (pxPerSecond_ != oldPx) emit zoomChanged(pxPerSecond_);
+}
+
+void TimelineWidget::setZoom(double px) {
+    zoomBy(std::clamp(px, kMinZoom, kMaxZoom) / pxPerSecond_, ticksToSeconds(playhead_) * pxPerSecond_ - scrollX_, 0);
 }
 
 // Animated steps (menu, mouse-wheel notch) multiply the final zoom, so quick repeats add
@@ -832,10 +884,30 @@ void TimelineWidget::paintEvent(QPaintEvent* event) {
             const double durW = p.fontMetrics().horizontalAdvance(dur) + 12;
             const bool showDur = pc.lane == 0 && !c.isGap() && textRect.width() > durW + 60;
             QRectF nameRect = showDur ? textRect.adjusted(0, 0, -durW, 0) : textRect;
-            p.drawText(nameRect, Qt::AlignLeft | Qt::AlignTop,
-                       p.fontMetrics().elidedText(name, Qt::ElideRight, int(nameRect.width())));
+            const QString shown = p.fontMetrics().elidedText(name, Qt::ElideRight, int(nameRect.width()));
+            // Over the filmstrip the name sits on a dark label so it stays readable on any picture.
+            const bool overFilm = a && a->info.hasVideo && !c.isGap() && r.height() > 30;
+            if (overFilm) {
+                const double lw = p.fontMetrics().horizontalAdvance(shown) + 8, lh = p.fontMetrics().height() + 2;
+                p.setRenderHint(QPainter::Antialiasing, true);
+                p.setPen(Qt::NoPen);
+                p.setBrush(QColor(0, 0, 0, 125));
+                p.drawRoundedRect(QRectF(nameRect.left() - 4, nameRect.top() - 1, std::min(lw, nameRect.width() + 8), lh), 3, 3);
+                p.setRenderHint(QPainter::Antialiasing, false);
+                p.setPen(theme::clipText());
+            }
+            p.drawText(nameRect, Qt::AlignLeft | Qt::AlignTop, shown);
             if (showDur) {
-                p.setPen(theme::textDim().lighter(130));
+                p.setPen(overFilm ? QColor(225, 225, 230) : theme::textDim().lighter(130));
+                if (overFilm) {
+                    const double dw = p.fontMetrics().horizontalAdvance(dur) + 8, lh = p.fontMetrics().height() + 2;
+                    p.setRenderHint(QPainter::Antialiasing, true);
+                    p.setPen(Qt::NoPen);
+                    p.setBrush(QColor(0, 0, 0, 125));
+                    p.drawRoundedRect(QRectF(textRect.right() - dw + 4, textRect.top() - 1, dw, lh), 3, 3);
+                    p.setRenderHint(QPainter::Antialiasing, false);
+                    p.setPen(QColor(225, 225, 230));
+                }
                 p.drawText(textRect, Qt::AlignRight | Qt::AlignTop, dur);
             }
         }
@@ -926,7 +998,40 @@ void TimelineWidget::paintEvent(QPaintEvent* event) {
         p.drawText(QRect(0, laneY(0), width(), kPrimaryH), Qt::AlignCenter,
                    tr("Drag clips here from the Media browser, or select a clip and press E to append"));
     }
+    // Box selection.
+    if (!marquee_.isEmpty()) {
+        p.setRenderHint(QPainter::Antialiasing, false);
+        p.fillRect(marquee_, QColor(255, 255, 255, 22));
+        p.setPen(QPen(QColor(255, 255, 255, 150), 1, Qt::DashLine));
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(marquee_);
+    }
+    // Drag feedback (trim delta and duration, move position, volume): a dark label above the
+    // pointer, like Final Cut Pro's.
+    if (!dragInfo_.isEmpty()) {
+        QFont infoFont = p.font();
+        infoFont.setFamilies({QStringLiteral("Menlo"), QStringLiteral("Consolas"), QStringLiteral("monospace")});
+        p.setFont(infoFont);
+        const QFontMetricsF fm(infoFont);
+        const QSizeF sz(fm.horizontalAdvance(dragInfo_) + 14, fm.height() + 6);
+        QRectF box(dragInfoPos_.x() - sz.width() / 2, dragInfoPos_.y() - sz.height() - 14, sz.width(), sz.height());
+        box.moveLeft(std::clamp(box.left(), 2.0, std::max(2.0, width() - box.width() - 2)));
+        box.moveTop(std::max(double(kRulerH) + 2, box.top()));
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(QPen(QColor(90, 90, 98), 1));
+        p.setBrush(QColor(18, 18, 20, 235));
+        p.drawRoundedRect(box, 4, 4);
+        p.setPen(QColor(240, 240, 244));
+        p.drawText(box, Qt::AlignCenter, dragInfo_);
+    }
 }
+
+namespace {
+// "+00:00:01:05" / "-00:00:00:12": a signed timecode for drag feedback.
+QString signedTimecode(Ticks t, FrameRate rate) {
+    return (t < 0 ? QStringLiteral("-") : QStringLiteral("+")) + QString::fromStdString(formatTimecode(std::abs(t), rate));
+}
+}  // namespace
 
 // ---------------------------------------------------------------------------------
 // Mouse
@@ -970,8 +1075,13 @@ void TimelineWidget::mousePressEvent(QMouseEvent* e) {
         return;
     }
     if (!hit) {
-        doc_->setSelection({});
-        drag_ = Drag::Scrub;
+        // Empty area: a click deselects and moves the playhead; a drag draws a selection box
+        // (Ctrl/Shift add to the selection). The ruler scrubs.
+        const bool add = e->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier);
+        marqueeBase_ = add ? doc_->selection() : std::set<ObjectId>{};
+        if (!add) doc_->setSelection({});
+        drag_ = Drag::MarqueePending;
+        pressPos_ = pos;
         emit seekRequested(frameSnap(timeAt(pos.x())));
         return;
     }
@@ -996,6 +1106,9 @@ void TimelineWidget::mousePressEvent(QMouseEvent* e) {
     } else {
         if (hit->part == Hit::StartEdge) pendingDrag_ = Drag::TrimStart;
         else if (hit->part == Hit::EndEdge) pendingDrag_ = Drag::TrimEnd;
+        else if (hit->part == Hit::VolumeLine) pendingDrag_ = Drag::Volume;
+        else if (hit->part == Hit::FadeInHandle) pendingDrag_ = Drag::FadeIn;
+        else if (hit->part == Hit::FadeOutHandle) pendingDrag_ = Drag::FadeOut;
         else pendingDrag_ = connected ? Drag::MoveConnected : Drag::MovePrimary;
     }
     drag_ = Drag::Pending;
@@ -1014,6 +1127,7 @@ void TimelineWidget::mouseMoveEvent(QMouseEvent* e) {
         auto hit = hitTest(pos);
         setHoverClip(hit && !hit->placed.clip->isStoryline() ? hit->id : 0);
         if (tool_ == EditTool::Blade) setCursor(Qt::CrossCursor);
+        else if (hit && hit->part == Hit::VolumeLine) setCursor(Qt::SizeVerCursor);
         else if (hit && hit->part != Hit::Body) setCursor(Qt::SizeHorCursor);
         else setCursor(Qt::ArrowCursor);
         update();
@@ -1021,6 +1135,19 @@ void TimelineWidget::mouseMoveEvent(QMouseEvent* e) {
     }
     if (drag_ == Drag::Scrub) {
         emit seekRequested(frameSnap(timeAt(pos.x())));
+        return;
+    }
+    if (drag_ == Drag::MarqueePending) {
+        if (std::abs(pos.x() - pressPos_.x()) < 4 && std::abs(pos.y() - pressPos_.y()) < 4) return;
+        drag_ = Drag::Marquee;
+    }
+    if (drag_ == Drag::Marquee) {
+        marquee_ = QRectF(pressPos_, pos).normalized();
+        std::set<ObjectId> sel = marqueeBase_;
+        for (const auto& pc : layoutSequence(doc_->sequence()))
+            if (!pc.clip->isStoryline() && !pc.clip->isGap() && clipRect(pc).intersects(marquee_)) sel.insert(pc.clip->id);
+        if (sel != doc_->selection()) doc_->setSelection(sel);
+        update();
         return;
     }
     if (drag_ == Drag::RangeSelect) {
@@ -1047,6 +1174,8 @@ void TimelineWidget::mouseMoveEvent(QMouseEvent* e) {
             r = doc_->previewGesture([&](Timeline& tl) { return tl.rippleTrimStart(id, delta); });
             if (snapped) snapAt = edge;
             emit statusMessage(tr("Trim start %1").arg(QString::fromStdString(formatTimecode(delta, doc_->sequence().format.frameRate))));
+            if (r) dragInfo_ = tr("%1   Duration %2").arg(signedTimecode(-delta, doc_->sequence().format.frameRate),
+                                                         QString::fromStdString(formatTimecode(pc.range.duration - delta, doc_->sequence().format.frameRate)));
             break;
         }
         case Drag::TrimEnd: {
@@ -1055,6 +1184,8 @@ void TimelineWidget::mouseMoveEvent(QMouseEvent* e) {
             r = doc_->previewGesture([&](Timeline& tl) { return tl.rippleTrimEnd(id, delta); });
             if (snapped) snapAt = edge;
             emit statusMessage(tr("Trim end %1").arg(QString::fromStdString(formatTimecode(delta, doc_->sequence().format.frameRate))));
+            if (r) dragInfo_ = tr("%1   Duration %2").arg(signedTimecode(delta, doc_->sequence().format.frameRate),
+                                                         QString::fromStdString(formatTimecode(pc.range.duration + delta, doc_->sequence().format.frameRate)));
             break;
         }
         case Drag::Roll: {
@@ -1072,12 +1203,14 @@ void TimelineWidget::mouseMoveEvent(QMouseEvent* e) {
             }
             r = doc_->previewGesture([&](Timeline& tl) { return tl.roll(leftId, delta); });
             if (snapped) snapAt = edge;
+            if (r) dragInfo_ = tr("Roll %1").arg(signedTimecode(delta, doc_->sequence().format.frameRate));
             break;
         }
         case Drag::Slip: {
             Ticks delta = frameSnap(std::abs(dt)) * (dt < 0 ? 1 : -1);  // drag right reveals earlier media
             r = doc_->previewGesture([&](Timeline& tl) { return tl.slip(id, delta); });
             emit statusMessage(tr("Slip %1").arg(QString::fromStdString(formatTimecode(-delta, doc_->sequence().format.frameRate))));
+            if (r) dragInfo_ = tr("Slip %1").arg(signedTimecode(-delta, doc_->sequence().format.frameRate));
             break;
         }
         case Drag::Slide: {
@@ -1085,11 +1218,13 @@ void TimelineWidget::mouseMoveEvent(QMouseEvent* e) {
             Ticks delta = start - pc.range.start;
             r = doc_->previewGesture([&](Timeline& tl) { return tl.slide(id, delta); });
             if (snapped) snapAt = start;
+            if (r) dragInfo_ = tr("Slide %1").arg(signedTimecode(delta, doc_->sequence().format.frameRate));
             break;
         }
         case Drag::MovePrimary: {
             Ticks start = pc.range.start + dt;
             r = doc_->previewGesture([&](Timeline& tl) { return tl.movePrimary(id, frameSnap(start)); });
+            if (r) dragInfo_ = QString::fromStdString(formatTimecode(frameSnap(std::max<Ticks>(0, start)), doc_->sequence().format.frameRate));
             break;
         }
         case Drag::MoveConnected: {
@@ -1098,10 +1233,41 @@ void TimelineWidget::mouseMoveEvent(QMouseEvent* e) {
             if (lane == 0) lane = pc.lane > 0 ? 1 : -1;
             r = doc_->previewGesture([&](Timeline& tl) { return tl.moveConnected(id, start, lane); });
             if (snapped) snapAt = start;
+            if (r) dragInfo_ = QString::fromStdString(formatTimecode(std::max<Ticks>(0, start), doc_->sequence().format.frameRate));
+            break;
+        }
+        case Drag::Volume: {
+            QRectF band;
+            if (!audioBand(pc, clipRect(pc).adjusted(0.5, 0.5, -0.5, -0.5), &band)) break;
+            const double db = std::clamp(std::round(dbAtY(band, pos.y()) * 2.0) / 2.0, -96.0, 12.0);
+            r = doc_->previewGesture([&](Timeline& tl) -> EditResult {
+                auto cur = tl.find(id);
+                if (!cur) return EditResult::fail("Clip not found");
+                ClipSettings st = cur->clip->settings;
+                st.volumeDb = db;
+                return tl.setClipSettings(id, st);
+            });
+            dragInfo_ = db <= -96.0 ? tr("-∞ dB") : tr("%1 dB").arg(db > 0 ? QStringLiteral("+%1").arg(db, 0, 'f', 1) : QString::number(db, 'f', 1));
+            break;
+        }
+        case Drag::FadeIn:
+        case Drag::FadeOut: {
+            const FrameRate rate = doc_->sequence().format.frameRate;
+            Ticks len = drag_ == Drag::FadeIn ? timeAt(pos.x()) - pc.range.start : pc.range.end() - timeAt(pos.x());
+            len = std::clamp<Ticks>(frameSnap(len), 0, pc.range.duration / 2);
+            r = doc_->previewGesture([&](Timeline& tl) -> EditResult {
+                auto cur = tl.find(id);
+                if (!cur) return EditResult::fail("Clip not found");
+                ClipSettings st = cur->clip->settings;
+                (drag_ == Drag::FadeIn ? st.fadeIn : st.fadeOut) = len;
+                return tl.setClipSettings(id, st);
+            });
+            dragInfo_ = (drag_ == Drag::FadeIn ? tr("Fade In %1") : tr("Fade Out %1")).arg(QString::fromStdString(formatTimecode(len, rate)));
             break;
         }
         default: break;
     }
+    dragInfoPos_ = pos;
     setSnapLine(snapAt);
     if (!r.ok && !r.error.empty()) emit statusMessage(QString::fromStdString(r.error));
     update();
@@ -1118,12 +1284,17 @@ void TimelineWidget::mouseReleaseEvent(QMouseEvent*) {
             case Drag::Slide: label = tr("Slide"); break;
             case Drag::MovePrimary:
             case Drag::MoveConnected: label = tr("Move"); break;
+            case Drag::Volume: label = tr("Adjust Volume"); break;
+            case Drag::FadeIn:
+            case Drag::FadeOut: label = tr("Adjust Audio Fade"); break;
             default: label = tr("Edit");
         }
         doc_->commitGesture(label);
     }
     drag_ = Drag::None;
     pendingDrag_ = Drag::None;
+    dragInfo_.clear();
+    marquee_ = QRectF();
     setSnapLine(-1);
     update();
 }
@@ -1139,6 +1310,15 @@ void TimelineWidget::mouseDoubleClickEvent(QMouseEvent* e) {
         }
     }
     mousePressEvent(e);
+}
+
+void TimelineWidget::contextMenuEvent(QContextMenuEvent* e) {
+    // Like Final Cut Pro: right-clicking a clip selects it (keeping a selection it belongs to).
+    std::optional<Hit> hit;
+    if (e->pos().y() >= kRulerH) hit = hitTest(e->pos());
+    const bool onClip = hit && !hit->placed.clip->isGap() && !hit->placed.clip->isStoryline();
+    if (onClip && !doc_->selection().count(hit->id)) doc_->setSelection({hit->id});
+    emit contextMenuRequested(e->globalPos(), onClip);
 }
 
 void TimelineWidget::leaveEvent(QEvent*) {
@@ -1228,11 +1408,16 @@ void TimelineWidget::paintClipContents(QPainter& p, const PlacedClip& pc, const 
     const QRectF visible = onScreen.intersected(QRectF(dirty));
     if (visible.isEmpty()) return;
     p.save();
-    p.setClipRect(body.adjusted(1, 1, -1, -1));
+    // Final Cut Pro layout: the filmstrip fills the clip (inside its rounded corners, the name
+    // is drawn over it), audio is a darker band at the bottom with the waveform rising from
+    // the bottom edge. Audio-only clips keep a name line above the waveform.
+    QPainterPath inner;
+    inner.addRoundedRect(body.adjusted(1, 1, -1, -1), 3, 3);
+    p.setClipPath(inner);
     const bool hasVideo = a.info.hasVideo, hasAudio = a.info.hasAudio;
-    const double top = body.top() + 16;  // below the name line
-    double waveH = hasAudio ? (hasVideo ? std::min(14.0, body.height() * 0.3) : body.bottom() - top - 2) : 0;
-    double stripH = hasVideo ? body.bottom() - top - waveH - 2 : 0;
+    const double top = hasVideo ? body.top() + 1 : body.top() + 16;
+    double waveH = hasAudio ? (hasVideo ? std::round(body.height() * 0.34) : body.bottom() - top - 1) : 0;
+    double stripH = hasVideo ? body.bottom() - 1 - top - waveH : 0;
     // Filmstrip: tiles on a fixed grid from the clip start so they don't shimmer while scrolling.
     if (hasVideo && stripH >= 10) {
         int th = int(stripH);
@@ -1248,21 +1433,47 @@ void TimelineWidget::paintClipContents(QPainter& p, const PlacedClip& pc, const 
             else p.fillRect(tile.adjusted(1, 1, -1, -1), QColor(0, 0, 0, 40));
         }
     }
-    // Waveform: peak envelope scaled by the clip volume.
+    // Waveform: peak envelope scaled by the clip volume, rising from the bottom of the audio
+    // band (on a darker band under the filmstrip of clips with video).
     if (hasAudio && waveH >= 4) {
+        const double base = body.bottom() - 1, bandTop = base - waveH;
+        if (hasVideo) p.fillRect(QRectF(visible.left(), bandTop, visible.width(), waveH), QColor(16, 28, 48, 150));
         if (WaveformPtr wf = cache_->waveform(a)) {
             double gain = std::pow(10.0, c.settings.volumeDb / 20.0);
-            double base = body.bottom() - 2, mid = base - waveH / 2;
-            p.setPen(QColor(150, 220, 175, 200));
+            p.setPen(hasVideo ? QColor(126, 178, 246) : QColor(132, 224, 160));
             for (int x = int(visible.left()); x < int(visible.right()); ++x) {
                 double t0 = ticksToSeconds(c.start) + (x - body.left()) * secPerPx;
                 size_t b0 = size_t(std::max(0.0, t0 * wf->bucketsPerSecond));
                 size_t b1 = std::max(b0 + 1, size_t(std::max(0.0, (t0 + secPerPx) * wf->bucketsPerSecond)));
                 float peak = 0;
                 for (size_t b = b0; b < b1 && b < wf->peaks.size(); ++b) peak = std::max(peak, wf->peaks[b]);
-                double amp = std::min(1.0, peak * gain) * waveH / 2;
-                p.drawLine(QPointF(x, mid - amp), QPointF(x, mid + amp));
+                const double amp = std::min(1.0, peak * gain) * (waveH - 2);
+                if (amp >= 0.5) p.drawLine(QPointF(x, base), QPointF(x, base - amp));
             }
+        }
+        // Volume line and audio fades (drag them on the clip; Final Cut Pro's controls).
+        QRectF band;
+        if (audioBand(pc, body, &band)) {
+            const double vy = volumeY(band, c.settings.volumeDb);
+            const double xin = body.left() + ticksToSeconds(c.settings.fadeIn) * pxPerSecond_;
+            const double xout = body.right() - ticksToSeconds(c.settings.fadeOut) * pxPerSecond_;
+            p.setRenderHint(QPainter::Antialiasing, true);
+            QPainterPath line;
+            line.moveTo(body.left(), c.settings.fadeIn > 0 ? band.bottom() : vy);
+            line.lineTo(xin, vy);
+            line.lineTo(xout, vy);
+            line.lineTo(body.right(), c.settings.fadeOut > 0 ? band.bottom() : vy);
+            p.setPen(QPen(QColor(236, 236, 240, 210), 1.2));
+            p.setBrush(Qt::NoBrush);
+            p.drawPath(line);
+            const bool active = hoverId_ == c.id || doc_->selection().count(c.id);
+            if (active) {
+                p.setPen(QPen(QColor(20, 20, 22), 1));
+                p.setBrush(QColor(240, 240, 244));
+                p.drawEllipse(QPointF(xin + 4, band.top() + 4), 3.5, 3.5);
+                p.drawEllipse(QPointF(xout - 4, band.top() + 4), 3.5, 3.5);
+            }
+            p.setRenderHint(QPainter::Antialiasing, false);
         }
     }
     p.restore();

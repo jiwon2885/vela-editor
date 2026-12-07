@@ -240,6 +240,10 @@
             <translation>タイトルではありません。</translation>
         </message>
         <message>
+            <source>Nothing to paste</source>
+            <translation>ペーストする項目がありません。</translation>
+        </message>
+        <message>
             <source>Compound clips need a project</source>
             <translation>複合クリップにはプロジェクトが必要です。</translation>
         </message>
@@ -1810,6 +1814,18 @@ Click to reset the clip indicators.</source>
             <translation>解像度</translation>
         </message>
         <message>
+            <source>Entire timeline</source>
+            <translation>タイムライン全体</translation>
+        </message>
+        <message>
+            <source>Selected range (%1)</source>
+            <translation>選択範囲（%1）</translation>
+        </message>
+        <message>
+            <source>Range</source>
+            <translation>範囲</translation>
+        </message>
+        <message>
             <source>Frame rate</source>
             <translation>フレームレート</translation>
         </message>
@@ -2662,6 +2678,22 @@ Click to reset the clip indicators.</source>
             <translation>やり直す(&amp;R)</translation>
         </message>
         <message>
+            <source>Cu&amp;t</source>
+            <translation>カット(&amp;T)</translation>
+        </message>
+        <message>
+            <source>&amp;Copy</source>
+            <translation>コピー(&amp;C)</translation>
+        </message>
+        <message>
+            <source>&amp;Paste</source>
+            <translation>ペースト(&amp;P)</translation>
+        </message>
+        <message>
+            <source>Paste as Connected Clip</source>
+            <translation>接続されたクリップとしてペースト</translation>
+        </message>
+        <message>
             <source>&amp;Delete</source>
             <translation>削除(&amp;D)</translation>
         </message>
@@ -2796,6 +2828,10 @@ Click to reset the clip indicators.</source>
         <message>
             <source>Overwrite to Primary</source>
             <translation>基本ストーリーラインに上書き</translation>
+        </message>
+        <message>
+            <source>Enable/Disable Clip</source>
+            <translation>クリップを有効/無効にする</translation>
         </message>
         <message>
             <source>Detach Audio</source>
@@ -3138,16 +3174,8 @@ Click to reset the clip indicators.</source>
             <translation>スナップ (N)</translation>
         </message>
         <message>
-            <source>Zoom +</source>
-            <translation>ズーム +</translation>
-        </message>
-        <message>
             <source>Zoom in (Ctrl+=)</source>
             <translation>拡大 (Ctrl+=)</translation>
-        </message>
-        <message>
-            <source>Zoom −</source>
-            <translation>ズーム −</translation>
         </message>
         <message>
             <source>Zoom out (Ctrl+-)</source>
@@ -3172,6 +3200,14 @@ Click to reset the clip indicators.</source>
         <message>
             <source>Sequence shown in the timeline</source>
             <translation>タイムラインに表示するシーケンス</translation>
+        </message>
+        <message>
+            <source>Skimming (S)</source>
+            <translation>スキミング（S）</translation>
+        </message>
+        <message>
+            <source>Timeline zoom</source>
+            <translation>タイムラインのズーム</translation>
         </message>
         <message>
             <source>Not a compound clip</source>
@@ -3460,6 +3496,32 @@ Click to reset the clip indicators.</source>
         <message>
             <source>Source range %1 – %2</source>
             <translation>ソース範囲 %1 – %2</translation>
+        </message>
+        <message>
+            <source>Select clips to copy</source>
+            <translation>コピーするクリップを選択してください</translation>
+        </message>
+        <message numerus="yes">
+            <source>%n clip(s) copied</source>
+            <translation>
+                <numerusform>%n 個のクリップをコピーしました</numerusform>
+            </translation>
+        </message>
+        <message>
+            <source>Nothing to paste: copy clips of this project first</source>
+            <translation>ペーストする項目がありません。先にこのプロジェクトのクリップをコピーしてください</translation>
+        </message>
+        <message>
+            <source>Paste</source>
+            <translation>ペースト</translation>
+        </message>
+        <message>
+            <source>Enable Clip</source>
+            <translation>クリップを有効にする</translation>
+        </message>
+        <message>
+            <source>Disable Clip</source>
+            <translation>クリップを無効にする</translation>
         </message>
         <message>
             <source>Select media in the browser first</source>
@@ -4162,12 +4224,40 @@ Reassign it? "%2" gets this command's previous shortcut instead.</source>
             <translation>開始点をトリム %1</translation>
         </message>
         <message>
+            <source>%1   Duration %2</source>
+            <translation>%1   継続時間 %2</translation>
+        </message>
+        <message>
             <source>Trim end %1</source>
             <translation>終了点をトリム %1</translation>
         </message>
         <message>
+            <source>Roll %1</source>
+            <translation>ロール %1</translation>
+        </message>
+        <message>
             <source>Slip %1</source>
             <translation>スリップ %1</translation>
+        </message>
+        <message>
+            <source>Slide %1</source>
+            <translation>スライド %1</translation>
+        </message>
+        <message>
+            <source>-∞ dB</source>
+            <translation>-∞ dB</translation>
+        </message>
+        <message>
+            <source>%1 dB</source>
+            <translation>%1 dB</translation>
+        </message>
+        <message>
+            <source>Fade In %1</source>
+            <translation>フェードイン %1</translation>
+        </message>
+        <message>
+            <source>Fade Out %1</source>
+            <translation>フェードアウト %1</translation>
         </message>
         <message>
             <source>Ripple Trim</source>
@@ -4188,6 +4278,14 @@ Reassign it? "%2" gets this command's previous shortcut instead.</source>
         <message>
             <source>Move</source>
             <translation>移動</translation>
+        </message>
+        <message>
+            <source>Adjust Volume</source>
+            <translation>音量を調整</translation>
+        </message>
+        <message>
+            <source>Adjust Audio Fade</source>
+            <translation>オーディオフェードを調整</translation>
         </message>
         <message>
             <source>Edit</source>

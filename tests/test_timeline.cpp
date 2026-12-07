@@ -1179,3 +1179,51 @@ TEST_CASE("multicam: unused definitions are pruned; nested in a compound they st
     pruneUnusedMulticams(m.project);
     CHECK(m.project.multicams.empty());
 }
+
+TEST_CASE("copy and paste: insert at the playhead, connected clips travel, new ids") {
+    Fixture f;
+    // B carries X: copying B copies X too (listed once); A alone.
+    const auto copied = f.tl.copyClips({f.B, f.X, f.A});
+    REQUIRE(copied.size() == 2);
+    CHECK(copied[0].id == f.A);
+    CHECK(copied[1].id == f.B);
+    REQUIRE(copied[1].anchored.size() == 1);
+    // Cmd+V at frame 230 (the end): A then B, ripple-inserted, with new ids.
+    REQUIRE(f.tl.pasteInsert(copied, F(230)));
+    CHECK(f.totalFrames() == 230 + 100 + 50);
+    REQUIRE(f.primaryCount() == 5);
+    const Clip& a2 = f.seq.primary[3];
+    const Clip& b2 = f.seq.primary[4];
+    CHECK(a2.id != f.A);
+    CHECK(b2.id != f.B);
+    CHECK(f.at(a2.id) == std::pair<int64_t, int64_t>{230, 100});
+    CHECK(f.at(b2.id) == std::pair<int64_t, int64_t>{330, 50});
+    REQUIRE(b2.anchored.size() == 1);
+    CHECK(b2.anchored[0].id != f.X);
+    CHECK(f.pos(b2.anchored[0].id) == 350);  // same place relative to its parent as X in B
+    CHECK(f.tl.validate().empty());
+    // Pasting mid-clip splits it (insert semantics) and ripples.
+    REQUIRE(f.tl.pasteInsert(f.tl.copyClips({f.C}), F(160)));
+    CHECK(f.totalFrames() == 380 + 80);
+    CHECK(f.tl.validate().empty());
+}
+
+TEST_CASE("copy and paste: Option+V connects, keeping relative timing") {
+    Fixture f;
+    const auto copied = f.tl.copyClips({f.A, f.C});  // A at 0, C at 150
+    REQUIRE(copied.size() == 2);
+    const size_t before = f.primaryCount();
+    REQUIRE(f.tl.pasteConnected(copied, F(10)));
+    CHECK(f.primaryCount() == before);  // nothing inserted into the primary storyline
+    CHECK(f.totalFrames() == 230);
+    std::vector<std::pair<int64_t, int64_t>> connected;
+    for (const auto& pc : layoutSequence(f.seq))
+        if (pc.depth > 0 && pc.clip->id != f.X) connected.push_back({f.pos(pc.clip->id), f.at(pc.clip->id).second});
+    std::sort(connected.begin(), connected.end());
+    REQUIRE(connected.size() == 2);
+    CHECK(connected[0] == std::pair<int64_t, int64_t>{10, 100});
+    CHECK(connected[1] == std::pair<int64_t, int64_t>{160, 80});
+    CHECK(f.tl.validate().empty());
+    // Empty clipboards and gaps are refused / skipped.
+    CHECK_FALSE(f.tl.pasteInsert({}, 0));
+}

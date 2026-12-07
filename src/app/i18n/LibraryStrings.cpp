@@ -63,6 +63,7 @@ namespace {
     QT_TRANSLATE_NOOP("EditError", "Not enough media handles for this transition"),
     QT_TRANSLATE_NOOP("EditError", "Select a clip with audio"),
     QT_TRANSLATE_NOOP("EditError", "Not a title"),
+    QT_TRANSLATE_NOOP("EditError", "Nothing to paste"),
     QT_TRANSLATE_NOOP("EditError", "Compound clips need a project"),
     QT_TRANSLATE_NOOP("EditError", "Select a contiguous range of storyline clips"),
     QT_TRANSLATE_NOOP("EditError", "Select storyline clips or connected clips"),

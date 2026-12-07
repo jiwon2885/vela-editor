@@ -240,6 +240,10 @@
             <translation>타이틀이 아닙니다.</translation>
         </message>
         <message>
+            <source>Nothing to paste</source>
+            <translation>붙여넣을 항목이 없습니다.</translation>
+        </message>
+        <message>
             <source>Compound clips need a project</source>
             <translation>컴파운드 클립을 만들려면 프로젝트가 필요합니다.</translation>
         </message>
@@ -1810,6 +1814,18 @@ Click to reset the clip indicators.</source>
             <translation>해상도</translation>
         </message>
         <message>
+            <source>Entire timeline</source>
+            <translation>전체 타임라인</translation>
+        </message>
+        <message>
+            <source>Selected range (%1)</source>
+            <translation>선택한 범위(%1)</translation>
+        </message>
+        <message>
+            <source>Range</source>
+            <translation>범위</translation>
+        </message>
+        <message>
             <source>Frame rate</source>
             <translation>프레임 속도</translation>
         </message>
@@ -2662,6 +2678,22 @@ Click to reset the clip indicators.</source>
             <translation>실행 복귀(&amp;R)</translation>
         </message>
         <message>
+            <source>Cu&amp;t</source>
+            <translation>오려두기(&amp;T)</translation>
+        </message>
+        <message>
+            <source>&amp;Copy</source>
+            <translation>복사하기(&amp;C)</translation>
+        </message>
+        <message>
+            <source>&amp;Paste</source>
+            <translation>붙여넣기(&amp;P)</translation>
+        </message>
+        <message>
+            <source>Paste as Connected Clip</source>
+            <translation>연결된 클립으로 붙여넣기</translation>
+        </message>
+        <message>
             <source>&amp;Delete</source>
             <translation>삭제(&amp;D)</translation>
         </message>
@@ -2796,6 +2828,10 @@ Click to reset the clip indicators.</source>
         <message>
             <source>Overwrite to Primary</source>
             <translation>기본 스토리라인에 덮어쓰기</translation>
+        </message>
+        <message>
+            <source>Enable/Disable Clip</source>
+            <translation>클립 활성화/비활성화</translation>
         </message>
         <message>
             <source>Detach Audio</source>
@@ -3138,16 +3174,8 @@ Click to reset the clip indicators.</source>
             <translation>스냅(N)</translation>
         </message>
         <message>
-            <source>Zoom +</source>
-            <translation>확대</translation>
-        </message>
-        <message>
             <source>Zoom in (Ctrl+=)</source>
             <translation>확대(Ctrl+=)</translation>
-        </message>
-        <message>
-            <source>Zoom −</source>
-            <translation>축소</translation>
         </message>
         <message>
             <source>Zoom out (Ctrl+-)</source>
@@ -3172,6 +3200,14 @@ Click to reset the clip indicators.</source>
         <message>
             <source>Sequence shown in the timeline</source>
             <translation>타임라인에 표시된 시퀀스</translation>
+        </message>
+        <message>
+            <source>Skimming (S)</source>
+            <translation>스키밍(S)</translation>
+        </message>
+        <message>
+            <source>Timeline zoom</source>
+            <translation>타임라인 확대/축소</translation>
         </message>
         <message>
             <source>Not a compound clip</source>
@@ -3460,6 +3496,32 @@ Click to reset the clip indicators.</source>
         <message>
             <source>Source range %1 – %2</source>
             <translation>소스 범위 %1 – %2</translation>
+        </message>
+        <message>
+            <source>Select clips to copy</source>
+            <translation>복사할 클립을 선택하십시오</translation>
+        </message>
+        <message numerus="yes">
+            <source>%n clip(s) copied</source>
+            <translation>
+                <numerusform>클립 %n개 복사됨</numerusform>
+            </translation>
+        </message>
+        <message>
+            <source>Nothing to paste: copy clips of this project first</source>
+            <translation>붙여넣을 항목이 없습니다. 먼저 이 프로젝트의 클립을 복사하십시오</translation>
+        </message>
+        <message>
+            <source>Paste</source>
+            <translation>붙여넣기</translation>
+        </message>
+        <message>
+            <source>Enable Clip</source>
+            <translation>클립 활성화</translation>
+        </message>
+        <message>
+            <source>Disable Clip</source>
+            <translation>클립 비활성화</translation>
         </message>
         <message>
             <source>Select media in the browser first</source>
@@ -4162,12 +4224,40 @@ Reassign it? "%2" gets this command's previous shortcut instead.</source>
             <translation>시작 부분 다듬기 %1</translation>
         </message>
         <message>
+            <source>%1   Duration %2</source>
+            <translation>%1   길이 %2</translation>
+        </message>
+        <message>
             <source>Trim end %1</source>
             <translation>끝 부분 다듬기 %1</translation>
         </message>
         <message>
+            <source>Roll %1</source>
+            <translation>롤 %1</translation>
+        </message>
+        <message>
             <source>Slip %1</source>
             <translation>슬립 %1</translation>
+        </message>
+        <message>
+            <source>Slide %1</source>
+            <translation>슬라이드 %1</translation>
+        </message>
+        <message>
+            <source>-∞ dB</source>
+            <translation>-∞ dB</translation>
+        </message>
+        <message>
+            <source>%1 dB</source>
+            <translation>%1 dB</translation>
+        </message>
+        <message>
+            <source>Fade In %1</source>
+            <translation>페이드 인 %1</translation>
+        </message>
+        <message>
+            <source>Fade Out %1</source>
+            <translation>페이드 아웃 %1</translation>
         </message>
         <message>
             <source>Ripple Trim</source>
@@ -4188,6 +4278,14 @@ Reassign it? "%2" gets this command's previous shortcut instead.</source>
         <message>
             <source>Move</source>
             <translation>이동</translation>
+        </message>
+        <message>
+            <source>Adjust Volume</source>
+            <translation>볼륨 조절</translation>
+        </message>
+        <message>
+            <source>Adjust Audio Fade</source>
+            <translation>오디오 페이드 조절</translation>
         </message>
         <message>
             <source>Edit</source>

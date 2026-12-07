@@ -18,6 +18,7 @@
 #include "Theme.h"
 #include "TimelineWidget.h"
 #include "ExportDialog.h"
+#include "Presets.h"
 #include "ProxyManager.h"
 #include "RenderQueue.h"
 #include "RenderQueuePanel.h"
@@ -58,6 +59,7 @@
 #include <QToolButton>
 #include <QListWidget>
 #include <QMenu>
+#include <QContextMenuEvent>
 #include <QMenuBar>
 #include <QMimeData>
 #include <QMouseEvent>
@@ -3078,6 +3080,129 @@ TEST_CASE("GUI: the colour bar edits brightness, contrast, saturation and temper
     CHECK(bar->temperatureSlider()->handles()[0] > 0.7);
     toggle->setChecked(false);
     CHECK_FALSE(bar->isVisible());
+}
+
+TEST_CASE("GUI: copy, cut and paste clips; V disables; right-click selects the clip") {
+    Gui g;
+    g.w.importPaths({makeMedia("gui-a.mp4", 1), makeMedia("gui-b.mp4", 2)});
+    selectAsset(g.w, 0);
+    action(g.w, "Append to Storyline")->trigger();
+    selectAsset(g.w, 1);
+    action(g.w, "Append to Storyline")->trigger();
+    noSkimmer(g);
+    REQUIRE(g.seq().primary.size() == 2);
+    const ObjectId a = g.seq().primary[0].id, b = g.seq().primary[1].id;
+    const Ticks total = sequenceDuration(g.seq());
+    // Copy A, paste at the end: inserted with a new id; one undo step.
+    g.doc->setSelection({a});
+    action(g.w, "Copy")->trigger();
+    g.play->seek(total);
+    action(g.w, "Paste")->trigger();
+    REQUIRE(g.seq().primary.size() == 3);
+    CHECK(g.seq().primary[2].id != a);
+    CHECK(g.seq().primary[2].assetId == g.seq().primary[0].assetId);
+    CHECK(sequenceDuration(g.seq()) == total + g.seq().primary[0].duration);
+    CHECK(g.doc->undoLabel() == "Paste");
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary.size() == 2);
+    // Option+V connects instead.
+    g.play->seek(0);
+    action(g.w, "Paste as Connected Clip")->trigger();
+    CHECK(g.seq().primary.size() == 2);
+    CHECK(g.seq().primary[0].anchored.size() == 1);
+    action(g.w, "Undo")->trigger();
+    // Cut removes, and the clipboard pastes it back.
+    g.doc->setSelection({b});
+    action(g.w, "Cut")->trigger();
+    REQUIRE(g.seq().primary.size() == 1);
+    g.play->seek(0);
+    action(g.w, "Paste")->trigger();
+    REQUIRE(g.seq().primary.size() == 2);
+    CHECK(g.seq().primary[0].assetId != g.seq().primary[1].assetId);
+    // V toggles Enable/Disable on the selection.
+    const ObjectId first = g.seq().primary[0].id;
+    g.doc->setSelection({first});
+    action(g.w, "Enable/Disable Clip")->trigger();
+    CHECK_FALSE(g.seq().primary[0].settings.enabled);
+    action(g.w, "Enable/Disable Clip")->trigger();
+    CHECK(g.seq().primary[0].settings.enabled);
+    // Right-click on a clip selects it and opens the clip menu (closed by the timer).
+    action(g.w, "Zoom to Fit")->trigger();
+    QApplication::processEvents();
+    g.doc->setSelection({});
+    const QRectF r = g.timeline->clipRectFor(g.seq().primary[1].id);
+    QTimer::singleShot(150, [] {
+        if (QWidget* m = QApplication::activePopupWidget()) m->close();
+    });
+    QContextMenuEvent ev(QContextMenuEvent::Mouse, r.center().toPoint(), g.timeline->mapToGlobal(r.center().toPoint()));
+    QApplication::sendEvent(g.timeline, &ev);
+    CHECK(g.doc->selection() == std::set<ObjectId>{g.seq().primary[1].id});
+}
+
+TEST_CASE("GUI: box selection; dragging the volume line and the audio fade handles") {
+    Gui g;
+    g.w.importPaths({makeMedia("gui-a.mp4", 1), makeMedia("gui-b.mp4", 2)});
+    selectAsset(g.w, 0);
+    action(g.w, "Append to Storyline")->trigger();
+    selectAsset(g.w, 1);
+    action(g.w, "Append to Storyline")->trigger();
+    action(g.w, "Zoom to Fit")->trigger();
+    QApplication::processEvents();
+    g.timeline->setSkimming(false);
+    const ObjectId a = g.seq().primary[0].id, b = g.seq().primary[1].id;
+    const QRectF ra = g.timeline->clipRectFor(a), rb = g.timeline->clipRectFor(b);
+    auto drag = [&](QPoint from, QPoint to) {
+        QTest::mousePress(g.timeline, Qt::LeftButton, {}, from);
+        for (int i = 1; i <= 10; ++i) QTest::mouseMove(g.timeline, from + (to - from) * i / 10);
+        QTest::mouseRelease(g.timeline, Qt::LeftButton, {}, to);
+    };
+    // A box from the empty area above the storyline over both clips selects both.
+    g.doc->setSelection({});
+    drag(QPoint(int(ra.left()) + 10, int(ra.top()) - 12), QPoint(int(rb.center().x()), int(ra.center().y())));
+    CHECK(g.doc->selection() == std::set<ObjectId>{a, b});
+    // The audio band is the bottom third of the clip; the volume line sits at 0 dB.
+    const QRectF body = ra.adjusted(0.5, 0.5, -0.5, -0.5);
+    const double waveH = std::round(body.height() * 0.34);
+    const QRectF band(body.left(), body.bottom() - 1 - waveH, body.width(), waveH);
+    const double vy = band.bottom() - 2 - 0.75 * (band.height() - 4);
+    const int x = int(ra.center().x());
+    drag(QPoint(x, int(std::lround(vy))), QPoint(x, int(std::lround(vy)) - 8));
+    CHECK(g.seq().primary[0].settings.volumeDb > 1.0);
+    CHECK(g.doc->undoLabel() == "Adjust Volume");
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].settings.volumeDb == 0.0);
+    // Fade-in handle: top-left of the audio band; drag it right.
+    const QPoint handle(int(body.left()) + 4, int(band.top()) + 4);
+    drag(handle, handle + QPoint(int(ra.width() / 4), 0));
+    CHECK(g.seq().primary[0].settings.fadeIn > 0);
+    CHECK(g.seq().primary[0].settings.fadeIn <= g.seq().primary[0].duration / 2);
+    CHECK(g.doc->undoLabel() == "Adjust Audio Fade");
+    CHECK(g.seq().primary.size() == 2);  // nothing moved or trimmed
+    CHECK(g.seq().primary[0].duration == g.rate().frameToTicks(90));
+}
+
+TEST_CASE("GUI: export presets keep a vertical sequence vertical; a range selection exports that range") {
+    auto snap = std::make_shared<Snapshot>();
+    Sequence seq;
+    seq.format.width = 1080;
+    seq.format.height = 1920;  // a 9:16 short
+    seq.format.frameRate = FrameRate{30, 1};
+    snap->project.sequences = {seq};
+    const TimeRange sel{seq.format.frameRate.frameToTicks(30), seq.format.frameRate.frameToTicks(60)};
+    ExportDialog dlg(snap, QString::fromStdString(pathToUtf8(workDir() / "vertical.mp4")), nullptr, sel);
+    REQUIRE(dlg.selectPreset(builtInExportPresets()[0].name));  // "Web 1080p (H.264)"
+    ExportSettings s = dlg.settings();
+    CHECK(s.width == 0);  // 1080p of a 1080x1920 sequence is the sequence size
+    REQUIRE(dlg.selectPreset(builtInExportPresets()[1].name));  // "Web 720p (H.264)"
+    s = dlg.settings();
+    CHECK(s.width == 720);
+    CHECK(s.height == 1280);
+    CHECK(s.range.start == sel.start);  // the selection is the default range
+    CHECK(s.range.duration == sel.duration);
+    auto* range = dlg.findChild<QComboBox*>("exportRange");
+    REQUIRE(range);
+    range->setCurrentIndex(0);
+    CHECK(dlg.settings().range.duration == 0);  // entire timeline
 }
 
 TEST_CASE("GUI: Korean and Japanese interfaces load; shortcut ids stay English") {
