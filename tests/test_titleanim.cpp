@@ -227,9 +227,11 @@ TEST_CASE("typewriter titles reveal characters in place, deterministically", "[t
         }();
         CHECK(lit == 0);
     }
-    // Half revealed: nothing right of the full title's middle (centre alignment).
+    // Half revealed: only the left part of the title. ("ABCD" is wider than "EFGH" in
+    // proportional fonts, so the exact middle depends on the platform font; require the
+    // right quarter to stay empty.)
     const Coverage half = coverage(*f.at(kSec / 2));
-    CHECK(half.maxX < (full.minX + full.maxX) / 2 + 2);
+    CHECK(half.maxX < full.minX + (full.maxX - full.minX) * 3 / 4);
     CHECK(half.minX == full.minX);
     // Same frame twice: bit-identical (title cache and rasterizer are deterministic).
     FrameRenderer other;
