@@ -45,6 +45,7 @@ struct WriterParams {
     std::string forceEncoder;  // exact FFmpeg encoder name (optional)
     int rotation = 0;          // display rotation metadata, clockwise degrees (tests, camera-style output)
     int keyframeInterval = 0;  // frames between keyframes (0 = automatic); proxies use short GOPs for scrubbing
+    std::string timecode;      // start timecode metadata ("HH:MM:SS:FF"; .mov writes a tmcd track), tests
     AudioCodec audioCodec = AudioCodec::AAC;
     int sampleRate = 48000;
     int channels = 2;

@@ -1,5 +1,6 @@
 #include "vela/core/Time.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
@@ -123,6 +124,43 @@ std::string formatTimecode(Ticks t, const FrameRate& rate) {
     std::snprintf(buf, sizeof buf, "%s%02lld:%02lld:%02lld:%02lld", neg ? "-" : "", (long long)hh, (long long)mm,
                   (long long)ss, (long long)ff);
     return buf;
+}
+
+bool parseTimecode(const std::string& tc, const FrameRate& rate, Ticks& out) {
+    if (!rate.valid()) return false;
+    int64_t f[4] = {0, 0, 0, 0};
+    int n = 0;
+    bool drop = false, digits = false;
+    for (char ch : tc) {
+        if (ch >= '0' && ch <= '9') {
+            if (n > 3 || f[n] > 1000000) return false;
+            f[n] = f[n] * 10 + (ch - '0');
+            digits = true;
+        } else if (ch == ':' || ch == ';' || ch == '.') {
+            if (!digits || n >= 3) return false;
+            if (n == 2 && ch != ':') drop = true;  // "HH:MM:SS;FF" (or '.') = drop frame
+            ++n;
+            digits = false;
+        } else if (ch != ' ') {
+            return false;
+        }
+    }
+    if (n != 3 || !digits) return false;
+    const int64_t nominal = std::max<int64_t>(1, (rate.num + rate.den / 2) / rate.den);  // 30 for 29.97
+    const int64_t hh = f[0], mm = f[1], ss = f[2], ff = f[3];
+    if (mm > 59 || ss > 59 || ff >= nominal) return false;
+    int64_t frame = ((hh * 60 + mm) * 60 + ss) * nominal + ff;
+    if (drop) {
+        // SMPTE drop frame: frame numbers 0..k-1 (k = 2 at 30, 4 at 60) are skipped at the
+        // start of every minute except minutes divisible by 10.
+        const int64_t k = nominal / 15;
+        const int64_t minutes = hh * 60 + mm;
+        if (k <= 0) return false;
+        if (mm % 10 != 0 && ss == 0 && ff < k) return false;  // a label that does not exist
+        frame -= k * (minutes - minutes / 10);
+    }
+    out = rate.frameToTicks(frame);
+    return true;
 }
 
 std::string ticksToRationalSeconds(Ticks t) {

@@ -46,13 +46,21 @@ right-click → Open, or `xattr -dr com.apple.quarantine Vela.app`. Public distr
 3. `xcrun notarytool submit … --wait`, then `xcrun stapler staple`.
 The secrets would be stored as GitHub Actions secrets. This is not set up; it needs the user's account.
 
+**Decision (2026-12-07): Vela is for the owner's personal use only, so Developer ID signing and
+notarization are not needed.** The ad-hoc signed DMG from CI is the deliverable. To install it:
+1. Download the `vela-macos-arm64` artifact from the latest green CI run
+   (https://github.com/jiwon2885/vela-editor/actions), open the DMG and drag `Vela.app` to Applications.
+2. First launch only: open it once, dismiss the warning, then System Settings → Privacy & Security →
+   **Open Anyway**. Alternatively run `xattr -dr com.apple.quarantine /Applications/Vela.app` in Terminal.
+   After that it opens normally.
+
 ## 4. Release status ladder
 | Status | Requirement |
 |---|---|
 | Development Complete | Required features done, and the Windows + common tests are green |
 | macOS Build Complete | The CI arm64 build, tests, .app and .dmg are green |
 | macOS Runtime Verified | The real-Mac checklist (§5) has been executed |
-| Release Ready | Real-Mac stability and performance verified; signed and notarized |
+| Release Ready | Real-Mac stability and performance verified. (Signing/notarization: not applicable — personal use only) |
 
 ## 5. Real-Mac verification checklist (run on Apple Silicon hardware)
 - [ ] Open the DMG, copy the app to Applications, first launch (Gatekeeper prompt for an unsigned build)

@@ -62,11 +62,25 @@ bool syncCompoundInstances(Project& project, std::map<ObjectId, Ticks>& known);
 // history can bring such a reference back (e.g. right after loading).
 void pruneUnusedCompounds(Project& project);
 
+// ---- Multicam clips (fcp-behavior.md §3.4) --------------------------------------------
+using MulticamMap = std::map<ObjectId, Multicam>;
+// Builds a multicam definition from assets and their sync offsets (offsets[i] = multicam
+// time of asset i's local time 0, any origin: they are shifted so the earliest angle
+// starts at 0). Ids come from `nextId`. Angles are named after the assets ("1 name").
+Multicam buildMulticam(const Project& project, const std::vector<ObjectId>& assets, std::vector<Ticks> offsets,
+                       const std::string& name, ObjectId& nextId);
+// Which components an angle switch changes (FCP: video and audio, video only, audio only).
+enum class AngleSwitch { Both, Video, Audio };
+// Removes multicam definitions no clip refers to (same rules as pruneUnusedCompounds).
+void pruneUnusedMulticams(Project& project);
+
 class Timeline {
 public:
     // `compounds` (the project's definitions) is needed for compound clip operations and
-    // for the media limits of compound clips (a compound's duration).
-    Timeline(Sequence& seq, ObjectId& idCounter, LimitsFn limits = {}, CompoundMap* compounds = nullptr);
+    // for the media limits of compound clips (a compound's duration); `multicams` likewise
+    // for multicam clips.
+    Timeline(Sequence& seq, ObjectId& idCounter, LimitsFn limits = {}, CompoundMap* compounds = nullptr,
+             MulticamMap* multicams = nullptr);
 
     // ---- queries ---------------------------------------------------------------
     Ticks duration() const;
@@ -131,8 +145,31 @@ public:
 
     // ---- retiming, transitions, effects, titles (Phase 2) -------------------------
     // Constant speed (1 = 100 %, 1/2 = 50 %, 0 = freeze, -1 = reverse). Keeps the clip's
-    // media range; the timeline duration scales (ripple).
+    // media range; the timeline duration scales (ripple). Removes a speed ramp.
     EditResult setSpeed(ObjectId id, Rational speed);
+    // ---- speed ramps (variable speed) ----
+    // Splits the speed segment under clip-local time `localAt` in two (same speed, so the
+    // picture is unchanged). A constant-speed clip first becomes a one-segment ramp.
+    // Reverse clips cannot be ramped.
+    EditResult addSpeedSegment(ObjectId id, Ticks localAt);
+    // Sets the speed (>= 0, <= 20) of segment `index` (counted among the segments visible
+    // in the clip, which is how speedSegments() lists them). Forward -> forward keeps the
+    // segment's media: its length scales by old/new speed, rounded to whole timeline
+    // frames, and later segments and the clip end move (ripple). To or from a hold (0) the
+    // segment keeps its length; the media after it shifts, and the clip end is trimmed
+    // back if it would run past the media.
+    EditResult setSegmentSpeed(ObjectId id, size_t index, Rational speed);
+    // Speed Ramp to `target` (0 = to a stop, 1/2, 2, ...): the clip's media is divided into
+    // `steps` equal parts played at speeds stepping from 100 % towards the target (the
+    // midpoints 1 + (target - 1)(2k + 1) / (2 steps)), each a whole number of frames.
+    EditResult speedRampTo(ObjectId id, Rational target, int steps = 4);
+    // The speed segments covering the clip's visible range [start, end): local begin/end
+    // (clamped to the clip) and speed. A constant-speed clip has one.
+    struct SegmentView {
+        Ticks begin = 0, end = 0;
+        Rational speed{1, 1};
+    };
+    static std::vector<SegmentView> speedSegments(const Clip& c);
     // Transition of duration d on the edit after `leftId` (0 removes it). Needs handles.
     EditResult setTransition(ObjectId leftId, Ticks d, const std::string& type = "cross-dissolve");
     EditResult setEffects(ObjectId id, std::vector<Effect> effects);
@@ -155,6 +192,19 @@ public:
     EditResult breakApart(ObjectId id);
     // Gives this instance its own copy of the definition (further edits affect only it).
     EditResult referenceNewParentClip(ObjectId id);
+
+    // ---- multicam clips (§3.4) ------------------------------------------------------
+    // Adds `def` to the project's multicam definitions and inserts a multicam clip of its
+    // whole duration at `at` (like Insert, W). The clip shows the first angle with video
+    // and plays the first angle with audio.
+    EditResult createMulticam(Multicam def, Ticks at, ObjectId* newClipId = nullptr);
+    Clip makeMulticamClip(const Multicam& def);
+    // Switches the active angle(s) of a whole multicam clip (FCP: Option-click / Option-1..9).
+    EditResult switchAngle(ObjectId clipId, ObjectId angleId, AngleSwitch which = AngleSwitch::Both);
+    // Cut and switch (FCP: click / 1..9 while the playhead is over the clip): blades the
+    // clip at timeline time `at` and switches the part from `at` on. At the clip's first
+    // frame it only switches. Fails if the angle is already the active one.
+    EditResult cutAndSwitchAngle(ObjectId clipId, Ticks at, ObjectId angleId, AngleSwitch which = AngleSwitch::Both);
 
     // ---- markers ---------------------------------------------------------------
     EditResult addMarker(Ticks at, std::string name);
@@ -192,10 +242,14 @@ private:
     // Refuses clips whose compound instances would make this compound contain itself.
     EditResult checkNesting(const Clip& c) const;
 
+    // Speed ramp of a clip trimmed to its visible range (first segment begins at start).
+    void normalizeRamp(Clip& c) const;
+
     Sequence& seq_;
     ObjectId& nextId_;
     LimitsFn limits_;
     CompoundMap* compounds_ = nullptr;
+    MulticamMap* multicams_ = nullptr;
 };
 
 inline Ticks compoundDuration(const Sequence& def) { return sequenceDuration(def); }

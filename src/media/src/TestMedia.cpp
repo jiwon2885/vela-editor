@@ -52,6 +52,20 @@ void addDetail(Image& img, int64_t index) {
 
 }  // namespace
 
+float testNoiseSample(uint32_t seed, int64_t s) {
+    // White noise (hash of the sample index) times a slowly varying envelope (syllable-like
+    // bursts, 60..250 ms), so cross-correlation has one clear peak and real-world-like gaps.
+    auto white = [&](int64_t i) {
+        return float(int(hash2(uint32_t(uint64_t(i)), uint32_t(uint64_t(i) >> 32), seed) & 0xFFFFu) - 32768) / 32768.0f;
+    };
+    const int64_t block = 2400;  // 50 ms at 48 kHz
+    const int64_t b = s >= 0 ? s / block : -((-s + block - 1) / block);
+    const uint32_t h = hash2(uint32_t(uint64_t(b)), uint32_t(uint64_t(b) >> 32), seed ^ 0x5bd1e995u);
+    const float env = (h & 3u) == 0 ? 0.05f : 0.2f + float(h % 1000u) / 2000.0f;
+    // Mild low-pass (average of two) keeps most energy below a few kHz like speech.
+    return 0.6f * env * 0.5f * (white(s) + white(s - 1));
+}
+
 Image makePatternFrame(const TestPattern& p, int64_t index) {
     Image img(p.width, p.height);
     // Background: slow colour ramp that differs per seed.
@@ -137,6 +151,7 @@ bool generateTestMedia(const std::string& path, const TestPattern& p, std::strin
     wp.sampleRate = p.sampleRate;
     wp.channels = p.channels;
     wp.rotation = p.rotation;
+    wp.timecode = p.timecode;
     MediaWriter w;
     if (!w.open(path, wp, error)) return false;
     int64_t samplesWritten = 0;
@@ -155,7 +170,10 @@ bool generateTestMedia(const std::string& path, const TestPattern& p, std::strin
             int64_t s = samplesWritten + i;
             double t = double(s) / p.sampleRate;
             float v = float(0.05 * std::sin(2.0 * std::numbers::pi * 440.0 * t));
-            if (p.syncEvery > 0) {
+            if (p.audioNoiseSeed != 0) {
+                const int64_t src = s - p.audioDelaySamples;
+                v = src >= 0 ? testNoiseSample(p.audioNoiseSeed, src) : testNoiseSample(p.audioNoiseSeed * 7919u + 13u, src);
+            } else if (p.syncEvery > 0) {
                 // Burst starts at the sample of the most recent sync frame.
                 int64_t syncFrame = (p.frameRate.ticksToFrame(samplesToTicks(s, p.sampleRate)) / p.syncEvery) * p.syncEvery;
                 int64_t syncSample = ticksToSamples(p.frameRate.frameToTicks(syncFrame), p.sampleRate);

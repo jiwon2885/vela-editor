@@ -31,7 +31,18 @@ struct TestPattern {
     // the background, so encoded files have realistic bitrates and decode cost. The frame
     // code band and the sync square are unaffected.
     bool detail = false;
+    // Audio content. 0: the 440 Hz tone with sync bursts (above). Otherwise deterministic
+    // band-limited noise with a syllable-like envelope from this seed (for audio sync
+    // tests), delayed by `audioDelaySamples`: sample s carries the noise of source sample
+    // s - delay (before that, unrelated noise from another seed). Two files with the same
+    // seed and different delays have the same sound shifted in time.
+    uint32_t audioNoiseSeed = 0;
+    int64_t audioDelaySamples = 0;
+    std::string timecode;  // start timecode metadata (needs a .mov path), e.g. "01:00:00:00"
 };
+
+// Sample `s` (>= or < 0) of the noise used by TestPattern::audioNoiseSeed, in -1..1.
+float testNoiseSample(uint32_t seed, int64_t s);
 
 Image makePatternFrame(const TestPattern& p, int64_t index);
 bool generateTestMedia(const std::string& utf8Path, const TestPattern& p, std::string* error = nullptr);

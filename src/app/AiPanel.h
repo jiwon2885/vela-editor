@@ -45,7 +45,10 @@ public:
     bool measureLoudness();
     bool normalizeLoudness(std::optional<double> targetLufs = {});
     bool createShort(std::optional<double> seconds = {});
-    bool addCaptions(const QString& language = {});
+    // `translate` overrides the panel's "Translate to English" option.
+    bool addCaptions(const QString& language = {}, std::optional<bool> translate = {});
+    // The transcription options Add Captions uses (model, spoken language, translation).
+    ai::TranscribeOptions captionOptions(const QString& language = {}) const;
     bool removeFillers(const QString& language = {});
     bool setSpeed(double factor);
     bool fade(bool fadeIn, double seconds);
@@ -93,6 +96,7 @@ private:
     QCheckBox* reframe_ = nullptr;
     QComboBox* model_ = nullptr;
     QComboBox* language_ = nullptr;
+    QCheckBox* translate_ = nullptr;
     QComboBox* scope_ = nullptr;
     QPushButton* silenceBtn_ = nullptr;
     QPushButton* scenesBtn_ = nullptr;

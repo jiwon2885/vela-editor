@@ -113,6 +113,10 @@ private:
     void commitTitleText();
     void pickColor(bool outline);
     void setSpeed(int index);
+    void setSpeedMode(int index);
+    void rebuildSpeedSegments(const Clip& c);
+    void setSegmentSpeed(size_t segment, Rational speed);
+    void addSpeedSegmentAtPlayhead();
     void setTransitionFromUi(bool add);
 
     Document* doc_;
@@ -123,6 +127,7 @@ private:
     QGroupBox* videoBox_;
     QGroupBox* audioBox_;
     QGroupBox* speedBox_;
+    QGroupBox* multicamBox_;
     QGroupBox* transBox_;
     QGroupBox* titleBox_;
     std::vector<PropRow> videoRows_;
@@ -130,6 +135,15 @@ private:
     QDoubleSpinBox* fadeIn_;
     QDoubleSpinBox* fadeOut_;
     QComboBox* speed_;
+    // Speed ramp: Constant / Ramp mode, one row per speed segment, add at the playhead.
+    QComboBox* speedMode_;
+    QWidget* segmentRows_;
+    QPushButton* addSegment_;
+    ObjectId rampUi_ = 0;        // clip shown in Ramp mode before it has segments
+    std::string segmentsShown_;  // signature of the rows built (rebuilt only on change)
+    // Multicam: active video / audio angle.
+    QComboBox* videoAngle_;
+    QComboBox* audioAngle_;
     QComboBox* blend_;
     // Transition
     QComboBox* transType_;

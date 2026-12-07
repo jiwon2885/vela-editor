@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 
 #include "AiPanel.h"
+#include "AngleViewer.h"
 #include "AudioMeter.h"
 #include "EffectsBrowser.h"
 #include "ExportDialog.h"
@@ -22,6 +23,7 @@
 
 #include "vela/interchange/Fcpxml.h"
 #include "vela/media/Effects.h"
+#include "vela/media/Sync.h"
 #include "vela/interchange/Srt.h"
 
 #include <QActionGroup>
@@ -37,6 +39,7 @@
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QMimeData>
@@ -56,11 +59,48 @@
 #include <QUuid>
 #include <QVBoxLayout>
 
+#include <atomic>
 #include <cmath>
+#include <thread>
 
 namespace vela {
 
 namespace {
+// Runs `work` on a worker thread behind a window-modal progress dialog with Cancel. The
+// work receives a progress callback (0..1) that returns false once cancelled.
+bool runWithProgress(QWidget* parent, const QString& title, const std::function<bool(const std::function<bool(double)>&)>& work) {
+    std::atomic<double> progress{0.0};
+    std::atomic<bool> cancel{false};
+    std::atomic<bool> done{false};
+    bool ok = false;
+    std::thread worker([&] {
+        ok = work([&](double f) {
+            progress = f;
+            return !cancel.load();
+        });
+        done = true;
+    });
+    QProgressDialog dlg(title, QObject::tr("Cancel"), 0, 1000, parent);
+    dlg.setWindowModality(Qt::WindowModal);
+    dlg.setMinimumDuration(0);
+    dlg.setAutoClose(false);
+    dlg.setAutoReset(false);
+    QTimer timer;
+    QObject::connect(&dlg, &QProgressDialog::canceled, &dlg, [&] {
+        if (!done) cancel = true;
+    });
+    QObject::connect(&timer, &QTimer::timeout, &dlg, [&] {
+        dlg.setValue(int(progress.load() * 1000));
+        if (done) dlg.close();
+    });
+    timer.start(50);
+    if (!done) dlg.exec();
+    if (!done) cancel = true;  // dialog closed by the user
+    worker.join();
+    timer.stop();
+    return ok && !cancel;
+}
+
 const char* kMediaFilter =
     "Media (*.mp4 *.mov *.m4v *.mkv *.avi *.mxf *.mts *.m2ts *.webm *.wav *.mp3 *.m4a *.aac *.flac *.aif *.aiff "
     "*.png *.jpg *.jpeg *.tif *.tiff *.bmp);;All files (*)";
@@ -112,7 +152,10 @@ MainWindow::MainWindow() {
         timeline_->setPlayhead(t);
         if (!sourceAsset_) inspector_->setPlayhead(t);  // source mode: t is source time
         updateTimecode(t);
+        updateAngleViewer();
     });
+    connect(doc_, &Document::changed, this, &MainWindow::updateAngleViewer);
+    connect(doc_, &Document::selectionChanged, this, &MainWindow::updateAngleViewer);
     connect(playback_, &PlaybackEngine::playingChanged, this, [this](bool playing) {
         playBtn_->setIcon(icons::icon(playing ? icons::Id::Pause : icons::Id::Play));
         if (!playing && playback_->droppedFrames() > 0)
@@ -418,6 +461,18 @@ void MainWindow::buildActions() {
             report(doc_->edit(tr("Reference New Parent Clip"), [id](Timeline& t) { return t.referenceNewParentClip(id); }));
     });
     clip->addSeparator();
+    add(clip, tr("New Multicam Clip…"), QKeySequence(), [this] { newMulticamFromBrowser(); })
+        ->setToolTip(tr("Synchronise the clips selected in the browser as the angles of one multicam clip"));
+    {
+        // FCP: 1-9 cut and switch at the playhead, Option-1-9 switch without a cut.
+        QMenu* mc = clip->addMenu(tr("Multicam"));
+        for (int i = 0; i < 9; ++i)
+            add(mc, tr("Cut and Switch to Angle %1").arg(i + 1), QKeySequence(Qt::Key(Qt::Key_1 + i)), [this, i] { switchToAngle(i, true); });
+        mc->addSeparator();
+        for (int i = 0; i < 9; ++i)
+            add(mc, tr("Switch to Angle %1").arg(i + 1), QKeySequence(QString("Alt+%1").arg(i + 1)), [this, i] { switchToAngle(i, false); });
+    }
+    clip->addSeparator();
     add(clip, tr("Lift from Storyline"), QKeySequence("Ctrl+Alt+Up"), [this] {
         std::vector<ObjectId> ids(doc_->selection().begin(), doc_->selection().end());
         report(doc_->edit(tr("Lift from Storyline"), [&](Timeline& t) { return t.liftFromStoryline(ids); }));
@@ -439,6 +494,12 @@ void MainWindow::buildActions() {
     add(retime, tr("Fast 200%"), QKeySequence(), [this] { retimeSelection({2, 1}, tr("Fast 200%")); });
     add(retime, tr("Reverse Clip"), QKeySequence(), [this] { retimeSelection({-1, 1}, tr("Reverse Clip")); });
     add(retime, tr("Freeze Frame"), QKeySequence(), [this] { retimeSelection({0, 1}, tr("Freeze Frame")); });
+    retime->addSeparator();
+    add(retime, tr("Blade Speed"), QKeySequence("Shift+B"), [this] { bladeSpeed(); })
+        ->setToolTip(tr("Splits the clip's speed into two segments at the playhead (set each one's speed in the Inspector)"));
+    add(retime, tr("Speed Ramp to 0%"), QKeySequence(), [this] { speedRampSelection({0, 1}, tr("Speed Ramp to 0%")); });
+    add(retime, tr("Speed Ramp to 50%"), QKeySequence(), [this] { speedRampSelection({1, 2}, tr("Speed Ramp to 50%")); });
+    add(retime, tr("Speed Ramp to 200%"), QKeySequence(), [this] { speedRampSelection({2, 1}, tr("Speed Ramp to 200%")); });
     clip->addSeparator();
     add(clip, tr("Trim Start to Playhead"), QKeySequence("Alt+["), [this] { trimToPlayhead(true); });
     add(clip, tr("Trim End to Playhead"), QKeySequence("Alt+]"), [this] { trimToPlayhead(false); });
@@ -517,6 +578,7 @@ void MainWindow::buildActions() {
         proxyOriginalAct_->setChecked(true);
     }
     add(view, tr("Render Queue"), QKeySequence("Ctrl+9"), [this] { showRenderQueue(); });
+    add(view, tr("Angle Viewer"), QKeySequence("Ctrl+Shift+7"), [this] { showAngleViewer(); });
 
     QMenu* tools = menuBar()->addMenu(tr("&Tools"));
     auto* group = new QActionGroup(this);
@@ -548,13 +610,14 @@ void MainWindow::buildActions() {
     add(aiMenu, tr("Create Short…"), QKeySequence(), [this] { ai_->createShort(); });
     aiMenu->addSeparator();
     QAction* capAct = add(aiMenu, tr("Add Captions from Speech"), QKeySequence(), [this] { ai_->addCaptions(); });
+    QAction* transAct = add(aiMenu, tr("Add English Captions (Translate Speech)"), QKeySequence(), [this] { ai_->addCaptions({}, true); });
     QAction* fillAct = add(aiMenu, tr("Remove Filler Words…"), QKeySequence(), [this] { ai_->removeFillers(); });
     aiMenu->addSeparator();
     add(aiMenu, tr("Show AI Panel"), QKeySequence(), [this] { showAiPanel(); });
-    connect(aiMenu, &QMenu::aboutToShow, this, [this, capAct, fillAct] {
+    connect(aiMenu, &QMenu::aboutToShow, this, [this, capAct, transAct, fillAct] {
         QString why;
         const bool ok = ai_->speechReady(&why);
-        for (QAction* a : {capAct, fillAct}) {
+        for (QAction* a : {capAct, transAct, fillAct}) {
             a->setEnabled(ok);
             a->setToolTip(why);
         }
@@ -950,13 +1013,25 @@ void MainWindow::importSrt() {
 }
 
 void MainWindow::exportSrt() {
-    auto cues = captionsFromSequence(doc_->sequence());
-    if (cues.empty()) {
+    // One SRT per language: with captions in several languages (e.g. original and
+    // translated), choose which to export.
+    const auto langs = captionLanguages(doc_->sequence());
+    if (langs.empty()) {
         QMessageBox::information(this, tr("Export Captions"), tr("The timeline has no caption clips."));
         return;
     }
-    QString f = QFileDialog::getSaveFileName(this, tr("Export Captions"), QDir::homePath() + "/captions.srt",
-                                             tr("SubRip subtitles (*.srt)"));
+    std::string lang = langs.front();
+    if (langs.size() > 1) {
+        QStringList items;
+        for (const auto& l : langs) items << (l.empty() ? tr("Captions without a language") : QString::fromStdString(l));
+        bool ok = false;
+        const QString pick = QInputDialog::getItem(this, tr("Export Captions"), tr("Captions to export:"), items, 0, false, &ok);
+        if (!ok) return;
+        lang = langs[size_t(std::max<qsizetype>(0, items.indexOf(pick)))];
+    }
+    auto cues = captionsFromSequence(doc_->sequence(), &lang);
+    const QString suggested = QDir::homePath() + "/captions" + (lang.empty() ? QString() : "." + QString::fromStdString(lang)) + ".srt";
+    QString f = QFileDialog::getSaveFileName(this, tr("Export Captions"), suggested, tr("SubRip subtitles (*.srt)"));
     if (f.isEmpty()) return;
     std::string err;
     if (!writeSrtFile(f.toStdString(), cues, &err)) QMessageBox::warning(this, tr("Export Captions"), QString::fromStdString(err));
@@ -1330,6 +1405,186 @@ void MainWindow::retimeSelection(Rational speed, const QString& label) {
             if (auto r = tl.setSpeed(id, speed); !r) return r;
         return {};
     }));
+}
+
+void MainWindow::speedRampSelection(Rational target, const QString& label) {
+    std::vector<ObjectId> ids;
+    for (ObjectId id : commandTargets()) {
+        auto pc = doc_->timeline().find(id);
+        if (pc && pc->clip->kind == ClipKind::Media) ids.push_back(id);
+    }
+    if (ids.empty()) return statusBar()->showMessage(tr("Select a media clip to ramp"), 3000);
+    report(doc_->edit(label, [&](Timeline& tl) -> EditResult {
+        for (ObjectId id : ids)
+            if (auto r = tl.speedRampTo(id, target); !r) return r;
+        return {};
+    }));
+}
+
+void MainWindow::bladeSpeed() {
+    const Ticks t = editTime();
+    ObjectId id = 0;
+    Ticks local = 0;
+    for (const auto& pc : layoutSequence(doc_->sequence()))
+        if (pc.clip->kind == ClipKind::Media && pc.range.contains(t) &&
+            (id == 0 || doc_->selection().count(pc.clip->id))) {
+            id = pc.clip->id;
+            local = pc.clip->start + (t - pc.range.start);
+        }
+    if (!id) return statusBar()->showMessage(tr("Move the playhead over a media clip to blade its speed"), 3000);
+    report(doc_->edit(tr("Blade Speed"), [&](Timeline& tl) { return tl.addSpeedSegment(id, local); }));
+}
+
+// ---------------------------------------------------------------------------------
+// Multicam
+// ---------------------------------------------------------------------------------
+
+ObjectId MainWindow::multicamAt(Ticks t) const {
+    ObjectId best = 0;
+    int bestLane = INT32_MAX;
+    for (const auto& pc : layoutSequence(doc_->sequence())) {
+        if (!pc.clip->isMulticam() || !pc.range.contains(t)) continue;
+        if (doc_->selection().count(pc.clip->id)) return pc.clip->id;
+        if (std::abs(pc.lane) < bestLane) {
+            best = pc.clip->id;
+            bestLane = std::abs(pc.lane);
+        }
+    }
+    return best;
+}
+
+bool MainWindow::newMulticamClip(const std::vector<ObjectId>& assetIds, MulticamSync sync, const QString& name,
+                                 QString* message) {
+    auto fail = [&](const QString& m) {
+        if (message) *message = m;
+        statusBar()->showMessage(m, 6000);
+        return false;
+    };
+    if (sourceAsset_) showTimeline();
+    std::vector<Asset> assets;  // copies: the sync worker reads them
+    for (ObjectId id : assetIds)
+        if (const Asset* a = doc_->project().findAsset(id); a && !a->info.isStill && a->info.duration > 0) assets.push_back(*a);
+    if (assets.size() < 2) return fail(tr("Select two or more video or audio clips in the browser for a multicam clip"));
+    if (assets.size() > 16) return fail(tr("A multicam clip can have at most 16 angles"));
+    std::vector<const Asset*> ptrs;
+    for (const auto& a : assets) ptrs.push_back(&a);
+    SyncResult sr;
+    if (sync == MulticamSync::ClipStart) {
+        sr.ok = true;
+        sr.offsets.assign(assets.size(), 0);
+    } else if (sync == MulticamSync::Timecode) {
+        sr = syncByTimecode(ptrs);
+    } else {
+        runWithProgress(this, tr("Synchronising angles by audio…"), [&](const std::function<bool(double)>& p) {
+            sr = syncByAudio(ptrs, SyncOptions{}, p);
+            return sr.ok;
+        });
+    }
+    if (!sr.ok)
+        return fail(sr.cancelled || sr.error.empty() ? tr("Multicam synchronisation cancelled")
+                                                     : tr("Cannot synchronise the angles: %1").arg(QString::fromStdString(sr.error)));
+    std::vector<ObjectId> ids;
+    for (const auto& a : assets) ids.push_back(a.id);
+    Multicam def = buildMulticam(doc_->project(), ids, sr.offsets, name.toStdString(), doc_->project().nextId);
+    const size_t angles = def.angles.size();
+    ObjectId made = 0;
+    const Ticks at = editTime();
+    EditResult r = doc_->edit(tr("New Multicam Clip"), [&](Timeline& t) { return t.createMulticam(def, at, &made); });
+    if (!r) return fail(QString::fromStdString(r.error));
+    if (made) doc_->setSelection({made});
+    QString msg = tr("Created multicam clip \"%1\" with %2 angles").arg(name).arg(angles);
+    QStringList notes;
+    for (const auto& n : sr.notes) notes << QString::fromStdString(n);
+    if (!notes.isEmpty()) msg += " — " + notes.join("; ");
+    if (message) *message = msg;
+    statusBar()->showMessage(msg, 8000);
+    updateAngleViewer();
+    return true;
+}
+
+void MainWindow::newMulticamFromBrowser() {
+    const auto ids = browser_->selectedAssets();
+    std::vector<const Asset*> usable;
+    for (ObjectId id : ids)
+        if (const Asset* a = doc_->project().findAsset(id); a && !a->info.isStill && a->info.duration > 0) usable.push_back(a);
+    if (usable.size() < 2) return statusBar()->showMessage(tr("Select two or more video or audio clips in the browser"), 4000);
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("New Multicam Clip"));
+    auto* form = new QFormLayout(&dlg);
+    auto* name = new QLineEdit(tr("Multicam Clip %1").arg(doc_->project().multicams.size() + 1));
+    auto* sync = new QComboBox;
+    sync->addItem(tr("Audio (waveform match)"), int(MulticamSync::Audio));
+    sync->addItem(tr("Start timecode"), int(MulticamSync::Timecode));
+    sync->addItem(tr("Start of clips"), int(MulticamSync::ClipStart));
+    bool allAudio = true;
+    QStringList names;
+    for (size_t i = 0; i < usable.size(); ++i) {
+        allAudio = allAudio && usable[i]->info.hasAudio;
+        names << QString("%1  %2").arg(i + 1).arg(QString::fromStdString(usable[i]->name));
+    }
+    if (!allAudio) sync->setCurrentIndex(2);
+    auto* list = new QLabel(names.join("\n"));
+    form->addRow(tr("Name"), name);
+    form->addRow(tr("Synchronise by"), sync);
+    form->addRow(tr("Angles"), list);
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    form->addRow(bb);
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted) return;
+    std::vector<ObjectId> assetIds;
+    for (const Asset* a : usable) assetIds.push_back(a->id);
+    QString msg;
+    if (!newMulticamClip(assetIds, MulticamSync(sync->currentData().toInt()), name->text().trimmed(), &msg))
+        QMessageBox::warning(this, tr("New Multicam Clip"), msg);
+}
+
+bool MainWindow::switchToAngle(int index, bool cut) {
+    if (sourceAsset_) return false;
+    const Ticks t = playback_->isPlaying() ? playback_->position() : editTime();
+    const ObjectId id = multicamAt(t);
+    if (!id) {
+        statusBar()->showMessage(tr("Move the playhead over a multicam clip to switch angles"), 3000);
+        return false;
+    }
+    const Multicam* def = nullptr;
+    for (const auto& pc : layoutSequence(doc_->sequence()))
+        if (pc.clip->id == id) def = doc_->project().findMulticam(pc.clip->multicamId);
+    if (!def || index < 0 || index >= int(def->angles.size())) {
+        statusBar()->showMessage(tr("This multicam clip has %n angle(s)", nullptr, def ? int(def->angles.size()) : 0), 3000);
+        return false;
+    }
+    const ObjectId angle = def->angles[size_t(index)].id;
+    const QString angleName = QString::fromStdString(def->angles[size_t(index)].name);
+    const AngleSwitch which = angleViewer_ ? angleViewer_->switchMode() : AngleSwitch::Both;
+    EditResult r = doc_->edit(cut ? tr("Cut and Switch Angle") : tr("Switch Angle"), [&](Timeline& tl) {
+        return cut ? tl.cutAndSwitchAngle(id, t, angle, which) : tl.switchAngle(id, angle, which);
+    });
+    report(r);
+    if (r) statusBar()->showMessage(tr("Angle %1: %2").arg(index + 1).arg(angleName), 2000);
+    return r.ok;
+}
+
+AngleViewer* MainWindow::angleViewer() {
+    if (!angleViewer_) {
+        angleViewer_ = new AngleViewer(doc_, this);
+        connect(angleViewer_, &AngleViewer::angleActivated, this, [this](int i, bool cut) { switchToAngle(i, cut); });
+        connect(angleViewer_, &AngleViewer::playPauseRequested, playback_, [this] { playback_->togglePlay(); });
+    }
+    return angleViewer_;
+}
+
+void MainWindow::showAngleViewer() {
+    AngleViewer* v = angleViewer();
+    v->show();
+    v->raise();
+    updateAngleViewer();
+}
+
+void MainWindow::updateAngleViewer() {
+    if (!angleViewer_ || !angleViewer_->isVisible() || sourceAsset_) return;
+    const Ticks t = playback_->position();
+    angleViewer_->setTarget(multicamAt(t), t);
 }
 
 void MainWindow::addTitle() {

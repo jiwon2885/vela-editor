@@ -31,6 +31,7 @@ class ProxyManager;
 class RenderQueue;
 class RenderQueuePanel;
 class ShortcutManager;
+class AngleViewer;
 struct WorkspaceLayout;
 struct ExportSettings;
 
@@ -66,6 +67,23 @@ public:
     bool saveWorkspace(const QString& name, QString* error = nullptr);
     bool removeWorkspace(const QString& name);
     QString currentWorkspace() const { return currentWorkspace_; }
+
+    // ---- multicam (Clip > New Multicam Clip, Clip > Multicam, View > Angle Viewer) ----
+    enum class MulticamSync { ClipStart, Timecode, Audio };
+    // Builds a multicam clip from browser assets (angle order = list order), synchronised
+    // as asked (audio sync runs on a worker thread with a progress dialog), and inserts it
+    // at the playhead as one undo step. `message` receives notes (sync quality) or the error.
+    bool newMulticamClip(const std::vector<ObjectId>& assets, MulticamSync sync, const QString& name,
+                         QString* message = nullptr);
+    // Angle `index` (0-based) of the multicam clip under the playhead: cut at the playhead and
+    // switch (cut = true, keys 1-9) or switch the whole clip (Alt+1-9). Uses the Angle
+    // Viewer's switch mode (video and audio, video only, audio only).
+    bool switchToAngle(int index, bool cut);
+    // The multicam clip at timeline time t: the selected one if it covers t, otherwise the
+    // one nearest the primary storyline. 0 if none.
+    ObjectId multicamAt(Ticks t) const;
+    AngleViewer* angleViewer();  // created on first use
+    void showAngleViewer();
 
 protected:
     void closeEvent(QCloseEvent*) override;
@@ -134,6 +152,11 @@ private:
     // Compound clips: Alt+G, and the timeline toolbar's back button / path.
     void newCompoundClip();
     void updateBreadcrumb();
+    // Multicam and speed ramp commands.
+    void newMulticamFromBrowser();
+    void updateAngleViewer();
+    void speedRampSelection(Rational target, const QString& label);
+    void bladeSpeed();
 
     Document* doc_;
     PlaybackEngine* playback_;
@@ -170,6 +193,7 @@ private:
     ProxyManager* proxies_ = nullptr;
     RenderQueue* queue_ = nullptr;
     QPointer<RenderQueuePanel> queuePanel_;
+    QPointer<AngleViewer> angleViewer_;
     ShortcutManager* shortcuts_ = nullptr;
     QString currentWorkspace_;
     MediaCache* cache_;

@@ -840,3 +840,327 @@ TEST_CASE("compound: instances follow their contents' length; undo restores") {
     pruneUnusedCompounds(p);
     CHECK(p.compounds.empty());
 }
+
+// ---- B-029: reverse retime -----------------------------------------------------------------
+
+TEST_CASE("B-029: a reversed clip shows its media span's last frame first and its first frame last") {
+    Fixture f;
+    REQUIRE(f.tl.setSpeed(f.B, Rational(-1, 1)));  // media 60..110 reversed
+    const Clip& b = *f.tl.find(f.B)->clip;
+    CHECK(b.mediaSpan() == TimeRange{F(60), F(50)});  // the span is unchanged (frames 60..109)
+    CHECK(b.displayTime(b.start, kRate) == F(109));
+    CHECK(b.displayTime(b.start + F(1), kRate) == F(108));
+    CHECK(b.displayTime(b.start + F(49), kRate) == F(60));
+    for (int k = 0; k < 50; ++k) CHECK(b.displayTime(b.start + F(k), kRate) == F(109 - k));
+    // Mid-frame local times (sub-frame scrubbing) stay inside the same frame.
+    CHECK(b.displayTime(b.start + F(10) + 1000, kRate) == F(99));
+    // -200 %: every other frame, mirrored (109, 107, ..., 61).
+    REQUIRE(f.tl.setSpeed(f.B, Rational(-2, 1)));
+    const Clip& b2 = *f.tl.find(f.B)->clip;
+    CHECK(f.at(f.B).second == 25);
+    CHECK(b2.displayTime(b2.start, kRate) == F(109));
+    CHECK(b2.displayTime(b2.start + F(24), kRate) == F(61));
+    // -50 %: each frame twice, the first frame shown is still the last of the span.
+    REQUIRE(f.tl.setSpeed(f.B, Rational(-1, 2)));
+    const Clip& b3 = *f.tl.find(f.B)->clip;
+    CHECK(b3.displayTime(b3.start, kRate) == F(109));
+    CHECK(b3.displayTime(b3.start + F(1), kRate) == F(109));
+    CHECK(b3.displayTime(b3.start + F(2), kRate) == F(108));
+    CHECK(b3.displayTime(b3.end() - F(1), kRate) == F(60));
+    // Forward clips: the display time is the media time.
+    REQUIRE(f.tl.setSpeed(f.B, Rational(1, 1)));
+    const Clip& b4 = *f.tl.find(f.B)->clip;
+    CHECK(b4.displayTime(b4.start + F(7), kRate) == F(67));
+    CHECK(f.tl.validate().empty());
+}
+
+// ---- speed ramps ---------------------------------------------------------------------------
+
+namespace {
+int64_t mediaFrameAt(const Fixture& f, ObjectId id, int64_t localFrame) {
+    const Clip& c = *f.tl.find(id)->clip;
+    return kRate.ticksToFrame(c.mediaTime(c.start + F(localFrame)));
+}
+}  // namespace
+
+TEST_CASE("speed ramps: media time is the integral of the segment speeds; changes ripple") {
+    Fixture f;
+    // B: 50 frames of media 60..110 at 100 %. Blade its speed 20 frames in.
+    {
+        const Clip& b = *f.tl.find(f.B)->clip;
+        REQUIRE(f.tl.addSpeedSegment(f.B, b.start + F(20)));
+    }
+    REQUIRE(f.tl.find(f.B)->clip->speedRamp.size() == 2);
+    CHECK(f.at(f.B).second == 50);  // same speed on both sides: nothing moves
+    for (int k = 0; k < 50; ++k) CHECK(mediaFrameAt(f, f.B, k) == 60 + k);
+    CHECK_FALSE(f.tl.addSpeedSegment(f.B, f.tl.find(f.B)->clip->start + F(20)));  // already a boundary
+    // Second segment at 200 %: its 30 frames of media play in 15; the clip and C ripple.
+    REQUIRE(f.tl.setSegmentSpeed(f.B, 1, Rational(2, 1)));
+    CHECK(f.at(f.B).second == 35);
+    CHECK(f.pos(f.C) == 135);
+    for (int k = 0; k < 20; ++k) CHECK(mediaFrameAt(f, f.B, k) == 60 + k);
+    for (int k = 20; k < 35; ++k) CHECK(mediaFrameAt(f, f.B, k) == 80 + 2 * (k - 20));
+    CHECK(f.tl.find(f.B)->clip->mediaSpan() == TimeRange{F(60), F(50)});  // media kept
+    CHECK(f.tl.validate().empty());
+    // A hold segment keeps its length; the media after it continues from the held frame.
+    {
+        const Clip& b = *f.tl.find(f.B)->clip;
+        REQUIRE(f.tl.addSpeedSegment(f.B, b.start + F(10)));
+    }
+    REQUIRE(f.tl.setSegmentSpeed(f.B, 1, Rational(0, 1)));
+    CHECK(f.at(f.B).second == 35);
+    for (int k = 10; k < 20; ++k) CHECK(mediaFrameAt(f, f.B, k) == 70);
+    for (int k = 20; k < 35; ++k) CHECK(mediaFrameAt(f, f.B, k) == 70 + 2 * (k - 20));
+    {
+        const Clip& b = *f.tl.find(f.B)->clip;
+        CHECK(b.speedAt(b.start + F(15)).num == 0);
+        CHECK(b.speedAt(b.start + F(25)) == Rational(2, 1));
+        auto segs = Timeline::speedSegments(b);
+        REQUIRE(segs.size() == 3);
+        CHECK(segs[0].end - segs[0].begin == F(10));
+        CHECK(segs[2].end == b.end());
+    }
+    // Back to 100 %: the hold consumes media again (later media shifts forward, still fits).
+    REQUIRE(f.tl.setSegmentSpeed(f.B, 1, Rational(1, 1)));
+    for (int k = 0; k < 20; ++k) CHECK(mediaFrameAt(f, f.B, k) == 60 + k);
+    for (int k = 20; k < 35; ++k) CHECK(mediaFrameAt(f, f.B, k) == 80 + 2 * (k - 20));
+    // Reverse and out-of-range speeds are refused, the clip is unchanged.
+    const Clip before = *f.tl.find(f.B)->clip;
+    CHECK_FALSE(f.tl.setSegmentSpeed(f.B, 0, Rational(-1, 1)));
+    CHECK_FALSE(f.tl.setSegmentSpeed(f.B, 0, Rational(21, 1)));
+    CHECK_FALSE(f.tl.setSegmentSpeed(f.B, 7, Rational(1, 2)));
+    CHECK(*f.tl.find(f.B)->clip == before);
+    // Constant speed replaces the ramp and keeps the media range.
+    REQUIRE(f.tl.setSpeed(f.B, Rational(1, 1)));
+    CHECK(f.tl.find(f.B)->clip->speedRamp.empty());
+    CHECK(f.at(f.B).second == 50);
+    CHECK(mediaFrameAt(f, f.B, 0) == 60);
+    CHECK(f.tl.validate().empty());
+}
+
+TEST_CASE("speed ramps: a segment that would run past the media end trims the clip end") {
+    Fixture f;
+    // D ends at the end of its media (900..1000 of a 1000-frame asset).
+    Clip d = f.tl.makeMediaClip(f.project.assets[f.assetId], F(900), F(100));
+    const ObjectId D = d.id;
+    REQUIRE(f.tl.append(d));
+    const Clip& c0 = *f.tl.find(D)->clip;
+    REQUIRE(f.tl.addSpeedSegment(D, c0.start + F(50)));
+    // First half held: 100 frames show media 900, 900, ..., 900..949.
+    REQUIRE(f.tl.setSegmentSpeed(D, 0, Rational(0, 1)));
+    CHECK(f.at(D).second == 100);
+    CHECK(mediaFrameAt(f, D, 49) == 900);
+    CHECK(mediaFrameAt(f, D, 50) == 900);
+    // Hold -> 200 %: the first 50 frames now consume all 100 media frames; the second segment
+    // has no media left, so the clip ends after the first one.
+    REQUIRE(f.tl.setSegmentSpeed(D, 0, Rational(2, 1)));
+    CHECK(f.at(D).second == 50);
+    CHECK(f.tl.find(D)->clip->speedRamp.size() == 1);
+    CHECK(f.tl.find(D)->clip->mediaSpan().end() == F(1000));
+    CHECK(f.tl.validate().empty());
+}
+
+TEST_CASE("speed ramps: Speed Ramp to 0 % and 200 % step the speed, keep the media, whole frames") {
+    Fixture f;
+    REQUIRE(f.tl.speedRampTo(f.B, Rational(0, 1)));
+    const Clip& b = *f.tl.find(f.B)->clip;
+    REQUIRE(b.speedRamp.size() == 4);
+    CHECK(b.speedRamp[0].speed == Rational(7, 8));
+    CHECK(b.speedRamp[1].speed == Rational(5, 8));
+    CHECK(b.speedRamp[2].speed == Rational(3, 8));
+    CHECK(b.speedRamp[3].speed == Rational(1, 8));
+    // 12.5 media frames per segment: 14 + 20 + 33 + 100 timeline frames (rounded).
+    CHECK(f.at(f.B).second == 167);
+    CHECK(f.pos(f.C) == 267);
+    for (size_t i = 0; i < b.speedRamp.size(); ++i)
+        CHECK((b.speedRamp[i].begin - b.start) % kRate.frameDuration() == 0);
+    CHECK(b.mediaSpan().start == F(60));
+    CHECK(b.mediaSpan().end() <= F(110));
+    CHECK(b.mediaSpan().end() > F(109));
+    CHECK(f.tl.validate().empty());
+    // To 200 %: 9/8 .. 15/8; the rounded lengths would overrun the media by a fraction of a
+    // frame, so the end is trimmed back one frame to stay inside it.
+    REQUIRE(f.tl.speedRampTo(f.B, Rational(2, 1)));
+    const Clip& b2 = *f.tl.find(f.B)->clip;
+    CHECK(b2.speedRamp[0].speed == Rational(9, 8));
+    CHECK(b2.speedRamp[3].speed == Rational(15, 8));
+    CHECK(f.at(f.B).second == 34);
+    CHECK(b2.mediaSpan().end() <= F(110));
+    CHECK(f.tl.validate().empty());
+    // Reverse clips cannot be ramped.
+    REQUIRE(f.tl.setSpeed(f.C, Rational(-1, 1)));
+    CHECK_FALSE(f.tl.speedRampTo(f.C, Rational(0, 1)));
+    CHECK_FALSE(f.tl.addSpeedSegment(f.C, f.tl.find(f.C)->clip->start + F(10)));
+}
+
+TEST_CASE("speed ramps: trimming, blading and joining keep the picture; undo restores") {
+    Fixture f;
+    EditHistory h;
+    h.push(f.seq, "ramp");
+    {
+        const Clip& b = *f.tl.find(f.B)->clip;
+        REQUIRE(f.tl.addSpeedSegment(f.B, b.start + F(20)));
+    }
+    REQUIRE(f.tl.setSegmentSpeed(f.B, 1, Rational(2, 1)));  // 20 frames at 1x, 15 at 2x
+    // Trim 5 frames off the start: the remaining frames show the same media.
+    REQUIRE(f.tl.rippleTrimStart(f.B, F(5)));
+    CHECK(mediaFrameAt(f, f.B, 0) == 65);
+    CHECK(mediaFrameAt(f, f.B, 15) == 80);
+    CHECK(mediaFrameAt(f, f.B, 16) == 82);
+    // Editing a segment after the trim drops the hidden part of the ramp (picture unchanged).
+    REQUIRE(f.tl.setSegmentSpeed(f.B, 0, Rational(1, 1)));
+    CHECK(f.tl.find(f.B)->clip->speedRamp.front().begin == f.tl.find(f.B)->clip->start);
+    CHECK(mediaFrameAt(f, f.B, 0) == 65);
+    CHECK(mediaFrameAt(f, f.B, 16) == 82);
+    // Blade through the ramp and join again.
+    const Ticks cut = f.tl.find(f.B)->range.start + F(10);
+    REQUIRE(f.tl.blade(cut));
+    const ObjectId left = f.B;
+    CHECK(mediaFrameAt(f, f.seq.primary[2].id, 0) == 75);
+    REQUIRE(f.tl.joinThroughEdit(left));
+    CHECK(f.at(f.B).second == 30);
+    CHECK(f.tl.validate().empty());
+    REQUIRE(h.undo(f.seq));
+    CHECK(f.tl.find(f.B)->clip->speedRamp.empty());
+    CHECK(f.at(f.B).second == 50);
+}
+
+// ---- multicam --------------------------------------------------------------------------------
+
+namespace {
+
+struct McFixture {
+    Project project;
+    Sequence seq;
+    Timeline tl;
+    ObjectId A = 0, B = 0, C = 0;  // assets: A video+audio 300 f, B video+audio 200 f, C audio only 400 f
+    McFixture() : tl(seq, project.nextId, [this](const Clip& c) { return limits(c); }, &project.compounds, &project.multicams) {
+        seq.id = project.allocateId();
+        seq.format.frameRate = kRate;
+        A = asset("A", true, true, 300);
+        B = asset("B", true, true, 200);
+        C = asset("C", false, true, 400);
+    }
+    ObjectId asset(const std::string& name, bool video, bool audio, int64_t frames) {
+        Asset a;
+        a.id = project.allocateId();
+        a.name = name;
+        a.info.hasVideo = video;
+        a.info.hasAudio = audio;
+        a.info.duration = F(frames);
+        a.info.width = 640;
+        a.info.height = 360;
+        project.assets[a.id] = a;
+        return a.id;
+    }
+    MediaLimits limits(const Clip& c) const {
+        const Asset* a = project.findAsset(c.assetId);
+        return {0, a ? a->info.duration : 0};
+    }
+    // A multicam clip of A, B, C with the given sync offsets, appended; returns its clip id.
+    ObjectId make(std::vector<Ticks> offsets) {
+        Multicam def = buildMulticam(project, {A, B, C}, std::move(offsets), "MC", project.nextId);
+        ObjectId id = 0;
+        REQUIRE(tl.createMulticam(def, tl.duration(), &id));
+        return id;
+    }
+    const Multicam& def() const { return project.multicams.begin()->second; }
+    ObjectId angle(size_t i) const { return def().angles.at(i).id; }
+    const Clip& clipAt(Ticks t) const {
+        for (const auto& pc : tl.layout())
+            if (pc.clip->isMulticam() && pc.range.contains(t)) return *pc.clip;
+        FAIL("no multicam clip at " << t);
+        return seq.primary.front();
+    }
+};
+
+}  // namespace
+
+TEST_CASE("multicam: sync offsets are normalised; the clip spans every angle") {
+    McFixture m;
+    const ObjectId id = m.make({F(10), F(0), F(-20)});
+    const Multicam& d = m.def();
+    REQUIRE(d.angles.size() == 3);
+    CHECK(d.angles[0].offset == F(30));  // earliest angle (C) starts at multicam time 0
+    CHECK(d.angles[1].offset == F(20));
+    CHECK(d.angles[2].offset == F(0));
+    CHECK(d.duration == F(400));          // C: 0 + 400 frames
+    CHECK(d.angles[0].name == "A");
+    CHECK_FALSE(d.angles[2].hasVideo);
+    const Clip& c = *m.tl.find(id)->clip;
+    CHECK(c.isMulticam());
+    CHECK(c.duration == F(400));
+    CHECK(c.videoAngle == m.angle(0));   // first angle with video
+    CHECK(c.audioAngle == m.angle(0));   // first angle with audio
+    // Media limits: the multicam duration.
+    CHECK_FALSE(m.tl.rippleTrimEnd(id, F(1)));
+    REQUIRE(m.tl.rippleTrimEnd(id, -F(100)));
+    REQUIRE(m.tl.slip(id, F(50)));
+    CHECK_FALSE(m.tl.slip(id, F(51)));
+    CHECK(m.tl.validate().empty());
+    // Without a project map the operation is refused.
+    Sequence s2;
+    Timeline bare(s2, m.project.nextId);
+    CHECK_FALSE(bare.createMulticam(Multicam{}, 0));
+}
+
+TEST_CASE("multicam: cut and switch blades at the playhead; switch changes a whole clip; undo") {
+    McFixture m;
+    const ObjectId id = m.make({0, 0, 0});
+    EditHistory h;
+    h.push(m.seq, "before");
+    const Sequence original = m.seq;
+    // Cut to angle B at frame 100: [0,100) A, [100,400) B (video and audio).
+    REQUIRE(m.tl.cutAndSwitchAngle(id, F(100), m.angle(1)));
+    REQUIRE(m.seq.primary.size() == 2);
+    CHECK(m.clipAt(F(99)).videoAngle == m.angle(0));
+    CHECK(m.clipAt(F(100)).videoAngle == m.angle(1));
+    CHECK(m.clipAt(F(100)).audioAngle == m.angle(1));
+    CHECK(m.clipAt(F(100)).start == F(100));  // multicam time continues across the cut
+    // The active angle again: refused, nothing changes (no blade).
+    const Sequence s1 = m.seq;
+    CHECK_FALSE(m.tl.cutAndSwitchAngle(m.clipAt(F(200)).id, F(200), m.angle(1)));
+    CHECK(m.seq == s1);
+    // C has no video: a video-only switch is refused; an audio-only cut works.
+    CHECK_FALSE(m.tl.cutAndSwitchAngle(m.clipAt(F(250)).id, F(250), m.angle(2), AngleSwitch::Video));
+    REQUIRE(m.tl.cutAndSwitchAngle(m.clipAt(F(250)).id, F(250), m.angle(2), AngleSwitch::Audio));
+    CHECK(m.seq.primary.size() == 3);
+    CHECK(m.clipAt(F(300)).videoAngle == m.angle(1));
+    CHECK(m.clipAt(F(300)).audioAngle == m.angle(2));
+    // Switch without a cut: the whole first clip's video.
+    REQUIRE(m.tl.switchAngle(m.seq.primary[0].id, m.angle(1), AngleSwitch::Video));
+    CHECK(m.seq.primary.size() == 3);
+    CHECK(m.seq.primary[0].videoAngle == m.angle(1));
+    CHECK(m.seq.primary[0].audioAngle == m.angle(0));
+    // At a clip's first frame a cut only switches.
+    REQUIRE(m.tl.cutAndSwitchAngle(m.seq.primary[1].id, F(100), m.angle(0)));
+    CHECK(m.seq.primary.size() == 3);
+    // Same angles on both sides of an edit: a through edit that joins.
+    REQUIRE(m.tl.switchAngle(m.seq.primary[0].id, m.angle(0), AngleSwitch::Video));
+    REQUIRE(m.tl.joinThroughEdit(m.seq.primary[0].id));
+    CHECK(m.seq.primary.size() == 2);
+    CHECK(m.seq.primary[0].duration == F(250));
+    CHECK(m.tl.validate().empty());
+    // Undo restores the single clip.
+    REQUIRE(h.undo(m.seq));
+    CHECK(m.seq == original);
+}
+
+TEST_CASE("multicam: unused definitions are pruned; nested in a compound they stay") {
+    McFixture m;
+    const ObjectId id = m.make({0, 0, 0});
+    m.project.sequences.push_back(m.seq);
+    pruneUnusedMulticams(m.project);
+    CHECK(m.project.multicams.size() == 1);
+    // The same clip inside a compound definition keeps it alive.
+    Sequence def;
+    def.id = m.project.allocateId();
+    def.primary.push_back(*m.tl.find(id)->clip);
+    m.project.compounds[def.id] = def;
+    m.project.sequences.clear();
+    pruneUnusedMulticams(m.project);
+    CHECK(m.project.multicams.size() == 1);
+    m.project.compounds.clear();
+    pruneUnusedMulticams(m.project);
+    CHECK(m.project.multicams.empty());
+}

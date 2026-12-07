@@ -9,7 +9,10 @@
   (Windows gated step; macOS CLI printed the correct JFK transcript).
 - **Local Windows:** full build OK; 144 tests pass; NVENC export 60 fps at 1080p; GUI runs on the real desktop
   (window screenshot reviewed 2026-12-07).
-- **Open bugs:** B-029 (reverse retime first frame). See BUGS.md.
+- **Open bugs:** none of the reviewed ones (B-029 fixed 2026-12-07). See BUGS.md.
+- **Multicam, speed ramps, translated captions (T2-MULTICAM, T2-RAMPS, T3-TRANSLATE) and B-029:** implemented,
+  Testing (local Windows: MSVC /W4 clean, ctest 245/245 incl. 4 opt-in skips; the env-gated whisper translate
+  test passed locally with ggml-tiny.bin + jfk.wav; `dev.ps1 smoke` OK). CI pending, not committed yet.
 - **Curves, stabilization, title animation, plug-ins (T2-CURVES, T2-STAB, T2-TEXTANIM, T2-PLUGINS):**
   implemented, Testing (local Windows: MSVC /W4 clean, ctest 219/219 incl. 3 opt-in skips, smoke OK; CI
   pending, not committed yet). Plug-in ABI documented in docs/plugins.md.

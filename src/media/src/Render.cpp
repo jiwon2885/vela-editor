@@ -24,16 +24,28 @@ const Asset* videoAsset(const Clip& c, const Project& p) {
     return a && a->online && a->info.hasVideo ? a : nullptr;
 }
 
+// The active video (audio) angle of a multicam clip and its asset, if usable.
+const MulticamAngle* multicamAngle(const Clip& c, const Project& p, bool audio, const Asset** asset) {
+    const Multicam* m = p.findMulticam(c.multicamId);
+    const MulticamAngle* a = m ? m->findAngle(audio ? c.audioAngle : c.videoAngle) : nullptr;
+    const Asset* as = a ? p.findAsset(a->assetId) : nullptr;
+    if (!as || !as->online || !(audio ? as->info.hasAudio : as->info.hasVideo)) return nullptr;
+    if (asset) *asset = as;
+    return a;
+}
+
 bool isVisualClip(const Clip& c, const Project& p) {
     if (!c.settings.enabled || !c.settings.videoEnabled) return false;
     if (c.isTitle()) return true;
     if (c.isCompound()) return p.findCompound(c.compoundId) != nullptr;
+    if (c.isMulticam()) return multicamAngle(c, p, false, nullptr) != nullptr;
     return videoAsset(c, p) != nullptr;
 }
 
 bool isAudible(const Clip& c, const Project& p) {
     if (!c.settings.enabled || !c.settings.audioEnabled) return false;
     if (c.isCompound()) return p.findCompound(c.compoundId) != nullptr;
+    if (c.isMulticam()) return multicamAngle(c, p, true, nullptr) != nullptr;
     if (c.kind != ClipKind::Media) return false;
     const Asset* a = p.findAsset(c.assetId);
     return a && a->online && a->info.hasAudio;
@@ -445,8 +457,20 @@ void FrameRenderer::drawClip(Image& canvas, const Project& project, const Clip& 
             renderInto(*inner, project, *def, local, depth + 1);
             frame = std::move(inner);
         }
+    } else if (c.isMulticam()) {
+        // The active video angle at multicam time `local` (its media time = local - offset);
+        // nothing outside the angle's recording.
+        const Asset* asset = nullptr;
+        if (const MulticamAngle* ang = multicamAngle(c, project, false, &asset)) {
+            const Ticks media = local - ang->offset;
+            mediaTime = media;
+            if (media >= 0 && (asset->info.isStill || media < asset->info.duration))
+                if (VideoDecoder* dec = acquire(*asset, media)) frame = dec->frameAt(media, fw, fh);
+        }
+        stats_.decodeMs += msSince(t0);
     } else if (const Asset* asset = videoAsset(c, project)) {
-        Ticks media = c.mediaTime(local);
+        // displayTime: reversed clips show the frame ending at the media position (B-029).
+        Ticks media = c.displayTime(local, asset->info.frameRate);
         mediaTime = media;
         if (VideoDecoder* dec = acquire(*asset, media)) frame = dec->frameAt(media, fw, fh);
         stats_.decodeMs += msSince(t0);
@@ -632,6 +656,7 @@ AudioDecoder* AudioMixer::acquire(const Asset& asset, int64_t s) {
 // (one sample = 1/rate seconds of timeline time), honouring retiming.
 void AudioMixer::readClip(const Asset& asset, const Clip& c, Ticks local0, int n, float* out) {
     std::fill(out, out + size_t(n) * size_t(ch_), 0.0f);
+    if (!c.speedRamp.empty()) return readRamp(asset, c, local0, n, out);
     if (c.speed.num == 0) return;  // freeze frame: silence
     const Ticks m0 = c.mediaTime(local0);
     if (!c.isRetimed() || (c.speed.num == c.speed.den)) {
@@ -669,8 +694,55 @@ void AudioMixer::readClip(const Asset& asset, const Clip& c, Ticks local0, int n
     }
 }
 
+// Variable speed: every output sample i reads media position mediaTime(local0 + i/rate)
+// (exact ticks; 14700 ticks per sample at 48 kHz, so the fractional phase is exact to
+// 1/14700 sample) with linear interpolation. Pitch follows the speed, like constant-speed
+// retiming. Samples inside hold (0 %) segments are silent.
+void AudioMixer::readRamp(const Asset& asset, const Clip& c, Ticks local0, int n, float* out) {
+    const Ticks m0 = c.mediaTime(local0);
+    const Ticks m1 = c.mediaTime(local0 + samplesToTicks(n, rate_));
+    const int64_t a = mulDivFloor(std::min(m0, m1), rate_, kTicksPerSecond);
+    const int64_t b = mulDivRound(std::max(m0, m1), rate_, kTicksPerSecond) + 1;
+    const int span = int(std::max<int64_t>(1, b - a + 1));
+    if (span > rate_ * 30) return;  // pathological speeds: stay silent rather than allocate
+    scratch2_.assign(size_t(span) * size_t(ch_), 0.0f);
+    if (AudioDecoder* dec = acquire(asset, a)) {
+        dec->read(a, span, scratch2_.data());
+        for (auto& e : pool_)
+            if (e.decoder.get() == dec) e.nextSample = a + span;
+    }
+    for (int i = 0; i < n; ++i) {
+        const Ticks li = local0 + samplesToTicks(i, rate_);
+        if (c.speedAt(li).num == 0) continue;  // hold
+        const double pos = std::clamp(double(c.mediaTime(li)) * rate_ / double(kTicksPerSecond) - double(a), 0.0,
+                                      double(span - 1));
+        const int i0 = int(pos), i1 = std::min(i0 + 1, span - 1);
+        const double f = pos - i0;
+        for (int ch = 0; ch < ch_; ++ch)
+            out[size_t(i) * size_t(ch_) + size_t(ch)] = float(scratch2_[size_t(i0) * size_t(ch_) + size_t(ch)] * (1 - f) +
+                                                             scratch2_[size_t(i1) * size_t(ch_) + size_t(ch)] * f);
+    }
+}
+
 void AudioMixer::readSource(const Project& project, const Clip& c, uint64_t key, Ticks local0, int n, float* out,
                             int depth) {
+    if (c.isMulticam()) {
+        // The active audio angle at multicam time: media time = local - angle offset
+        // (silence before and after its recording).
+        const Asset* asset = nullptr;
+        const MulticamAngle* ang = multicamAngle(c, project, true, &asset);
+        if (!ang) {
+            std::fill(out, out + size_t(n) * size_t(ch_), 0.0f);
+            return;
+        }
+        Clip src;
+        src.kind = ClipKind::Media;
+        src.assetId = asset->id;
+        src.retimeAnchor = ang->offset;  // mediaTime(l) = l - offset at 100 %
+        src.mediaAnchor = 0;
+        readClip(*asset, src, local0, n, out);
+        return;
+    }
     if (c.isCompound()) {
         // Compound time == the clip's local time: mix the contents at those samples.
         std::fill(out, out + size_t(n) * size_t(ch_), 0.0f);

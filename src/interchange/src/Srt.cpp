@@ -136,14 +136,17 @@ TitleSettings defaultCaptionStyle() {
 }
 
 EditResult addCaptions(Timeline& tl, const std::vector<Cue>& cues, int lane, const TitleSettings& style,
-                       std::vector<ObjectId>* created) {
+                       std::vector<ObjectId>* created, const std::string& language) {
     const Ticks frame = tl.frameDuration();
+    const std::string prefix = language.empty() ? std::string(kCaptionPrefix) : "Caption [" + language + "]: ";
     for (const auto& c : cues) {
         Ticks dur = std::max(frame, c.end - c.start);
         Clip title = tl.makeTitle(c.text, dur);
         title.title = style;
         title.title.text = c.text;
-        title.name = std::string(kCaptionPrefix) + c.text.substr(0, 40);
+        size_t cut = std::min<size_t>(c.text.size(), 40);
+        while (cut > 0 && cut < c.text.size() && (uint8_t(c.text[cut]) & 0xC0) == 0x80) --cut;  // UTF-8 boundary
+        title.name = prefix + c.text.substr(0, cut);
         ObjectId id = title.id;
         // Captions share one lane: collision avoidance would scatter them, so connect
         // without moving lanes by placing them sequentially on the requested lane.
@@ -153,14 +156,42 @@ EditResult addCaptions(Timeline& tl, const std::vector<Cue>& cues, int lane, con
     return {};
 }
 
-std::vector<Cue> captionsFromSequence(const Sequence& seq) {
+bool isCaptionClip(const Clip& c, std::string* language) {
+    if (!c.isTitle()) return false;
+    const std::string& n = c.name;
+    if (n.rfind(kCaptionPrefix, 0) == 0) {
+        if (language) language->clear();
+        return true;
+    }
+    // "Caption [xx]: "
+    static const std::string open = "Caption [";
+    if (n.rfind(open, 0) != 0) return false;
+    const size_t close = n.find("]: ", open.size());
+    if (close == std::string::npos || close == open.size() || close - open.size() > 16) return false;
+    if (language) *language = n.substr(open.size(), close - open.size());
+    return true;
+}
+
+std::vector<Cue> captionsFromSequence(const Sequence& seq, const std::string* language) {
     std::vector<Cue> cues;
-    const std::string prefix = kCaptionPrefix;
+    std::string lang;
     for (const auto& pc : layoutSequence(seq))
-        if (pc.clip->isTitle() && pc.clip->name.rfind(prefix, 0) == 0)
+        if (isCaptionClip(*pc.clip, &lang) && (!language || lang == *language))
             cues.push_back({pc.range.start, pc.range.end(), pc.clip->title.text});
-    std::sort(cues.begin(), cues.end(), [](const Cue& a, const Cue& b) { return a.start < b.start; });
+    std::stable_sort(cues.begin(), cues.end(), [](const Cue& a, const Cue& b) { return a.start < b.start; });
     return cues;
+}
+
+std::vector<std::string> captionLanguages(const Sequence& seq) {
+    std::vector<std::pair<Ticks, std::string>> found;
+    std::string lang;
+    for (const auto& pc : layoutSequence(seq))
+        if (isCaptionClip(*pc.clip, &lang)) found.emplace_back(pc.range.start, lang);
+    std::stable_sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<std::string> out;
+    for (const auto& [t, l] : found)
+        if (std::find(out.begin(), out.end(), l) == out.end()) out.push_back(l);
+    return out;
 }
 
 }  // namespace vela

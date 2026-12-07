@@ -389,9 +389,10 @@ TEST_CASE("an FCP ref-clip with a compound tcStart maps to compound time") {
     auto child = byName(p.sequences[0], "Child");
     REQUIRE(child);
     CHECK(child->range.start == kTicksPerSecond);  // 3603 - 3602
-    bool multicamWarned = false;
-    for (const auto& w : r.warnings) multicamWarned |= w.find("Multicam") != std::string::npos;
-    CHECK(multicamWarned);
+    // Multicam resources are imported when an mc-clip uses them (see the mc-clip round trip);
+    // this empty, unused one creates nothing. (Before multicam support this test expected an
+    // "unsupported" warning here.)
+    CHECK(p.multicams.empty());
 }
 
 TEST_CASE("animated titles export static with a warning") {
@@ -423,4 +424,71 @@ TEST_CASE("animated titles export static with a warning") {
     auto ex2 = exportFcpxml(p2, p2.sequences[0], xml2);
     REQUIRE(ex2.ok);
     for (const auto& w : ex2.warnings) CHECK(w.find("Title animations") == std::string::npos);
+}
+
+TEST_CASE("multicam clips round-trip as <media><multicam> resources and <mc-clip> with mc-source") {
+    Project p;
+    auto addAsset = [&](const std::string& name, int64_t frames, bool video) {
+        Asset a;
+        a.id = p.allocateId();
+        a.name = name;
+        a.path = "/m/" + name + ".mov";
+        a.info.hasVideo = video;
+        a.info.hasAudio = true;
+        a.info.duration = f(frames);
+        a.info.width = 1920;
+        a.info.height = 1080;
+        a.info.frameRate = kNtsc;
+        p.assets[a.id] = a;
+        return a.id;
+    };
+    const ObjectId camA = addAsset("CamA", 600, true), camB = addAsset("CamB", 500, true), rec = addAsset("Recorder", 700, false);
+    Sequence s;
+    s.id = p.allocateId();
+    s.name = "Multicam";
+    s.format = {1920, 1080, kNtsc};
+    Timeline tl(s, p.nextId, {}, &p.compounds, &p.multicams);
+    Multicam def = buildMulticam(p, {camA, camB, rec}, {f(30), f(0), f(-15)}, "Concert", p.nextId);
+    ObjectId mc = 0;
+    REQUIRE(tl.createMulticam(def, 0, &mc));
+    const Multicam& d = p.multicams.begin()->second;
+    // Cut to camera B (video only) at frame 120, keep the recorder's audio from frame 240.
+    REQUIRE(tl.switchAngle(mc, d.angles[2].id, AngleSwitch::Audio));
+    REQUIRE(tl.cutAndSwitchAngle(mc, f(120), d.angles[1].id, AngleSwitch::Video));
+    REQUIRE(tl.rippleTrimStart(s.primary[0].id, f(10)));  // local start 10: written start 10 frames
+    std::string xml;
+    auto er = exportFcpxml(p, s, xml);
+    REQUIRE(er.ok);
+    INFO(xml);
+    CHECK(xml.find("<multicam") != std::string::npos);
+    CHECK(xml.find("<mc-angle") != std::string::npos);
+    CHECK(xml.find("<mc-clip") != std::string::npos);
+    CHECK(xml.find("srcEnable=\"video\"") != std::string::npos);
+    CHECK(xml.find("srcEnable=\"audio\"") != std::string::npos);
+
+    Project q;
+    auto ir = importFcpxml(xml, q);
+    REQUIRE(ir.ok);
+    REQUIRE(q.multicams.size() == 1);
+    const Multicam& qd = q.multicams.begin()->second;
+    REQUIRE(qd.angles.size() == 3);
+    for (size_t i = 0; i < 3; ++i) {
+        CHECK(qd.angles[i].offset == d.angles[i].offset);
+        CHECK(qd.angles[i].name == d.angles[i].name);
+        CHECK(q.assets.at(qd.angles[i].assetId).name == p.assets.at(d.angles[i].assetId).name);
+    }
+    CHECK(qd.duration == d.duration);
+    const Sequence& qs = q.sequences.at(0);
+    REQUIRE(qs.primary.size() == s.primary.size());
+    for (size_t i = 0; i < s.primary.size(); ++i) {
+        const Clip& a = s.primary[i];
+        const Clip& b = qs.primary[i];
+        CHECK(b.isMulticam());
+        CHECK(b.start == a.start);
+        CHECK(b.duration == a.duration);
+        CHECK(qd.angleIndex(b.videoAngle) == d.angleIndex(a.videoAngle));
+        CHECK(qd.angleIndex(b.audioAngle) == d.angleIndex(a.audioAngle));
+    }
+    Timeline qt(const_cast<Sequence&>(qs), q.nextId, {}, &q.compounds, &q.multicams);
+    CHECK(qt.validate().empty());
 }

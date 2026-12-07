@@ -313,6 +313,13 @@ ProbeResult probeMedia(const std::string& path) {
         dur = timebaseToTicks(fmt->duration, 1, AV_TIME_BASE) - (origin - containerStart);
     }
     m.duration = m.isStill ? 0 : std::max<Ticks>(0, dur);
+    // Start timecode: the video stream's tag, a timecode (tmcd) data stream's, or the file's.
+    {
+        const AVDictionaryEntry* tc = v >= 0 ? av_dict_get(fmt->streams[v]->metadata, "timecode", nullptr, 0) : nullptr;
+        for (unsigned i = 0; !tc && i < fmt->nb_streams; ++i) tc = av_dict_get(fmt->streams[i]->metadata, "timecode", nullptr, 0);
+        if (!tc) tc = av_dict_get(fmt->metadata, "timecode", nullptr, 0);
+        if (tc && tc->value) m.timecode = tc->value;
+    }
     if (!m.isStill && m.duration <= 0) {
         r.error = "Could not determine media duration";
         return r;

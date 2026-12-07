@@ -217,7 +217,7 @@ std::vector<TrackSample> trackClip(const Project& project, const Clip& clip, dou
     ImagePtr prev;
     double last = 0.5;
     for (size_t i = 0; i < times.size(); ++i) {
-        ImagePtr img = dec.frameAt(clip.mediaTime(times[i]), 96, 54);
+        ImagePtr img = dec.frameAt(clip.displayTime(times[i], a->info.frameRate), 96, 54);
         if (img) {
             last = subjectCentroidX(prev.get(), *img, last);
             prev = img;

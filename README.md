@@ -19,6 +19,12 @@ workflow and contains no Apple code or design assets. "Final Cut Pro" is a trade
 - **Compound clips:** New Compound Clip (Alt+G) from storyline or connected clips, double-click to open and
   edit the contents (Back button / Ctrl+[ returns), shared by every instance; Reference New Parent Clip;
   Break Apart Clip Items (Ctrl+Shift+G, also for storylines). Exported/imported as FCPXML `ref-clip`.
+- **Multicam:** Clip > New Multicam Clip… syncs the clips selected in the browser as angles (by audio
+  waveform, start timecode or clip start). Cut to an angle at the playhead with 1–9 (Alt+1–9 switches the whole
+  clip), or click it in the Angle Viewer (View > Angle Viewer, Ctrl+Shift+7), which shows every angle while
+  you play; switch video and audio together or separately. FCPXML `mc-clip` export/import.
+- **Speed ramps:** Clip > Retime > Blade Speed (Shift+B) splits a clip's speed into segments; set each
+  segment's speed (or a 0 % hold) in the Inspector's Ramp mode, or use Speed Ramp to 0 % / 50 % / 200 %.
 - **Compositing:** blend modes per clip (Normal, Multiply, Screen, Overlay, Add, Darken, Lighten,
   Difference, Soft Light) and rectangle/ellipse shape masks (animatable, feathered, invertible).
 - **Color curves:** master (RGB) and per-channel red/green/blue curves (monotone cubic, no overshoot) edited in
@@ -78,6 +84,9 @@ The editor works fully without any of it.
   −23 LUFS with the sample peak kept at or below −1 dBFS.
 - **Create Short:** picks the liveliest parts (speech, motion, scene changes) into a new 1080×1920 sequence
   with automatic horizontal reframing (position keyframes). Switch sequences in View > Sequences.
+- **Translated captions:** tick "Translate to English" (or AI > Add English Captions) to caption speech in any
+  language as English text (whisper's translate task; better with the base/small models). Captions are tagged
+  with their language and each language exports to its own SRT file.
 - **Captions from speech** and **Remove Filler Words** (whisper.cpp): need a speech model. Models (tiny 75 MB,
   base 142 MB, small 466 MB; MIT) are downloaded only when you click Download, verified by SHA-256, loaded only
   while a job runs and freed afterwards. Filler words are listed with checkboxes before anything is cut.
@@ -105,6 +114,8 @@ native whisper.cpp builds.
 | Ctrl+[ | Back to parent timeline | Ctrl+G | Create storyline |
 | Ctrl+Alt+K | Customize shortcuts | Ctrl+9 | Render queue |
 | Ctrl+4 | Show/hide Inspector | Ctrl+7 | Video scopes |
+| 1–9 | Cut and switch to multicam angle | Alt+1–9 | Switch angle (no cut) |
+| Ctrl+Shift+7 | Angle Viewer | Shift+B | Blade speed (speed ramp) |
 On macOS, Ctrl maps to ⌘.
 
 ## Build

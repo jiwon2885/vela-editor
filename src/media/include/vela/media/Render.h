@@ -82,7 +82,8 @@ public:
     // Applies retiming, effects, keyframed transforms, blend modes, transitions and titles.
     // Compound clips render their definition's storyline at the clip's local time onto a
     // transparent canvas (nesting limited to kMaxCompoundDepth), then get the clip's own
-    // effects and transform like any other picture.
+    // effects and transform like any other picture. Multicam clips show their active
+    // video angle at multicam time (the clip's local time) minus the angle's sync offset.
     ImagePtr render(const Project& project, const Sequence& seq, Ticks t, int w, int h);
     void clear();
     size_t decoderCount() const { return pool_.size(); }
@@ -180,6 +181,7 @@ private:
     };
     AudioDecoder* acquire(const Asset& asset, int64_t sourceSample);
     void readClip(const Asset& asset, const Clip& c, Ticks local0, int n, float* out);
+    void readRamp(const Asset& asset, const Clip& c, Ticks local0, int n, float* out);  // speed ramps
     // A clip's own audio for local times from local0: decoded media, or the mix of a
     // compound clip's contents (recursive, `key` identifies this instance).
     void readSource(const Project& project, const Clip& c, uint64_t key, Ticks local0, int n, float* out, int depth);

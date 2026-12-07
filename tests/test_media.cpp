@@ -464,8 +464,12 @@ TEST_CASE("retimed clips render the right source frames (speed, reverse, freeze)
     CHECK(f.code(10) == 35);
     CHECK(f.code(11) == 35);
     REQUIRE(tl.setSpeed(id, Rational(-1, 1)));  // reverse
-    CHECK(f.code(1) == 69);
-    CHECK(f.code(39) == 31);
+    // B-029: the first frame is the span's last frame (69), the last frame its first (30).
+    // (Before the fix this test expected 69 at frame 1 and 31 at frame 39: frame 0 showed 70,
+    // one frame past the range.)
+    CHECK(f.code(0) == 69);
+    CHECK(f.code(1) == 68);
+    CHECK(f.code(39) == 30);
     REQUIRE(tl.setSpeed(id, Rational(0, 1)));  // freeze on the first shown frame
     int frozen = f.code(0);
     CHECK(f.code(20) == frozen);

@@ -131,6 +131,16 @@ std::optional<Ticks> timelineTimeForMedia(const Timeline& tl, ObjectId id, Ticks
     auto pc = tl.find(id);
     if (!pc) return std::nullopt;
     const Clip& c = *pc->clip;
+    if (!c.speedRamp.empty()) {
+        // Speed ramp: the segment whose media range holds `media` (holds never start a scene).
+        for (const auto& sg : Timeline::speedSegments(c)) {
+            if (sg.speed.num <= 0) continue;
+            const Ticks mb = c.mediaTime(sg.begin), me = c.mediaTime(sg.end);
+            if (media >= mb && media < me)
+                return pc->range.start + (sg.begin - c.start) + mulDivRound(media - mb, sg.speed.den, sg.speed.num);
+        }
+        return std::nullopt;
+    }
     if (c.speed.num == 0) return std::nullopt;
     Ticks local = c.retimeAnchor + (c.speed.num == c.speed.den ? media - c.mediaAnchor
                                                                : mulDivRound(media - c.mediaAnchor, c.speed.den, c.speed.num));

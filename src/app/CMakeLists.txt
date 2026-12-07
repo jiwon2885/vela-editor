@@ -28,6 +28,7 @@ add_library(vela_ui STATIC
     Presets.cpp Presets.h
     CurveEditor.cpp CurveEditor.h
     StabilizeJob.cpp StabilizeJob.h
+    AngleViewer.cpp AngleViewer.h
 )
 set_target_properties(vela_ui PROPERTIES AUTOMOC ON)
 target_include_directories(vela_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

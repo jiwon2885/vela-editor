@@ -293,3 +293,53 @@ TEST_CASE("title animations, curves and stabilization data survive a save/load r
         }
     CHECK(found);
 }
+
+TEST_CASE("speed ramps, multicam clips and start timecodes survive a save/load round trip (format 4)") {
+    Project p = sampleProject();
+    Asset b = p.assets.at(1);
+    b.id = p.allocateId();
+    b.name = "cam-b.mov";
+    b.path = "C:/media/cam-b.mov";
+    b.info.hasAudio = true;
+    b.info.timecode = "01:00:00;00";
+    p.assets[b.id] = b;
+    Sequence& s = p.sequences[0];
+    Timeline tl(s, p.nextId, {}, &p.compounds, &p.multicams);
+    const ObjectId first = s.primary[0].id;
+    REQUIRE(tl.addSpeedSegment(first, s.primary[0].start + FrameRate(30000, 1001).frameToTicks(10)));
+    REQUIRE(tl.setSegmentSpeed(first, 1, Rational(1, 2)));
+    Multicam def = buildMulticam(p, {1, b.id}, {0, kTicksPerSecond / 2}, "Two cams", p.nextId);
+    ObjectId mc = 0;
+    REQUIRE(tl.createMulticam(def, 0, &mc));
+    REQUIRE(tl.cutAndSwitchAngle(mc, FrameRate(30000, 1001).frameToTicks(30), p.multicams.begin()->second.angles[1].id,
+                                 AngleSwitch::Video));
+    const std::string json = projectToJson(p);
+    CHECK(json.find("\"version\": 4") != std::string::npos);
+    CHECK(json.find("\"ramp\"") != std::string::npos);
+    CHECK(json.find("\"multicams\"") != std::string::npos);
+    Project q;
+    auto r = projectFromJson(json, q);
+    INFO(r.error);
+    REQUIRE(r);
+    CHECK(q.sequences[0] == p.sequences[0]);
+    CHECK(q.multicams == p.multicams);
+    CHECK(q.assets.at(b.id).info.timecode == "01:00:00;00");
+    CHECK(q.nextId == p.nextId);
+    for (const auto& [id, m] : q.multicams)
+        for (const auto& a : m.angles) CHECK(a.id < q.nextId);
+    CHECK(projectToJson(q) == json);
+    // A wrong stored nextId is raised above multicam and angle ids.
+    std::string bad = json;
+    const auto pos = bad.find("\"nextId\"");
+    REQUIRE(pos != std::string::npos);
+    bad.replace(pos, bad.find(',', pos) - pos, "\"nextId\": 1");
+    Project q2;
+    REQUIRE(projectFromJson(bad, q2));
+    CHECK(q2.nextId == p.nextId);
+    // A ramp with a negative speed is a damaged file (the writer stores what it is given).
+    Project damaged = p;
+    for (auto& c : damaged.sequences[0].primary)
+        if (c.id == first) c.speedRamp[1].speed = Rational(-1, 2);
+    Project q3;
+    CHECK_FALSE(projectFromJson(projectToJson(damaged), q3));
+}

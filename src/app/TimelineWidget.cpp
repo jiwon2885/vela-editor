@@ -314,6 +314,7 @@ void TimelineWidget::paintEvent(QPaintEvent*) {
         if (c.isGap()) fill = theme::clipGap();
         else if (c.isTitle()) fill = theme::clipTitle();
         else if (c.isCompound()) fill = theme::clipCompound();
+        else if (c.isMulticam()) fill = theme::clipMulticam();
         else if (a && (!a->info.hasVideo || !c.settings.videoEnabled)) fill = theme::clipAudio();
         if (a && !a->online) fill = theme::clipOffline();
         if (!c.settings.enabled) fill = fill.darker(170);
@@ -346,6 +347,18 @@ void TimelineWidget::paintEvent(QPaintEvent*) {
             p.setPen(c.isGap() ? theme::textDim() : theme::clipText());
             QString name = c.isGap() ? tr("Gap") : QString::fromStdString(c.name);
             if (c.isCompound()) name = QStringLiteral("\u29C9 ") + name;  // two joined squares: a compound clip
+            if (c.isMulticam()) {
+                // Grid symbol plus the active angle(s): "name: A" or "name: A / B" (video / audio).
+                name = QStringLiteral("\u25A6 ") + name;
+                if (const Multicam* mc = doc_->project().findMulticam(c.multicamId)) {
+                    auto angleName = [&](ObjectId id) {
+                        const int i = mc->angleIndex(id);
+                        return i < 0 ? tr("none") : QString("%1 %2").arg(i + 1).arg(QString::fromStdString(mc->angles[size_t(i)].name));
+                    };
+                    name += ": " + angleName(c.videoAngle);
+                    if (c.audioAngle != c.videoAngle) name += " / " + angleName(c.audioAngle);
+                }
+            }
             if (a && !a->online) name += tr(" (offline)");
             QRectF textRect = body.adjusted(6, 3, -6, -3);
             // Header line: name on the left, duration on the right (when there is room), so
@@ -665,7 +678,9 @@ void TimelineWidget::paintClipBadges(QPainter& p, const PlacedClip& pc, const QR
     const Clip& c = *pc.clip;
     if (c.kind == ClipKind::Media && c.isRetimed() && body.width() > 30) {
         QString label;
-        if (c.speed.num == 0) {
+        if (!c.speedRamp.empty()) {
+            label = tr("Ramp");
+        } else if (c.speed.num == 0) {
             label = tr("Freeze");
         } else {
             const Rational s = c.speed.reduced();
@@ -684,6 +699,7 @@ void TimelineWidget::paintClipBadges(QPainter& p, const PlacedClip& pc, const QR
             const double sp = std::abs(c.speed.toDouble());
             QColor bg = c.speed.num == 0 || sp < 1.0 ? theme::speedBadgeSlow() : theme::speedBadgeFast();
             if (c.speed.num < 0) bg = theme::accent();
+            if (!c.speedRamp.empty()) bg = theme::speedBadgeSlow();
             p.setRenderHint(QPainter::Antialiasing, true);
             QPainterPath path;
             path.addRoundedRect(badge, 3, 3);

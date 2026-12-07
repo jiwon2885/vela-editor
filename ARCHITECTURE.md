@@ -23,6 +23,7 @@ FFmpeg directly. MLT was evaluated on paper but not prototyped; see RESEARCH.md 
 │ Document (project, selection, undo/redo, gestures)   PlaybackEngine (threads)  │
 │ AiPanel (AI jobs, worker thread)   ModelManager (Qt Network: downloads only)    │
 │ ProxyManager (proxy jobs)  RenderQueue (+panel)  Shortcuts  Workspaces  Presets │
+│ AngleViewer (multicam angles, worker thread)                                    │
 └───────────────────────────────┬─────────────────────────────────────────────────┘
                                 │ immutable Snapshot (shared_ptr<const>)
 ┌───────────────────────────────▼──── src/ai (no Qt) ─────────────────────────────┐
@@ -33,6 +34,7 @@ FFmpeg directly. MLT was evaluated on paper but not prototyped; see RESEARCH.md 
 │ probeMedia  VideoDecoder  AudioDecoder   FrameRenderer  AudioMixer  AudioFx    │
 │ MediaWriter  exportSequence  encoder selection   TestMedia (frame-code media)  │
 │ createProxy (proxy media, Proxy.h)  Stabilize (analysis + warp)  Plugins (C ABI)│
+│ Sync (multicam: audio cross-correlation, timecode)                              │
 └───────────────────────────────┬─────────────────────────────────────────────────┘
 ┌───────────────────────────────▼──── src/core (pure C++20) ─────────────────────┐
 │ Time (ticks, FrameRate, mulDiv)  Model (Project/Asset/Sequence/Clip)            │
@@ -119,6 +121,25 @@ slower than whisper.cpp's native builds (measured: tiny model, 11 s of speech in
   analysis and export use it too. Undo histories are keyed by the edited sequence's id, so a compound's
   contents have their own history. Double-click (or Clip > Open Compound Clip) opens; the timeline toolbar's
   Back button / breadcrumb or Ctrl+[ returns.
+- **Multicam clips (fcp-behavior.md §3.4):** `Project::multicams` maps an id to a `Multicam` definition:
+  ordered angles, each one asset placed in multicam time by a sync `offset` (multicam time of the asset's local
+  0; normalised so the earliest angle starts at 0), and the `duration` covering all angles. A
+  `ClipKind::Multicam` clip refers to it by `multicamId`; its local time is multicam time (so it trims, slips,
+  splits and connects like a media clip, limits `[0, duration)`), and the *clip* holds the active
+  `videoAngle` / `audioAngle`. An angle cut is therefore a blade plus an angle change on the right part
+  (`cutAndSwitchAngle`), exactly FCPXML's model (each `mc-clip` has its own `mc-source`s), and it is undone by
+  the ordinary per-sequence snapshot. Definitions are only added by edits (`createMulticam`), never removed
+  by them; unused ones are pruned on load (`pruneUnusedMulticams`). Format version 4 when present.
+- **Retiming:** constant speed `mediaTime(l) = mediaAnchor + (l - retimeAnchor) * speed`. **Speed ramps:**
+  `Clip::speedRamp` lists constant-speed segments `{begin (local), speed >= 0}`; when present, media time is
+  `mediaAnchor` plus the integral of the speed from the first segment's begin (each whole segment adds
+  `mulDivRound(length, num, den)`, so a boundary is exact to ±0.5 tick per segment). Segment edits first
+  normalise the ramp to the visible range (first segment at `start`, picture unchanged). Changing a segment's
+  speed keeps its media (length × old/new, whole timeline frames; the rounding moves later media by less than
+  one frame × speed) and ripples; holds keep their length. **Reverse (B-029):** `mediaTime` is the continuous
+  position and `mediaSpan` the interval it covers; a reverse clip traverses its span as (a, b], so
+  `displayTime(l, mediaRate)` returns the start of the media frame containing `mediaTime(l) - 1 tick` — the
+  first frame of a reversed clip is the span's last frame and its last frame the span's first.
 - **Blend modes:** `ClipSettings::blendMode` (Normal, Multiply, Screen, Overlay, Add, Darken, Lighten,
   Difference, Soft Light), stored by stable name (`"soft-light"`), absent = normal.
 - **Edits:** `Timeline` methods are atomic, and on failure the sequence is unchanged. `Document::edit` wraps
@@ -172,6 +193,26 @@ slower than whisper.cpp's native builds (measured: tiny model, 11 s of speech in
 - **Export:** `exportSequence` runs the same renderer and mixer per frame, so preview and export match.
   It encodes with the first encoder that opens from a platform list, supports cancel, reports progress
   and ETA, and deletes partial files.
+
+### Multicam rendering, audio and sync
+- **Render/mix:** `drawClip` decodes the active video angle's asset at `local - offset` (nothing is drawn
+  outside the angle's recording; proxies apply as usual); `AudioMixer::readSource` reads the audio angle's
+  asset at the same media time (silence outside). The clip's own effects, transform, volume, fades and
+  transitions apply on top, like any media clip. Preview and export share this path.
+- **Sync** (`media/Sync.h`, no Qt): audio of each angle decoded at 4 kHz mono (`AudioDecoder`, swresample's
+  anti-aliasing), first `maxLag + window` seconds (default 60 + 120 s). `estimateLag`: mean removed, one
+  zero-padded radix-2 complex FFT product gives the correlation for every lag, prefix sums of squares the
+  overlap energies; score `r(L) = Σ b[n]a[n−L] / √(Σb²·Σa²)` over the overlap, lags with less than
+  `minOverlap` (2 s) ignored, best lag within ±maxLag. Angle i's offset is `−lag` relative to angle 1
+  (resolution 0.25 ms). A score below 0.2 or a runner-up within 0.05 adds a "weak match" note; angles without
+  audio stay at 0 with a note. Timecode sync parses each file's start timecode (`MediaInfo::timecode`: the
+  video stream's, a tmcd stream's or the container's tag) at its own frame rate. Memory: two complex<double>
+  arrays of the next power of two ≥ both lengths (≤ 2^21 points ≈ 64 MB at the defaults).
+- **Angle Viewer** (`app/AngleViewer`): a tool window; one worker `std::thread` owns one `VideoDecoder` per
+  angle file (proxy first; ≤ 32, reset on project change), renders the angles of the multicam clip under the
+  playhead at the cell size into `QImage`s and hands them to the GUI thread with a queued call (latest
+  request wins, superseded requests are abandoned between angles). Clicks and 1–9 emit `angleActivated`;
+  `MainWindow::switchToAngle` performs `cutAndSwitchAngle` / `switchAngle` through `Document::edit`.
 
 ### Proxy media
 - **Model:** `Asset::proxyPath` (absolute; saved with a `proxyRelativePath` so a moved project folder finds

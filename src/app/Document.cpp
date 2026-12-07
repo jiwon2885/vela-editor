@@ -11,13 +11,18 @@ namespace vela {
 Document::Document(QObject* parent) : QObject(parent) { newProject(); }
 
 Timeline Document::timeline() {
-    return Timeline(sequence(), project_.nextId, [this](const Clip& c) { return limitsFor(c); }, &project_.compounds);
+    return Timeline(sequence(), project_.nextId, [this](const Clip& c) { return limitsFor(c); }, &project_.compounds,
+                    &project_.multicams);
 }
 
 MediaLimits Document::limitsFor(const Clip& c) const {
     if (c.isCompound()) {
         const Sequence* def = project_.findCompound(c.compoundId);
         return def ? MediaLimits{0, compoundDuration(*def)} : MediaLimits{};
+    }
+    if (c.isMulticam()) {
+        const Multicam* def = project_.findMulticam(c.multicamId);
+        return def ? MediaLimits{0, def->duration} : MediaLimits{};
     }
     const Asset* a = project_.findAsset(c.assetId);
     if (!a || a->info.isStill) return {};
@@ -57,6 +62,7 @@ void Document::newProject() {
     project_ = Project{};
     ensureSequence();
     pruneUnusedCompounds(project_);  // no undo history can refer to them any more
+    pruneUnusedMulticams(project_);
     compoundStack_.clear();
     compoundDurations_.clear();
     histories_.clear();
@@ -83,6 +89,7 @@ bool Document::open(const QString& path, QString* error) {
     project_ = std::move(p);
     ensureSequence();
     pruneUnusedCompounds(project_);  // no undo history can refer to them any more
+    pruneUnusedMulticams(project_);
     compoundStack_.clear();
     compoundDurations_.clear();
     histories_.clear();
@@ -131,6 +138,7 @@ void Document::replaceProject(Project p) {
     project_ = std::move(p);
     ensureSequence();
     pruneUnusedCompounds(project_);  // no undo history can refer to them any more
+    pruneUnusedMulticams(project_);
     compoundStack_.clear();
     compoundDurations_.clear();
     histories_.clear();
@@ -172,6 +180,10 @@ bool Document::relinkAsset(ObjectId id, const QString& path, QString* error) {
     };
     for (const auto& seq : project_.sequences) scan(seq);
     for (const auto& [cid, def] : project_.compounds) scan(def);
+    // Multicam angles play the asset for its whole length (sync offsets are fixed).
+    for (const auto& [mid, mc] : project_.multicams)
+        for (const auto& ang : mc.angles)
+            if (ang.assetId == id) needed = std::max(needed, old.isStill ? Ticks(0) : old.duration);
     if (!r.info.isStill && r.info.duration + r.info.frameRate.frameDuration() < needed) {
         if (error) *error = tr("The file is shorter than the clips that use it.");
         return false;

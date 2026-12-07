@@ -18,6 +18,35 @@ double evalKeyframes(const std::vector<Keyframe>& keys, Ticks t, double base) {
     return a.v + (b.v - a.v) * u;
 }
 
+// ---- Retiming ---------------------------------------------------------------------------
+
+Ticks Clip::rampMediaTime(Ticks local) const {
+    const auto& r = speedRamp;
+    Ticks m = mediaAnchor;  // media position at r[0].begin
+    if (local <= r.front().begin) return m + mulDivRound(local - r.front().begin, r.front().speed.num, r.front().speed.den);
+    for (size_t i = 0; i < r.size(); ++i) {
+        const Rational s = r[i].speed;
+        if (i + 1 == r.size() || local < r[i + 1].begin) return m + mulDivRound(local - r[i].begin, s.num, s.den);
+        m += mulDivRound(r[i + 1].begin - r[i].begin, s.num, s.den);  // whole segment
+    }
+    return m;  // unreachable
+}
+
+Rational Clip::speedAt(Ticks local) const {
+    if (speedRamp.empty()) return speed;
+    size_t i = 0;
+    while (i + 1 < speedRamp.size() && local >= speedRamp[i + 1].begin) ++i;
+    return speedRamp[i].speed;
+}
+
+Ticks Clip::displayTime(Ticks local, const FrameRate& mediaRate) const {
+    const Ticks m = mediaTime(local);
+    if (speedAt(local).num >= 0 || !mediaRate.valid()) return m;
+    // Reverse: the frame that ends at or after m, i.e. the one containing m - 1 tick,
+    // returned as its exact start (no decoder timestamp tolerance can reach the next one).
+    return mediaRate.frameToTicks(mediaRate.ticksToFrame(m - 1));
+}
+
 const char* blendModeName(BlendMode m) {
     switch (m) {
         case BlendMode::Normal: return "normal";

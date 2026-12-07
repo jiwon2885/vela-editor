@@ -2,6 +2,7 @@
 // mouse (Qt Test), then check the document, playback and exported files.
 // Automates TEST_PLAN.md §4 (manual scenario) so it runs on every CI build.
 #include "AiPanel.h"
+#include "AngleViewer.h"
 #include "AudioMeter.h"
 #include "CurveEditor.h"
 #include "Document.h"
@@ -2051,6 +2052,237 @@ TEST_CASE("GUI: a plug-in effect appears in the Effects browser and Inspector li
     for (auto* l : g.w.findChildren<QLabel*>()) explained |= l->text().contains("is not installed");
     CHECK(explained);
 #endif
+}
+
+// ---- Multicam, speed ramps, translated captions ------------------------------------------------
+
+namespace {
+
+// Frame-coded video with deterministic noise audio delayed by `delay` samples (same seed =
+// same sound), so audio sync has one right answer.
+QString makeNoiseMedia(const std::string& name, int seed, uint32_t noise, int64_t delay, int64_t frames = 150) {
+    auto p = workDir() / name;
+    if (!fs::exists(p)) {
+        TestPattern t;
+        t.width = 320;
+        t.height = 180;
+        t.frames = frames;
+        t.colorSeed = seed;
+        t.syncEvery = 0;
+        t.audioNoiseSeed = noise;
+        t.audioDelaySamples = delay;
+        REQUIRE(generateTestMedia(pathToUtf8(p), t));
+    }
+    return QString::fromStdString(pathToUtf8(p));
+}
+
+const Clip* multicamAt(Gui& g, Ticks t) {
+    for (const auto& pc : layoutSequence(g.seq()))
+        if (pc.clip->isMulticam() && pc.range.contains(t)) return pc.clip;
+    return nullptr;
+}
+
+void noSkimmer(Gui& g) {
+    QEvent leave(QEvent::Leave);  // keyboard edits use the playhead, not a stray skimmer
+    QApplication::sendEvent(g.timeline, &leave);
+}
+
+}  // namespace
+
+TEST_CASE("GUI: New Multicam Clip synced by audio; 1-9 cut at the playhead, Alt switches; undo; reopen") {
+    Gui g;
+    // B heard everything 0.5 s (15 frames) before A did.
+    g.w.importPaths({makeNoiseMedia("gui-mc-a.mp4", 1, 7, 0), makeNoiseMedia("gui-mc-b.mp4", 4, 7, 24000)});
+    REQUIRE(g.doc->project().assets.size() == 2);
+    std::vector<ObjectId> assets;
+    for (const auto& [id, a] : g.doc->project().assets) assets.push_back(id);
+    noSkimmer(g);
+    QString msg;
+    REQUIRE(g.w.newMulticamClip(assets, MainWindow::MulticamSync::Audio, "Concert", &msg));
+    INFO(msg.toStdString());
+    CHECK(g.doc->undoLabel() == "New Multicam Clip");
+    REQUIRE(g.doc->project().multicams.size() == 1);
+    const Multicam& def = g.doc->project().multicams.begin()->second;
+    REQUIRE(def.angles.size() == 2);
+    // A starts 0.5 s into multicam time (+- 1 frame; in practice +- 1 ms).
+    CHECK(std::llabs(def.angles[0].offset - kTicksPerSecond / 2) <= g.rate().frameDuration());
+    CHECK(def.angles[1].offset == 0);
+    REQUIRE(g.seq().primary.size() == 1);
+    const ObjectId mc = g.seq().primary[0].id;
+    CHECK(g.seq().primary[0].isMulticam());
+    CHECK(g.doc->selection() == std::set<ObjectId>{mc});
+    const ObjectId angle1 = def.angles[0].id, angle2 = def.angles[1].id;
+    CHECK(g.seq().primary[0].videoAngle == angle1);
+
+    // Key 2 at frame 60: cut and switch to angle 2 (B).
+    CHECK(action(g.w, "Cut and Switch to Angle 2")->shortcut() == QKeySequence(Qt::Key_2));
+    CHECK(action(g.w, "Switch to Angle 1")->shortcut() == QKeySequence("Alt+1"));
+    g.doc->setSelection({});
+    g.play->seek(g.rate().frameToTicks(60));
+    QTest::keyClick(&g.w, Qt::Key_2);
+    if (g.seq().primary.size() == 1) action(g.w, "Cut and Switch to Angle 2")->trigger();  // headless focus fallback
+    REQUIRE(g.seq().primary.size() == 2);
+    CHECK(g.doc->undoLabel() == "Cut and Switch Angle");
+    CHECK(multicamAt(g, g.rate().frameToTicks(59))->videoAngle == angle1);
+    CHECK(multicamAt(g, g.rate().frameToTicks(60))->videoAngle == angle2);
+    CHECK(multicamAt(g, g.rate().frameToTicks(60))->audioAngle == angle2);
+    // The viewer path: frame 60 is B's frame 60; frame 59 is A's frame 44 (+- 1 for sub-frame sync).
+    CHECK(readFrameCode(*renderAt(g, g.rate().frameToTicks(60))) == 60);
+    const int a59 = readFrameCode(*renderAt(g, g.rate().frameToTicks(59)));
+    CHECK((a59 >= 43 && a59 <= 45));
+    // Alt+1 (Switch to Angle 1) at frame 100: the whole second clip, no new cut.
+    g.play->seek(g.rate().frameToTicks(100));
+    action(g.w, "Switch to Angle 1")->trigger();
+    CHECK(g.seq().primary.size() == 2);
+    CHECK(multicamAt(g, g.rate().frameToTicks(60))->videoAngle == angle1);
+    action(g.w, "Undo")->trigger();
+    CHECK(multicamAt(g, g.rate().frameToTicks(60))->videoAngle == angle2);
+
+    // Angle Viewer: both angles render; clicking angle 1 cuts at the playhead.
+    action(g.w, "Angle Viewer")->trigger();
+    AngleViewer* viewer = g.w.angleViewer();
+    REQUIRE(viewer);
+    REQUIRE(viewer->isVisible());
+    REQUIRE(QTest::qWaitFor([&] { return !viewer->angleImage(0).isNull() && !viewer->angleImage(1).isNull(); }, 10000));
+    CHECK(viewer->angleCount() == 2);
+    CHECK(viewer->targetClip() == multicamAt(g, g.rate().frameToTicks(100))->id);
+    {
+        // The frame-code reader assumes the generator's 16-block grid: read the thumbnails
+        // at the pattern's own 320x180 (the cell size depends on the window).
+        auto code = [&](int i) {
+            return readFrameCode(toImage(viewer->angleImage(i).scaled(320, 180, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)));
+        };
+        const int codeA = code(0);
+        CHECK((codeA >= 84 && codeA <= 86));  // A at multicam frame 100: its frame 85
+        CHECK(code(1) == 100);
+    }
+    g.play->seek(g.rate().frameToTicks(120));
+    QApplication::processEvents();
+    QTest::mouseClick(viewer, Qt::LeftButton, Qt::NoModifier, viewer->cellRect(0).center());
+    REQUIRE(g.seq().primary.size() == 3);
+    CHECK(multicamAt(g, g.rate().frameToTicks(120))->videoAngle == angle1);
+    // Video-only mode, key 2 in the viewer at frame 140: the picture switches, the sound stays.
+    viewer->setSwitchMode(AngleSwitch::Video);
+    g.play->seek(g.rate().frameToTicks(140));
+    QApplication::processEvents();
+    QTest::keyClick(viewer, Qt::Key_2);
+    REQUIRE(g.seq().primary.size() == 4);
+    CHECK(multicamAt(g, g.rate().frameToTicks(140))->videoAngle == angle2);
+    CHECK(multicamAt(g, g.rate().frameToTicks(140))->audioAngle == angle1);
+    // Alt-click: switch the clip under the playhead without cutting.
+    QTest::mouseClick(viewer, Qt::LeftButton, Qt::AltModifier, viewer->cellRect(0).center());
+    CHECK(g.seq().primary.size() == 4);
+    CHECK(multicamAt(g, g.rate().frameToTicks(140))->videoAngle == angle1);
+
+    // Inspector: the multicam clip's angle combos switch it (one undo step).
+    const ObjectId last = multicamAt(g, g.rate().frameToTicks(140))->id;
+    g.doc->setSelection({last});
+    QApplication::processEvents();
+    auto* video = g.w.findChild<QComboBox*>("videoAngle");
+    REQUIRE(video);
+    CHECK_FALSE(video->isHidden());
+    CHECK(video->count() == 2);
+    video->setCurrentIndex(1);
+    emit video->activated(1);
+    CHECK(multicamAt(g, g.rate().frameToTicks(140))->videoAngle == angle2);
+    CHECK(g.doc->undoLabel() == "Switch Video Angle");
+
+    // Save and reopen: the definition and every clip's angles survive.
+    const Sequence before = g.seq();
+    const auto multicams = g.doc->project().multicams;
+    const QString file = QString::fromStdString(pathToUtf8(workDir() / "multicam.vela"));
+    QString err;
+    REQUIRE(g.doc->saveAs(file, &err));
+    REQUIRE(g.w.openFile(file));
+    CHECK(g.doc->project().multicams == multicams);
+    CHECK(g.seq() == before);
+    CHECK(readFrameCode(*renderAt(g, g.rate().frameToTicks(60))) == 60);
+    // Fewer than two clips: refused with a message.
+    g.w.newMulticamClip({}, MainWindow::MulticamSync::ClipStart, "x", &err);
+    CHECK(err.contains("two or more"));
+}
+
+TEST_CASE("GUI: speed ramp in the Inspector (Ramp mode, add segment, segment speed) and Clip > Retime") {
+    Gui g;
+    appendClip(g, makeMedia("gui-ramp.mp4", 3, 120));
+    const ObjectId id = g.seq().primary[0].id;
+    g.doc->setSelection({id});
+    noSkimmer(g);
+    g.play->seek(g.rate().frameToTicks(30));
+    auto* inspector = g.w.findChild<Inspector*>();
+    REQUIRE(inspector);
+    REQUIRE(QTest::qWaitFor([&] { return inspector->playhead() == g.rate().frameToTicks(30); }, 5000));
+    auto* mode = g.w.findChild<QComboBox*>("speedMode");
+    auto* add = g.w.findChild<QPushButton*>("addSpeedSegment");
+    REQUIRE(mode);
+    REQUIRE(add);
+    CHECK(mode->currentIndex() == 0);
+    CHECK(add->isHidden());
+    mode->setCurrentIndex(1);
+    emit mode->activated(1);  // Ramp: one segment shown, nothing changed yet
+    CHECK_FALSE(add->isHidden());
+    CHECK(g.seq().primary[0].speedRamp.empty());
+    REQUIRE(g.w.findChild<QComboBox*>("segmentSpeed-0"));
+    add->click();
+    REQUIRE(g.seq().primary[0].speedRamp.size() == 2);
+    CHECK(g.doc->undoLabel() == "Blade Speed");
+    QApplication::processEvents();
+    auto* seg1 = g.w.findChild<QComboBox*>("segmentSpeed-1");
+    REQUIRE(seg1);
+    const int fast = seg1->findText("200%");
+    REQUIRE(fast >= 0);
+    seg1->setCurrentIndex(fast);
+    emit seg1->activated(fast);
+    CHECK(g.seq().primary[0].duration == g.rate().frameToTicks(75));  // 30 + 90 / 2
+    CHECK(readFrameCode(*renderAt(g, g.rate().frameToTicks(29))) == 29);
+    CHECK(readFrameCode(*renderAt(g, g.rate().frameToTicks(30))) == 30);
+    CHECK(readFrameCode(*renderAt(g, g.rate().frameToTicks(31))) == 32);
+    CHECK(readFrameCode(*renderAt(g, g.rate().frameToTicks(74))) == 118);
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].duration == g.rate().frameToTicks(120));
+    action(g.w, "Undo")->trigger();
+    CHECK(g.seq().primary[0].speedRamp.empty());
+    // Back to Constant mode from a ramp: one speed again.
+    action(g.w, "Redo")->trigger();
+    QApplication::processEvents();
+    CHECK(mode->currentIndex() == 1);
+    mode->setCurrentIndex(0);
+    emit mode->activated(0);
+    CHECK(g.seq().primary[0].speedRamp.empty());
+    CHECK(g.doc->undoLabel() == "Constant Speed");
+
+    // Clip > Retime: Speed Ramp to 0 % (four slowing segments) and Blade Speed (Shift+B).
+    action(g.w, "Speed Ramp to 0%")->trigger();
+    REQUIRE(g.seq().primary[0].speedRamp.size() == 4);
+    CHECK(g.seq().primary[0].speedRamp.back().speed == Rational(1, 8));
+    CHECK(action(g.w, "Blade Speed")->shortcut() == QKeySequence("Shift+B"));
+    g.play->seek(g.rate().frameToTicks(5));
+    REQUIRE(QTest::qWaitFor([&] { return g.play->position() == g.rate().frameToTicks(5); }, 5000));
+    action(g.w, "Blade Speed")->trigger();
+    CHECK(g.seq().primary[0].speedRamp.size() == 5);
+    action(g.w, "Normal Speed (100%)")->trigger();
+    CHECK(g.seq().primary[0].speedRamp.empty());
+    CHECK(g.seq().primary[0].duration == g.rate().frameToTicks(120));
+}
+
+TEST_CASE("GUI: Translate to English reaches the caption job options; the AI menu offers it") {
+    Gui g;
+    AiPanel* ai = aiPanel(g);
+    auto* translate = g.w.findChild<QCheckBox*>("aiTranslate");
+    REQUIRE(translate);
+    CHECK_FALSE(ai->captionOptions().translate);
+    translate->setChecked(true);
+    CHECK(ai->captionOptions().translate);
+    CHECK(ai->captionOptions("ko").language == "ko");
+    CHECK(ai->captionOptions("ko").translate);
+    translate->setChecked(false);
+    CHECK_FALSE(ai->captionOptions().translate);
+    // Without a model nothing runs (the menu item is disabled with the reason as tooltip).
+    QAction* menu = action(g.w, "Add English Captions (Translate Speech)");
+    REQUIRE(menu);
+    appendClip(g, makeMedia("gui-a.mp4", 1));
+    CHECK_FALSE(ai->addCaptions({}, true));
+    CHECK(captionsFromSequence(g.seq()).empty());
 }
 
 int main(int argc, char** argv) {

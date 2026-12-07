@@ -6,7 +6,7 @@ target_link_libraries(vela_core_tests PRIVATE vela_core vela_interchange Catch2:
 catch_discover_tests(vela_core_tests TEST_PREFIX "core:" DISCOVERY_MODE PRE_TEST)
 
 add_executable(vela_media_tests test_media.cpp test_effects.cpp test_audiofx.cpp test_stabilize.cpp test_plugins.cpp
-    test_titleanim.cpp)
+    test_titleanim.cpp test_multicam.cpp)
 target_link_libraries(vela_media_tests PRIVATE vela_media vela_qtext Catch2::Catch2WithMain)
 if(TARGET vela_plugin_invert)
     # The example plug-in is loaded at run time (not linked): tests find it here.

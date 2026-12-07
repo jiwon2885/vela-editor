@@ -50,6 +50,15 @@ struct SpeedChoice {
     const char* label;
     Rational speed;
 };
+// Speeds offered for one segment of a speed ramp (0 = hold).
+const SpeedChoice kSegmentSpeeds[] = {
+    {QT_TRANSLATE_NOOP("Inspector", "Hold (0%)"), {0, 1}},   {QT_TRANSLATE_NOOP("Inspector", "10%"), {1, 10}},
+    {QT_TRANSLATE_NOOP("Inspector", "25%"), {1, 4}},         {QT_TRANSLATE_NOOP("Inspector", "50%"), {1, 2}},
+    {QT_TRANSLATE_NOOP("Inspector", "75%"), {3, 4}},         {QT_TRANSLATE_NOOP("Inspector", "100%"), {1, 1}},
+    {QT_TRANSLATE_NOOP("Inspector", "150%"), {3, 2}},        {QT_TRANSLATE_NOOP("Inspector", "200%"), {2, 1}},
+    {QT_TRANSLATE_NOOP("Inspector", "400%"), {4, 1}},        {QT_TRANSLATE_NOOP("Inspector", "800%"), {8, 1}},
+};
+
 const SpeedChoice kSpeeds[] = {
     {QT_TRANSLATE_NOOP("Inspector", "Normal (100%)"), {1, 1}},
     {QT_TRANSLATE_NOOP("Inspector", "Slow 50%"), {1, 2}},
@@ -211,11 +220,38 @@ Inspector::Inspector(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc
     // ---- Speed ----
     speedBox_ = new QGroupBox(tr("Speed"));
     auto* sf = new QFormLayout(speedBox_);
+    speedMode_ = new QComboBox;
+    speedMode_->setObjectName("speedMode");
+    speedMode_->addItem(tr("Constant"));
+    speedMode_->addItem(tr("Ramp"));
+    speedMode_->setToolTip(tr("Constant: one speed for the whole clip. Ramp: speed segments (Blade Speed, Shift+B)"));
+    sf->addRow(tr("Mode"), speedMode_);
     speed_ = new QComboBox;
     speed_->setObjectName("speed");
     for (const auto& s : kSpeeds) speed_->addItem(tr(s.label));
     sf->addRow(tr("Retime"), speed_);
+    segmentRows_ = new QWidget;
+    segmentRows_->setObjectName("speedSegments");
+    auto* segLay = new QVBoxLayout(segmentRows_);
+    segLay->setContentsMargins(0, 0, 0, 0);
+    segLay->setSpacing(2);
+    sf->addRow(segmentRows_);
+    addSegment_ = new QPushButton(tr("Add Segment at Playhead"));
+    addSegment_->setObjectName("addSpeedSegment");
+    addSegment_->setToolTip(tr("Splits the speed segment under the playhead (Clip > Retime > Blade Speed, Shift+B)"));
+    sf->addRow(addSegment_);
     lay->addWidget(speedBox_);
+
+    // ---- Multicam ----
+    multicamBox_ = new QGroupBox(tr("Multicam"));
+    auto* mf = new QFormLayout(multicamBox_);
+    videoAngle_ = new QComboBox;
+    videoAngle_->setObjectName("videoAngle");
+    audioAngle_ = new QComboBox;
+    audioAngle_->setObjectName("audioAngle");
+    mf->addRow(tr("Video angle"), videoAngle_);
+    mf->addRow(tr("Audio angle"), audioAngle_);
+    lay->addWidget(multicamBox_);
 
     // ---- Transition (edit after this clip) ----
     transBox_ = new QGroupBox(tr("Transition (after this clip)"));
@@ -301,7 +337,7 @@ Inspector::Inspector(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc
     buildFxSection(videoFx_, false, lay);
     buildFxSection(audioFx_, true, lay);
     lay->addStretch(1);
-    for (QGroupBox* b : {videoBox_, audioBox_, speedBox_, transBox_, titleBox_})
+    for (QGroupBox* b : {videoBox_, audioBox_, speedBox_, multicamBox_, transBox_, titleBox_})
         if (auto* f = qobject_cast<QFormLayout*>(b->layout())) f->setRowWrapPolicy(QFormLayout::WrapLongRows);
 
     // ---- Connections ----
@@ -329,6 +365,23 @@ Inspector::Inspector(Document* doc, QWidget* parent) : QWidget(parent), doc_(doc
     wireFade(fadeIn_, true);
     wireFade(fadeOut_, false);
     connect(speed_, &QComboBox::activated, this, &Inspector::setSpeed);
+    connect(speedMode_, &QComboBox::activated, this, &Inspector::setSpeedMode);
+    connect(addSegment_, &QPushButton::clicked, this, &Inspector::addSpeedSegmentAtPlayhead);
+    auto wireAngle = [this](QComboBox* box, AngleSwitch which) {
+        connect(box, &QComboBox::activated, this, [this, box, which](int i) {
+            if (updating_ || i < 0) return;
+            const ObjectId id = current();
+            const ObjectId angle = ObjectId(box->itemData(i).toULongLong());
+            EditResult r = doc_->edit(which == AngleSwitch::Video ? tr("Switch Video Angle") : tr("Switch Audio Angle"),
+                                      [&](Timeline& tl) { return tl.switchAngle(id, angle, which); });
+            if (!r) {
+                emit statusMessage(QString::fromStdString(r.error));
+                refreshValues(false);
+            }
+        });
+    };
+    wireAngle(videoAngle_, AngleSwitch::Video);
+    wireAngle(audioAngle_, AngleSwitch::Audio);
     connect(blend_, &QComboBox::activated, this, [this](int i) {
         if (updating_ || i < 0) return;
         const BlendMode m = blendModeFromName(blend_->itemData(i).toString().toStdString());
@@ -713,6 +766,98 @@ void Inspector::setSpeed(int index) {
     }
 }
 
+void Inspector::setSpeedMode(int index) {
+    if (updating_ || index < 0) return;
+    auto pc = placed();
+    if (!pc || pc->clip->kind != ClipKind::Media) return;
+    const ObjectId id = pc->clip->id;
+    if (index == 1) {  // Ramp: rows for the (so far single) segment; Blade Speed adds more
+        rampUi_ = id;
+        refreshValues(false);
+        return;
+    }
+    rampUi_ = 0;
+    if (pc->clip->speedRamp.empty()) {
+        refreshValues(false);
+        return;
+    }
+    // Constant: the first segment's speed for the whole clip (100 % if it was a hold).
+    Rational s = pc->clip->speedRamp.front().speed;
+    if (s.num == 0) s = {1, 1};
+    EditResult r = doc_->edit(tr("Constant Speed"), [&](Timeline& tl) { return tl.setSpeed(id, s); });
+    if (!r) {
+        emit statusMessage(QString::fromStdString(r.error));
+        refreshValues(false);
+    }
+}
+
+void Inspector::rebuildSpeedSegments(const Clip& c) {
+    const auto segs = Timeline::speedSegments(c);
+    const FrameRate rate = doc_->sequence().format.frameRate;
+    std::string sig = std::to_string(c.id) + ":" + std::to_string(c.start);
+    for (const auto& sg : segs)
+        sig += "|" + std::to_string(sg.begin) + "," + std::to_string(sg.end) + "," + std::to_string(sg.speed.num) + "/" +
+               std::to_string(sg.speed.den);
+    if (sig == segmentsShown_) return;
+    segmentsShown_ = sig;
+    auto* lay = segmentRows_->layout();
+    while (QLayoutItem* it = lay->takeAt(0)) {
+        if (QWidget* w = it->widget()) {
+            w->hide();
+            w->deleteLater();  // may be the combo whose signal is being handled
+        }
+        delete it;
+    }
+    for (size_t i = 0; i < segs.size(); ++i) {
+        const auto& sg = segs[i];
+        auto* label = new QLabel(QString("%1  %2 – %3")
+                                     .arg(i + 1)
+                                     .arg(QString::fromStdString(formatTimecode(sg.begin - c.start, rate)),
+                                          QString::fromStdString(formatTimecode(sg.end - c.start, rate))));
+        label->setToolTip(tr("Segment %1, from the clip's first frame").arg(i + 1));
+        auto* box = new QComboBox;
+        box->setObjectName(QString("segmentSpeed-%1").arg(i));
+        int sel = -1;
+        for (int k = 0; k < int(std::size(kSegmentSpeeds)); ++k) {
+            box->addItem(tr(kSegmentSpeeds[k].label));
+            if (kSegmentSpeeds[k].speed == sg.speed) sel = k;
+        }
+        if (sel < 0) {
+            box->addItem(tr("Custom %1%").arg(100.0 * sg.speed.toDouble(), 0, 'g', 4));
+            sel = box->count() - 1;
+        }
+        box->setCurrentIndex(sel);
+        connect(box, &QComboBox::activated, this, [this, i](int k) {
+            if (!updating_ && k >= 0 && k < int(std::size(kSegmentSpeeds))) setSegmentSpeed(i, kSegmentSpeeds[k].speed);
+        });
+        lay->addWidget(hbox({label, box}, 0));
+    }
+}
+
+void Inspector::setSegmentSpeed(size_t segment, Rational speed) {
+    const ObjectId id = current();
+    if (!id) return;
+    EditResult r = doc_->edit(tr("Change Segment Speed"), [&](Timeline& tl) { return tl.setSegmentSpeed(id, segment, speed); });
+    if (!r) {
+        emit statusMessage(QString::fromStdString(r.error));
+        segmentsShown_.clear();
+        refreshValues(false);
+    }
+}
+
+void Inspector::addSpeedSegmentAtPlayhead() {
+    auto pc = placed();
+    if (!pc || pc->clip->kind != ClipKind::Media) return;
+    if (!playheadInside(*pc)) {
+        emit statusMessage(tr("Move the playhead over the clip to add a speed segment"));
+        return;
+    }
+    const ObjectId id = pc->clip->id;
+    const Ticks local = localTime(*pc);
+    EditResult r = doc_->edit(tr("Blade Speed"), [&](Timeline& tl) { return tl.addSpeedSegment(id, local); });
+    if (!r) emit statusMessage(QString::fromStdString(r.error));
+}
+
 void Inspector::setTransitionFromUi(bool add) {
     ObjectId id = current();
     auto pc = placed();
@@ -755,7 +900,8 @@ void Inspector::refresh() {
     auto pc = placed();
     const bool show = pc && !pc->clip->isGap() && !pc->clip->isStoryline();
     enabled_->setVisible(show);
-    for (QGroupBox* b : {videoBox_, audioBox_, speedBox_, transBox_, titleBox_, videoFx_.box, audioFx_.box}) b->setVisible(false);
+    for (QGroupBox* b : {videoBox_, audioBox_, speedBox_, multicamBox_, transBox_, titleBox_, videoFx_.box, audioFx_.box})
+        b->setVisible(false);
     if (!show) {
         title_->setText(doc_->selection().size() > 1 ? tr("%1 clips selected").arg(doc_->selection().size())
                                                      : tr("No clip selected"));
@@ -789,6 +935,11 @@ void Inspector::refresh() {
                      .arg(def ? int(def->primary.size()) : 0)
                      .arg(instances);
     }
+    if (c.isMulticam()) {
+        const Multicam* mc = doc_->project().findMulticam(c.multicamId);
+        lines << tr("Multicam clip: %n angle(s) — switch with the Angle Viewer (Ctrl+Shift+7) or 1-9", nullptr,
+                    mc ? int(mc->angles.size()) : 0);
+    }
     lines << (pc->depth == 0 ? tr("Primary storyline") : tr("Connected clip, lane %1").arg(pc->lane));
     if (a) {
         QString path = QString::fromStdString(a->path);
@@ -802,11 +953,24 @@ void Inspector::refresh() {
     }
     details_->setText(lines.join("\n"));
 
-    const bool video = c.isTitle() || c.isCompound() || (a && a->info.hasVideo);
-    const bool audio = (c.kind == ClipKind::Media && a && a->info.hasAudio) || c.isCompound();
+    const bool video = c.isTitle() || c.isCompound() || c.isMulticam() || (a && a->info.hasVideo);
+    const bool audio = (c.kind == ClipKind::Media && a && a->info.hasAudio) || c.isCompound() || c.isMulticam();
     videoBox_->setVisible(video);
     audioBox_->setVisible(audio);
     speedBox_->setVisible(c.kind == ClipKind::Media);
+    multicamBox_->setVisible(c.isMulticam());
+    if (c.isMulticam()) {
+        videoAngle_->clear();
+        audioAngle_->clear();
+        if (const Multicam* mc = doc_->project().findMulticam(c.multicamId))
+            for (size_t i = 0; i < mc->angles.size(); ++i) {
+                const auto& ang = mc->angles[i];
+                const QString label = QString("%1  %2").arg(i + 1).arg(QString::fromStdString(ang.name));
+                if (ang.hasVideo) videoAngle_->addItem(label, QVariant::fromValue<qulonglong>(ang.id));
+                if (ang.hasAudio) audioAngle_->addItem(label, QVariant::fromValue<qulonglong>(ang.id));
+            }
+    }
+    if (c.id != rampUi_ && !c.speedRamp.empty()) rampUi_ = 0;
     titleBox_->setVisible(c.isTitle());
     videoFx_.box->setVisible(video);
     audioFx_.box->setVisible(audio);
@@ -894,6 +1058,20 @@ void Inspector::refreshValues(bool fromPlayhead) {
             if (kSpeeds[i].speed == c.speed) si = i;
         speed_->setCurrentIndex(si);
         speed_->setToolTip(c.isRetimed() && si < 0 ? tr("Custom speed %1%").arg(100.0 * c.speed.toDouble()) : QString());
+        // Ramp mode: the clip has speed segments, or the user chose Ramp for it.
+        const bool ramp = c.kind == ClipKind::Media && (!c.speedRamp.empty() || rampUi_ == c.id) && c.speedAt(c.start).num >= 0;
+        speedMode_->setCurrentIndex(ramp ? 1 : 0);
+        speedMode_->setEnabled(c.speedAt(c.start).num >= 0);
+        if (auto* f = qobject_cast<QFormLayout*>(speedBox_->layout())) {
+            f->setRowVisible(speed_, !ramp);
+            f->setRowVisible(segmentRows_, ramp);
+            f->setRowVisible(addSegment_, ramp);
+        }
+        if (ramp) rebuildSpeedSegments(c);
+        if (c.isMulticam()) {
+            videoAngle_->setCurrentIndex(videoAngle_->findData(QVariant::fromValue<qulonglong>(c.videoAngle)));
+            audioAngle_->setCurrentIndex(audioAngle_->findData(QVariant::fromValue<qulonglong>(c.audioAngle)));
+        }
 
         const bool hasTrans = c.transitionOut > 0;
         transType_->setVisible(hasTrans);

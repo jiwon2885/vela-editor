@@ -33,8 +33,8 @@ void reassignIds(Clip& c, ObjectId& next) {
 
 }  // namespace
 
-Timeline::Timeline(Sequence& seq, ObjectId& idCounter, LimitsFn limits, CompoundMap* compounds)
-    : seq_(seq), nextId_(idCounter), limits_(std::move(limits)), compounds_(compounds) {}
+Timeline::Timeline(Sequence& seq, ObjectId& idCounter, LimitsFn limits, CompoundMap* compounds, MulticamMap* multicams)
+    : seq_(seq), nextId_(idCounter), limits_(std::move(limits)), compounds_(compounds), multicams_(multicams) {}
 
 // ---------------------------------------------------------------------------------
 // Queries
@@ -153,7 +153,12 @@ MediaLimits Timeline::limitsOf(const Clip& c) const {
         auto it = compounds_->find(c.compoundId);
         if (it != compounds_->end()) return {0, compoundDuration(it->second)};
     }
-    if ((c.kind != ClipKind::Media && !c.isCompound()) || !limits_) return {};
+    if (c.isMulticam() && multicams_) {
+        // Multicam time: 0 .. the extent of all angles.
+        auto it = multicams_->find(c.multicamId);
+        if (it != multicams_->end()) return {0, it->second.duration};
+    }
+    if ((c.kind != ClipKind::Media && !c.isCompound() && !c.isMulticam()) || !limits_) return {};
     return limits_(c);
 }
 
@@ -545,7 +550,8 @@ EditResult Timeline::joinThroughEdit(ObjectId leftId) {
     ls.fadeOut = rs.fadeOut = 0;
     ls.fadeIn = rs.fadeIn = 0;
     bool continuous = l.kind == r.kind && l.assetId == r.assetId && l.compoundId == r.compoundId &&
-                      l.end() == r.start && ls == rs &&
+                      l.multicamId == r.multicamId && l.videoAngle == r.videoAngle && l.audioAngle == r.audioAngle &&
+                      l.end() == r.start && ls == rs && l.speedRamp == r.speedRamp &&
                       l.speed == r.speed && l.retimeAnchor == r.retimeAnchor && l.mediaAnchor == r.mediaAnchor &&
                       l.effects == r.effects && l.audioEffects == r.audioEffects && l.title == r.title;
     if (!continuous) return EditResult::fail("Not a through edit");
@@ -628,7 +634,8 @@ EditResult Timeline::slip(ObjectId id, Ticks delta) {
     auto loc = locate(id);
     if (!loc) return EditResult::fail("Clip not found");
     Clip& c = (*loc->container)[loc->index];
-    if (c.kind != ClipKind::Media && !c.isCompound()) return EditResult::fail("Only media and compound clips can be slipped");
+    if (c.kind != ClipKind::Media && !c.isCompound() && !c.isMulticam())
+        return EditResult::fail("Only media, compound and multicam clips can be slipped");
     // Position and duration are unchanged. Clips connected to this one are pinned to its
     // media frames (FCPXML model), so their offsets stay and they follow the slipped media.
     // Retimed clips slip by moving the media anchor (the local time base stays put).
@@ -831,7 +838,7 @@ EditResult Timeline::detachAudio(ObjectId id) {
 }
 
 bool Timeline::fitsMedia(const Clip& c) const {
-    if (c.kind != ClipKind::Media && !c.isCompound()) return true;
+    if (c.kind != ClipKind::Media && !c.isCompound() && !c.isMulticam()) return true;
     auto lim = limitsOf(c);
     TimeRange m = c.mediaSpan();
     return m.start >= lim.minStart && m.end() <= lim.maxEnd;
@@ -847,6 +854,7 @@ EditResult Timeline::setSpeed(ObjectId id, Rational speed) {
     const TimeRange media = c.mediaSpan();
     const bool wasFrozen = c.speed.num == 0;
     Clip probe = c;
+    probe.speedRamp.clear();  // constant speed replaces a ramp (keeping its media range)
     probe.speed = speed;
     probe.retimeAnchor = c.start;
     if (speed.num == 0) {
@@ -859,6 +867,159 @@ EditResult Timeline::setSpeed(ObjectId id, Rational speed) {
         probe.mediaAnchor = speed.num > 0 ? media.start : media.end();
     }
     if (!fitsMedia(probe)) return EditResult::fail("Not enough media for this speed");
+    c = std::move(probe);
+    normalizePrimary();
+    return {};
+}
+
+// ---------------------------------------------------------------------------------
+// Speed ramps
+// ---------------------------------------------------------------------------------
+
+void Timeline::normalizeRamp(Clip& c) const {
+    const Ticks m0 = c.mediaTime(c.start);
+    std::vector<SpeedSegment> r;
+    if (c.speedRamp.empty()) {
+        r.push_back({c.start, c.speed.reduced()});
+    } else {
+        for (size_t i = 0; i < c.speedRamp.size(); ++i) {
+            const Ticks b = i == 0 ? INT64_MIN : c.speedRamp[i].begin;  // the first one extends backwards
+            const Ticks e = i + 1 < c.speedRamp.size() ? c.speedRamp[i + 1].begin : INT64_MAX;
+            if (e <= c.start) continue;            // entirely before the visible range
+            if (b >= c.end() && !r.empty()) break;  // after it
+            r.push_back({std::max(b, c.start), c.speedRamp[i].speed.reduced()});
+        }
+    }
+    c.speedRamp = std::move(r);
+    c.speed = {1, 1};
+    c.retimeAnchor = c.start;
+    c.mediaAnchor = m0;  // the media shown at the first frame is unchanged
+}
+
+std::vector<Timeline::SegmentView> Timeline::speedSegments(const Clip& c) {
+    std::vector<SegmentView> out;
+    if (c.speedRamp.empty()) {
+        out.push_back({c.start, c.end(), c.speed});
+        return out;
+    }
+    for (size_t i = 0; i < c.speedRamp.size(); ++i) {
+        const Ticks b = i == 0 ? c.start : std::max(c.start, c.speedRamp[i].begin);
+        const Ticks e = i + 1 < c.speedRamp.size() ? std::min(c.end(), c.speedRamp[i + 1].begin) : c.end();
+        if (e > b) out.push_back({b, e, c.speedRamp[i].speed});
+    }
+    return out;
+}
+
+namespace {
+// Largest frame-multiple duration (>= 1 frame) for which `fits` holds, searching below the
+// clip's current duration; false if even one frame does not fit.
+bool shrinkToFit(Clip& c, Ticks frame, const std::function<bool(const Clip&)>& fits) {
+    if (fits(c)) return true;
+    int64_t lo = 1, hi = c.duration / frame;
+    Clip probe = c;
+    probe.duration = frame;
+    if (!fits(probe)) return false;
+    while (lo < hi) {
+        const int64_t mid = (lo + hi + 1) / 2;
+        probe.duration = mid * frame;
+        if (fits(probe)) lo = mid;
+        else hi = mid - 1;
+    }
+    c.duration = lo * frame;
+    while (c.speedRamp.size() > 1 && c.speedRamp.back().begin >= c.end()) c.speedRamp.pop_back();
+    return true;
+}
+}  // namespace
+
+EditResult Timeline::addSpeedSegment(ObjectId id, Ticks localAt) {
+    auto loc = locate(id);
+    if (!loc) return EditResult::fail("Clip not found");
+    Clip& c = (*loc->container)[loc->index];
+    if (c.kind != ClipKind::Media) return EditResult::fail("Only media clips can be retimed");
+    if (c.speedAt(c.start).num < 0) return EditResult::fail("Reverse clips cannot have speed segments");
+    localAt = c.start + seq_.format.frameRate.roundToFrame(localAt - c.start);
+    if (!(localAt > c.start && localAt < c.end())) return EditResult::fail("Place the playhead inside the clip to add a speed segment");
+    Clip probe = c;
+    normalizeRamp(probe);
+    auto& r = probe.speedRamp;
+    size_t i = 0;
+    while (i + 1 < r.size() && localAt >= r[i + 1].begin) ++i;
+    if (r[i].begin == localAt) return EditResult::fail("A speed segment already starts here");
+    r.insert(r.begin() + std::ptrdiff_t(i + 1), SpeedSegment{localAt, r[i].speed});
+    c = std::move(probe);
+    return {};
+}
+
+EditResult Timeline::setSegmentSpeed(ObjectId id, size_t index, Rational speed) {
+    auto loc = locate(id);
+    if (!loc) return EditResult::fail("Clip not found");
+    Clip& c = (*loc->container)[loc->index];
+    if (c.kind != ClipKind::Media) return EditResult::fail("Only media clips can be retimed");
+    if (speed.den == 0) return EditResult::fail("Invalid speed");
+    speed = speed.reduced();
+    if (speed.num < 0) return EditResult::fail("Speed segments play forward (Reverse Clip reverses a whole clip)");
+    if (speed.toDouble() > 20.0) return EditResult::fail("Speed is limited to 2000 %");
+    if (c.speedAt(c.start).num < 0) return EditResult::fail("Reverse clips cannot have speed segments");
+    Clip probe = c;
+    normalizeRamp(probe);
+    auto& r = probe.speedRamp;
+    if (index >= r.size()) return EditResult::fail("No such speed segment");
+    const Ticks frame = frameDuration();
+    const Rational old = r[index].speed;
+    const Ticks b = r[index].begin;
+    const Ticks e = index + 1 < r.size() ? r[index + 1].begin : probe.end();
+    const Ticks len = e - b;
+    Ticks newLen = len;
+    if (old.num > 0 && speed.num > 0) {
+        // Same media, played at the new speed: length * old / new, whole frames.
+        newLen = mulDivRound(len, old.num * speed.den, old.den * speed.num);
+        newLen = std::max(frame, seq_.format.frameRate.roundToFrame(newLen));
+    }
+    const Ticks delta = newLen - len;
+    r[index].speed = speed;
+    for (size_t k = index + 1; k < r.size(); ++k) r[k].begin += delta;
+    probe.duration += delta;
+    if (probe.duration < frame) return EditResult::fail("Clip would become shorter than one frame");
+    if (!shrinkToFit(probe, frame, [this](const Clip& x) { return fitsMedia(x); }))
+        return EditResult::fail("Not enough media for this speed");
+    c = std::move(probe);
+    normalizePrimary();
+    return {};
+}
+
+EditResult Timeline::speedRampTo(ObjectId id, Rational target, int steps) {
+    auto loc = locate(id);
+    if (!loc) return EditResult::fail("Clip not found");
+    Clip& c = (*loc->container)[loc->index];
+    if (c.kind != ClipKind::Media) return EditResult::fail("Only media clips can be retimed");
+    if (target.den == 0 || steps < 1 || steps > 16) return EditResult::fail("Invalid speed ramp");
+    target = target.reduced();
+    if (target.num < 0 || target.toDouble() > 20.0) return EditResult::fail("Speed ramps go to 0 % ... 2000 %");
+    if (c.speedAt(c.start).num < 0) return EditResult::fail("Reverse clips cannot have speed segments");
+    const TimeRange span = c.mediaSpan();
+    if (span.duration <= 0) return EditResult::fail("A freeze frame has no media to ramp");
+    const Ticks frame = frameDuration();
+    Clip probe = c;
+    probe.speed = {1, 1};
+    probe.retimeAnchor = c.start;
+    probe.mediaAnchor = span.start;
+    probe.speedRamp.clear();
+    Ticks b = c.start;
+    for (int k = 0; k < steps; ++k) {
+        const Ticks ma = span.start + mulDivRound(span.duration, k, steps);
+        const Ticks mb = span.start + mulDivRound(span.duration, k + 1, steps);
+        // s_k = 1 + (T - 1)(2k + 1) / (2 steps), exactly as a rational.
+        const int64_t den = 2 * int64_t(steps) * target.den;
+        Rational s = Rational(den + (target.num - target.den) * (2 * int64_t(k) + 1), den).reduced();
+        const Ticks len = std::max(frame, seq_.format.frameRate.roundToFrame(mulDivRound(mb - ma, s.den, s.num)));
+        probe.speedRamp.push_back({b, s});
+        b += len;
+    }
+    probe.duration = b - c.start;
+    // Whole frames per segment can overrun the clip's media by a fraction of a frame: trim
+    // the end back so the ramp shows no media beyond the clip's original range.
+    if (!shrinkToFit(probe, frame, [this, &span](const Clip& x) { return fitsMedia(x) && x.mediaSpan().end() <= span.end(); }))
+        return EditResult::fail("Not enough media for this speed ramp");
     c = std::move(probe);
     normalizePrimary();
     return {};
@@ -898,7 +1059,7 @@ EditResult Timeline::setEffects(ObjectId id, std::vector<Effect> effects) {
 
 EditResult Timeline::setAudioEffects(ObjectId id, std::vector<Effect> effects) {
     Clip* c = clipById(id);
-    if (!c || (c->kind != ClipKind::Media && !c->isCompound())) return EditResult::fail("Select a clip with audio");
+    if (!c || (c->kind != ClipKind::Media && !c->isCompound() && !c->isMulticam())) return EditResult::fail("Select a clip with audio");
     c->audioEffects = std::move(effects);
     return {};
 }
@@ -1266,6 +1427,133 @@ EditResult Timeline::referenceNewParentClip(ObjectId id) {
 }
 
 // ---------------------------------------------------------------------------------
+// Multicam clips
+// ---------------------------------------------------------------------------------
+
+Multicam buildMulticam(const Project& p, const std::vector<ObjectId>& assets, std::vector<Ticks> offsets,
+                       const std::string& name, ObjectId& nextId) {
+    Multicam m;
+    m.id = nextId++;
+    m.name = name;
+    offsets.resize(assets.size(), 0);
+    Ticks lo = INT64_MAX;
+    for (size_t i = 0; i < assets.size(); ++i)
+        if (p.findAsset(assets[i])) lo = std::min(lo, offsets[i]);
+    bool formatSet = false;
+    for (size_t i = 0; i < assets.size(); ++i) {
+        const Asset* a = p.findAsset(assets[i]);
+        if (!a) continue;
+        MulticamAngle g;
+        g.id = nextId++;
+        g.name = a->name;
+        g.assetId = a->id;
+        g.offset = offsets[i] - lo;  // the earliest angle starts at multicam time 0
+        g.hasVideo = a->info.hasVideo;
+        g.hasAudio = a->info.hasAudio;
+        m.duration = std::max(m.duration, g.offset + (a->info.isStill ? 0 : a->info.duration));
+        if (!formatSet && a->info.hasVideo && !a->info.isStill && a->info.width > 0 && a->info.frameRate.isExact()) {
+            m.format = {std::max(16, a->info.width & ~1), std::max(16, a->info.height & ~1), a->info.frameRate};
+            formatSet = true;
+        }
+        m.angles.push_back(std::move(g));
+    }
+    return m;
+}
+
+void pruneUnusedMulticams(Project& p) {
+    std::set<ObjectId> used;
+    std::function<void(const std::vector<Clip>&)> scan = [&](const std::vector<Clip>& v) {
+        for (const auto& c : v) {
+            if (c.isMulticam()) used.insert(c.multicamId);
+            scan(c.anchored);
+            scan(c.spine);
+        }
+    };
+    for (const auto& s : p.sequences) scan(s.primary);
+    for (const auto& [id, def] : p.compounds) scan(def.primary);
+    for (auto it = p.multicams.begin(); it != p.multicams.end();) it = used.count(it->first) ? std::next(it) : p.multicams.erase(it);
+}
+
+Clip Timeline::makeMulticamClip(const Multicam& def) {
+    Clip c;
+    c.id = nextId_++;
+    c.kind = ClipKind::Multicam;
+    c.multicamId = def.id;
+    c.name = def.name;
+    c.start = 0;
+    c.duration = seq_.format.frameRate.floorToFrame(def.duration);  // never past the angles' extent
+    for (const auto& a : def.angles)
+        if (a.hasVideo && !c.videoAngle) c.videoAngle = a.id;
+    for (const auto& a : def.angles)
+        if (a.hasAudio && !c.audioAngle) c.audioAngle = a.id;
+    return c;
+}
+
+EditResult Timeline::createMulticam(Multicam def, Ticks at, ObjectId* newClipId) {
+    if (!multicams_) return EditResult::fail("Multicam clips need a project");
+    if (def.angles.empty() || def.duration <= 0) return EditResult::fail("A multicam clip needs at least one angle with media");
+    if (multicams_->count(def.id)) return EditResult::fail("Duplicate multicam id");
+    Clip c = makeMulticamClip(def);
+    if (c.duration <= 0) return EditResult::fail("The angles are shorter than one frame");
+    const ObjectId defId = def.id;
+    const ObjectId clipId = c.id;
+    (*multicams_)[defId] = std::move(def);
+    if (auto r = insert(std::move(c), at); !r) {
+        multicams_->erase(defId);
+        return r;
+    }
+    if (newClipId) *newClipId = clipId;
+    return {};
+}
+
+namespace {
+// Applies an angle switch to a multicam clip (or reports why it cannot).
+EditResult applyAngle(const Multicam& def, Clip& c, ObjectId angleId, AngleSwitch which) {
+    const MulticamAngle* a = def.findAngle(angleId);
+    if (!a) return EditResult::fail("The multicam clip has no such angle");
+    if (which == AngleSwitch::Video && !a->hasVideo) return EditResult::fail("That angle has no video");
+    if (which == AngleSwitch::Audio && !a->hasAudio) return EditResult::fail("That angle has no audio");
+    bool changed = false;
+    if (which != AngleSwitch::Audio && a->hasVideo && c.videoAngle != angleId) {
+        c.videoAngle = angleId;
+        changed = true;
+    }
+    if (which != AngleSwitch::Video && a->hasAudio && c.audioAngle != angleId) {
+        c.audioAngle = angleId;
+        changed = true;
+    }
+    if (!changed) return EditResult::fail("That angle is already active");
+    return {};
+}
+}  // namespace
+
+EditResult Timeline::switchAngle(ObjectId clipId, ObjectId angleId, AngleSwitch which) {
+    Clip* c = clipById(clipId);
+    if (!c || !c->isMulticam()) return EditResult::fail("Select a multicam clip");
+    auto it = multicams_ ? multicams_->find(c->multicamId) : MulticamMap::iterator{};
+    if (!multicams_ || it == multicams_->end()) return EditResult::fail("The multicam clip's angles are missing");
+    return applyAngle(it->second, *c, angleId, which);
+}
+
+EditResult Timeline::cutAndSwitchAngle(ObjectId clipId, Ticks at, ObjectId angleId, AngleSwitch which) {
+    at = seq_.format.frameRate.roundToFrame(at);
+    auto placed = find(clipId);
+    if (!placed || !placed->clip->isMulticam()) return EditResult::fail("Select a multicam clip");
+    if (!placed->range.contains(at)) return EditResult::fail("The playhead is not over the multicam clip");
+    auto it = multicams_ ? multicams_->find(placed->clip->multicamId) : MulticamMap::iterator{};
+    if (!multicams_ || it == multicams_->end()) return EditResult::fail("The multicam clip's angles are missing");
+    {
+        Clip probe = *placed->clip;  // nothing changes (no blade) if the switch is refused
+        if (auto r = applyAngle(it->second, probe, angleId, which); !r) return r;
+    }
+    if (at == placed->range.start) return switchAngle(clipId, angleId, which);
+    if (auto r = bladeClip(clipId, at); !r) return r;
+    auto loc = locate(clipId);
+    const ObjectId right = (*loc->container)[loc->index + 1].id;  // the part from `at` on
+    return switchAngle(right, angleId, which);
+}
+
+// ---------------------------------------------------------------------------------
 // Markers
 // ---------------------------------------------------------------------------------
 
@@ -1302,9 +1590,15 @@ std::string Timeline::validate() const {
             if (!spine && c.lane == 0) err += "connected clip without lane " + std::to_string(c.id) + "; ";
             if (c.isStoryline() && c.duration != storylineDuration(c))
                 err += "storyline duration mismatch " + std::to_string(c.id) + "; ";
-            if ((c.kind == ClipKind::Media || c.isCompound()) && !fitsMedia(c)) err += "clip exceeds media " + std::to_string(c.id) + "; ";
+            if ((c.kind == ClipKind::Media || c.isCompound() || c.isMulticam()) && !fitsMedia(c)) err += "clip exceeds media " + std::to_string(c.id) + "; ";
             if (c.isCompound() && compounds_ && !compounds_->count(c.compoundId))
                 err += "compound clip without definition " + std::to_string(c.id) + "; ";
+            if (c.isMulticam() && multicams_ && !multicams_->count(c.multicamId))
+                err += "multicam clip without definition " + std::to_string(c.id) + "; ";
+            for (size_t k = 1; k < c.speedRamp.size(); ++k)
+                if (c.speedRamp[k].begin <= c.speedRamp[k - 1].begin) err += "unsorted speed ramp on " + std::to_string(c.id) + "; ";
+            for (const auto& sgm : c.speedRamp)
+                if (sgm.speed.num < 0 || sgm.speed.den <= 0) err += "invalid ramp speed on " + std::to_string(c.id) + "; ";
             walk(c.anchored, false);
             walk(c.spine, true);
         }

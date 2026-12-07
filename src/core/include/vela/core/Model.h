@@ -8,12 +8,16 @@
 //   Clip of kind Compound  -> an instance of a shared compound definition
 //               (Project::compounds); its local time is the compound's own time
 //               (local 0 = the compound's first frame), like media time for a media clip.
+//   Clip of kind Multicam  -> an instance of a shared multicam definition
+//               (Project::multicams); its local time is multicam time (synchronised
+//               angles); the clip itself chooses the active video and audio angle.
 // A connected clip is therefore pinned to a media frame of its parent:
 //   timelineStart(child) = timelineStart(parent) + (child.offset - parent.start)
 #pragma once
 
 #include "vela/core/Time.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -43,6 +47,9 @@ struct MediaInfo {
     std::string audioCodec;
     std::string container;
     int64_t fileSize = 0;
+    // Start timecode as stored in the file ("HH:MM:SS:FF", ";" before FF = drop frame),
+    // empty when the file has none. Used to synchronise multicam angles.
+    std::string timecode;
 };
 
 struct Asset {
@@ -60,7 +67,16 @@ struct Asset {
     std::string proxyPath;
 };
 
-enum class ClipKind { Media, Gap, Storyline, Title, Compound };
+enum class ClipKind { Media, Gap, Storyline, Title, Compound, Multicam };
+
+// One constant-speed piece of a speed ramp (FCP "speed segment"): from clip-local time
+// `begin` up to the next segment's begin (the last segment extends without limit).
+// Speeds are >= 0; 0 is a hold (one frame for the whole segment, silent audio).
+struct SpeedSegment {
+    Ticks begin = 0;
+    Rational speed{1, 1};
+    bool operator==(const SpeedSegment&) const = default;
+};
 
 // How a clip's picture combines with what lies below it (separable W3C compositing
 // formulas, applied with straight alpha). Stable names are used in project files.
@@ -174,6 +190,9 @@ struct Clip {
     ClipKind kind = ClipKind::Media;
     ObjectId assetId = 0;      // Media only
     ObjectId compoundId = 0;   // Compound only: key of Project::compounds (shared definition)
+    ObjectId multicamId = 0;   // Multicam only: key of Project::multicams (shared definition)
+    ObjectId videoAngle = 0;   // Multicam only: angle id shown (0 = no video)
+    ObjectId audioAngle = 0;   // Multicam only: angle id heard (0 = no audio)
     std::string name;
 
     int lane = 0;              // 0 = in a storyline; >0 above, <0 below (connected)
@@ -197,6 +216,12 @@ struct Clip {
     Rational speed{1, 1};
     Ticks retimeAnchor = 0;
     Ticks mediaAnchor = 0;
+    // Variable speed (speed ramp). When not empty it replaces `speed`/`retimeAnchor`:
+    // media time = mediaAnchor + integral of the segment speeds from speedRamp[0].begin to
+    // the local time (local times before the first segment use its speed). Exact integer
+    // arithmetic: each whole segment contributes mulDivRound(length, num, den) ticks, so a
+    // segment boundary is off by at most 0.5 tick per preceding segment.
+    std::vector<SpeedSegment> speedRamp;
     std::vector<Clip> anchored;  // connected clips/storylines (lane != 0)
     std::vector<Clip> spine;     // ClipKind::Storyline only: magnetic items (lane 0)
 
@@ -204,19 +229,38 @@ struct Clip {
     bool isStoryline() const { return kind == ClipKind::Storyline; }
     bool isTitle() const { return kind == ClipKind::Title; }
     bool isCompound() const { return kind == ClipKind::Compound; }
-    bool isRetimed() const { return speed.num != speed.den || mediaAnchor != retimeAnchor; }
+    bool isMulticam() const { return kind == ClipKind::Multicam; }
+    bool isRetimed() const { return speed.num != speed.den || mediaAnchor != retimeAnchor || !speedRamp.empty(); }
     Ticks end() const { return start + duration; }  // local end
-    // Source media time shown at local time t (honours speed/reverse/freeze).
+    // Source media position at local time t (honours speed/reverse/freeze/ramps). This is
+    // the continuous mapping; for reverse playback the frame shown is the one *ending* at
+    // this position (see displayTime).
     Ticks mediaTime(Ticks local) const {
+        if (!speedRamp.empty()) return rampMediaTime(local);
         if (speed.num == speed.den) return mediaAnchor + (local - retimeAnchor);
         return mediaAnchor + mulDivRound(local - retimeAnchor, speed.num, speed.den);
     }
-    // Media range consumed by local range [start, end) (min/max over the mapping).
+    // Speed at local time t (the ramp segment's speed for ramped clips).
+    Rational speedAt(Ticks local) const;
+    // Media time of the frame displayed at local time t, for media whose frames start at
+    // multiples of `mediaRate`'s frame duration. Forward/frozen: mediaTime(t) (the decoder
+    // shows the frame containing it). Reverse: the media range is traversed as (a, b], so
+    // the frame shown is the one containing mediaTime(t) - 1 tick, returned as that frame's
+    // start time: a reversed clip begins on the LAST frame of its media span and ends on
+    // the first (B-029).
+    Ticks displayTime(Ticks local, const FrameRate& mediaRate) const;
+    // Media range consumed by local range [start, end) (min/max over the mapping). For a
+    // reverse clip this is the interval whose frames it shows (a..b-1, see displayTime);
+    // a hold at the very end of a ramp counts its held frame.
     TimeRange mediaSpan() const {
         Ticks a = mediaTime(start), b = mediaTime(end());
+        if (!speedRamp.empty() && duration > 0 && speedAt(end() - 1).num == 0) b = std::max(b, mediaTime(end() - 1) + 1);
         return a <= b ? TimeRange{a, b - a} : TimeRange{b, a - b};
     }
     bool operator==(const Clip&) const = default;
+
+private:
+    Ticks rampMediaTime(Ticks local) const;
 };
 
 struct VideoFormat {
@@ -246,10 +290,45 @@ struct Sequence {
     bool operator==(const Sequence&) const = default;
 };
 
+// ---- Multicam (fcp-behavior.md §3.4) ------------------------------------------------
+// One camera/recorder of a multicam clip: a media asset placed in multicam time.
+struct MulticamAngle {
+    ObjectId id = 0;          // stable angle id (clips refer to it)
+    std::string name;
+    ObjectId assetId = 0;
+    Ticks offset = 0;         // multicam time at which the asset's local time 0 plays (sync)
+    bool hasVideo = true;     // copied from the asset when the angle is created
+    bool hasAudio = true;
+    bool operator==(const MulticamAngle&) const = default;
+};
+// A multicam definition, shared by every multicam clip that refers to it (like a compound
+// definition). Multicam time 0 is the earliest angle start; `duration` is the extent of
+// all angles. Angles are kept in order (angle 1, 2, ... in the Angle Viewer).
+struct Multicam {
+    ObjectId id = 0;
+    std::string name;
+    VideoFormat format;
+    Ticks duration = 0;
+    std::vector<MulticamAngle> angles;
+    const MulticamAngle* findAngle(ObjectId angleId) const {
+        for (const auto& a : angles)
+            if (a.id == angleId) return &a;
+        return nullptr;
+    }
+    // 0-based position of an angle (-1 if unknown).
+    int angleIndex(ObjectId angleId) const {
+        for (size_t i = 0; i < angles.size(); ++i)
+            if (angles[i].id == angleId) return int(i);
+        return -1;
+    }
+    bool operator==(const Multicam&) const = default;
+};
+
 struct Project {
     // 2: effects, keyframes, titles, transitions, retime. 3: compound clips (written only
     // when the project has compound definitions, so other projects stay readable by v2 builds).
-    static constexpr int kFormatVersion = 3;
+    // 4: multicam clips and speed ramps (written only when used).
+    static constexpr int kFormatVersion = 4;
     std::string name = "Untitled Project";
     std::map<ObjectId, Asset> assets;
     std::vector<Sequence> sequences;
@@ -257,6 +336,10 @@ struct Project {
     // to them by key). A definition is a Sequence whose id equals its key and whose name
     // is the compound's name; its primary storyline holds the contents in compound time.
     std::map<ObjectId, Sequence> compounds;
+    // Multicam definitions (ClipKind::Multicam clips refer to them by key). Like compound
+    // definitions they are only added by edits, never removed by them (undo stays exact);
+    // unused ones are pruned when a project is loaded.
+    std::map<ObjectId, Multicam> multicams;
     ObjectId nextId = 1;
 
     ObjectId allocateId() { return nextId++; }
@@ -267,6 +350,10 @@ struct Project {
     const Sequence* findCompound(ObjectId id) const {
         auto it = compounds.find(id);
         return it == compounds.end() ? nullptr : &it->second;
+    }
+    const Multicam* findMulticam(ObjectId id) const {
+        auto it = multicams.find(id);
+        return it == multicams.end() ? nullptr : &it->second;
     }
 };
 

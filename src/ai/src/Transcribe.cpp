@@ -83,6 +83,12 @@ std::string trim(std::string s) {
 }  // namespace
 #endif
 
+std::string outputLanguage(const TranscribeOptions& opt, const std::string& detected) {
+    if (opt.translate) return "en";
+    if (opt.language.empty() || opt.language == "auto") return detected.empty() ? std::string("auto") : detected;
+    return opt.language;
+}
+
 bool whisperAvailable() {
 #ifdef VELA_HAVE_WHISPER
     return true;
@@ -183,8 +189,10 @@ TranscribeResult transcribeImpl(const std::vector<float>& pcm, Ticks origin, con
     }
     whisper_context* c = ctx.get();
     const int langId = whisper_full_lang_id(c);
-    if (const char* l = langId >= 0 ? whisper_lang_str(langId) : nullptr) res.transcript.language = l;
-    else res.transcript.language = lang;
+    if (const char* l = langId >= 0 ? whisper_lang_str(langId) : nullptr) res.transcript.spokenLanguage = l;
+    else res.transcript.spokenLanguage = lang;
+    res.transcript.translated = opt.translate;
+    res.transcript.language = outputLanguage(opt, res.transcript.spokenLanguage);
     const whisper_token eot = whisper_token_eot(c);
     const int nseg = whisper_full_n_segments(c);
     for (int i = 0; i < nseg; ++i) {

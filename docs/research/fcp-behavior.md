@@ -274,6 +274,26 @@ Primary storyline operations either *ripple* (they change the downstream positio
 - An audition is a container holding one active "pick" and alternates. Create Audition: **Command-Y**. Open Audition: **Y**. Next and previous pick: **Control-Right / Control-Left**. Finalize: **Option-Shift-Y** [D, UG-keys]. Replace and Add to Audition (**Shift-Y**) [D, UG-keys, UG-replace]. FCPXML element: `audition` [D, X-dtd].
 - Switching picks can change duration and ripple. Hold ` to preserve connected clips during audition switching [D, UG-connect].
 
+### 3.4 Multicam clips (behaviour implemented in Vela)
+
+[D*] = FCP behaviour as documented in Apple's user guide, written from the existing knowledge of it; the
+exact pages were **not re-checked** when this section was added (2026-12-07). [I] = our product decision.
+
+- A multicam clip groups several angles (cameras, audio recorders) synchronised in one time base; create it
+  from browser clips with File/Clip > New Multicam Clip, syncing by timecode, content creation date, start of
+  clip, or audio ("Use audio for synchronization") [D*]. Vela offers
+  start of clip, start timecode and audio. [I]: one asset per angle (no angle storylines, no Angle Editor yet).
+- On the timeline it shows its *active* angle. The Angle Viewer shows all angles while you play or skim;
+  clicking an angle **cuts and switches** at the playhead (the clip is bladed and the new part uses the new
+  angle) and Option-click **switches** without a cut; keys 1–9 cut/switch, Option-1–9 switch [D*]. Switching can affect video and audio together, video only or audio only
+  (FCP highlights these in yellow, blue and green) [D*].
+- Each timeline multicam clip keeps its own active angles; cuts between parts of one multicam clip are
+  through edits (FCP shows them as dotted lines; joining them back is possible when the angles match) [D*/I].
+- FCPXML: `resources/media/multicam/mc-angle(angleID)` holding a storyline per angle in multicam time
+  (`tcStart`), used by `<mc-clip ref offset start duration>` with `<mc-source angleID srcEnable="all|video|audio">`
+  children for the active angles [D, X-dtd; see §11.5]. Vela writes one gap (up to the sync offset) plus one
+  `asset-clip` per angle; compatibility with FCP's importer is **unverified**.
+
 ---
 
 ## 4. Edit operations

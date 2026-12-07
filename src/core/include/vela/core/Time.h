@@ -92,6 +92,9 @@ struct TimeRange {
 
 // SMPTE-style non-drop timecode HH:MM:SS:FF for display.
 std::string formatTimecode(Ticks t, const FrameRate& rate);
+// Parses SMPTE timecode "HH:MM:SS:FF" (non-drop) or "HH:MM:SS;FF" / "HH:MM:SS.FF" (drop
+// frame, 29.97/59.94) at `rate` into ticks since 00:00:00:00. False if malformed.
+bool parseTimecode(const std::string& tc, const FrameRate& rate, Ticks& out);
 // Rational seconds string for FCPXML-style output, e.g. "1001/30000s" or "5s".
 std::string ticksToRationalSeconds(Ticks t);
 

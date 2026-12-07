@@ -269,6 +269,27 @@ TEST_CASE("scenes: single-frame flashes are rejected, persistent changes accepte
 
 // ---- loudness ----------------------------------------------------------------------------
 
+TEST_CASE("scenes: media times map to the timeline through speed ramps", "[ai][scenes]") {
+    const FrameRate r(30, 1);
+    Project p;
+    Asset a;
+    a.id = p.allocateId();
+    a.info.hasVideo = true;
+    a.info.duration = r.frameToTicks(300);
+    p.assets[a.id] = a;
+    Sequence s;
+    s.format.frameRate = r;
+    Timeline tl(s, p.nextId, [&](const Clip&) { return MediaLimits{0, a.info.duration}; });
+    Clip c = tl.makeMediaClip(a, 0, r.frameToTicks(90));
+    const ObjectId id = c.id;
+    REQUIRE(tl.append(c));
+    REQUIRE(tl.addSpeedSegment(id, r.frameToTicks(30)));
+    REQUIRE(tl.setSegmentSpeed(id, 1, Rational(2, 1)));  // media 30..90 in timeline 30..60
+    CHECK(*ai::timelineTimeForMedia(tl, id, r.frameToTicks(10)) == r.frameToTicks(10));
+    CHECK(*ai::timelineTimeForMedia(tl, id, r.frameToTicks(50)) == r.frameToTicks(40));
+    CHECK_FALSE(ai::timelineTimeForMedia(tl, id, r.frameToTicks(95)).has_value());
+}
+
 TEST_CASE("loudness: -20 dBFS 1 kHz sine measures as BS.1770 predicts", "[ai][loudness]") {
     const int rate = 48000;
     std::vector<float> mono(size_t(rate) * 5), stereo(mono.size() * 2);
@@ -537,6 +558,26 @@ TEST_CASE("whisper: a damaged model fails cleanly", "[ai][whisper]") {
     CHECK_FALSE(ai::transcribeSamples(pcm, 0, opt).ok);
 }
 
+TEST_CASE("captions: translate option plumbing (no model needed)", "[ai][captions]") {
+    ai::TranscribeOptions opt;
+    // Without translation the text is in the spoken language: requested, else detected.
+    CHECK(ai::outputLanguage(opt, "ko") == "ko");
+    CHECK(ai::outputLanguage(opt, "") == "auto");
+    opt.language = "ja";
+    CHECK(ai::outputLanguage(opt, "ja") == "ja");
+    // Whisper's translate task always produces English text, whatever the speech language.
+    opt.translate = true;
+    CHECK(ai::outputLanguage(opt, "ja") == "en");
+    opt.language = "auto";
+    CHECK(ai::outputLanguage(opt, "ko") == "en");
+    // The option reaches the job: with a missing model it fails cleanly before any work.
+    opt.modelPath = pathToUtf8(workDir() / "no-such-model.bin");
+    std::vector<float> pcm(16000, 0.f);
+    auto r = ai::transcribeSamples(pcm, 0, opt);
+    CHECK_FALSE(r.ok);
+    CHECK_FALSE(r.error.empty());
+}
+
 TEST_CASE("whisper: transcribes real speech (needs VELA_TEST_WHISPER_MODEL and VELA_TEST_SPEECH)", "[ai][whisper]") {
     const char* model = std::getenv("VELA_TEST_WHISPER_MODEL");
     const char* speech = std::getenv("VELA_TEST_SPEECH");
@@ -563,6 +604,37 @@ TEST_CASE("whisper: transcribes real speech (needs VELA_TEST_WHISPER_MODEL and V
     // Cancellation from the progress callback.
     auto c = ai::transcribeFile(speech, opt, [](double f) { return f < 0.12; });
     CHECK(c.cancelled);
+}
+
+TEST_CASE("whisper: translate to English (needs VELA_TEST_WHISPER_MODEL and VELA_TEST_SPEECH)", "[ai][whisper]") {
+    const char* model = std::getenv("VELA_TEST_WHISPER_MODEL");
+    const char* speech = std::getenv("VELA_TEST_SPEECH");
+    if (!ai::whisperAvailable()) SKIP("built without whisper.cpp");
+    if (!model || !speech || !fs::exists(model) || !fs::exists(speech))
+        SKIP("set VELA_TEST_WHISPER_MODEL (ggml model) and VELA_TEST_SPEECH (speech wav) to run; nothing is downloaded");
+    ai::TranscribeOptions opt;
+    opt.modelPath = model;
+    opt.language = "auto";  // detect the spoken language, write English
+    opt.translate = true;
+    auto r = ai::transcribeFile(speech, opt);
+    INFO(r.error);
+    REQUIRE(r.ok);
+    CHECK(r.transcript.translated);
+    CHECK(r.transcript.language == "en");
+    CHECK_FALSE(r.transcript.spokenLanguage.empty());
+    REQUIRE_FALSE(r.transcript.segments.empty());
+    std::string all;
+    for (const auto& seg : r.transcript.segments) all += seg.text + " ";
+    for (auto& ch : all) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+    INFO(all);
+    // whisper.cpp's samples/jfk.wav is English speech: the English text keeps its words.
+    if (fs::path(speech).filename() == "jfk.wav") {
+        CHECK(r.transcript.spokenLanguage == "en");
+        CHECK(all.find("country") != std::string::npos);
+    }
+    // Translated captions are frame-aligned cues like any others.
+    auto cues = ai::transcriptToCues(r.transcript, FrameRate(30, 1));
+    CHECK_FALSE(cues.empty());
 }
 
 // ---- commands ------------------------------------------------------------------------------

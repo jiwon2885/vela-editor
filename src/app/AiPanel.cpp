@@ -174,6 +174,12 @@ AiPanel::AiPanel(Document* doc, ModelManager* models, std::function<Ticks()> pla
         scope_->addItem(tr("Selected clips only"), 1);
         f->addRow(tr("Model"), model_);
         f->addRow(tr("Language"), language_);
+        translate_ = new QCheckBox(tr("Translate to English"));
+        translate_->setObjectName("aiTranslate");
+        translate_->setToolTip(tr("Captions are written in English whatever language is spoken (whisper's translate "
+                                  "task; the speech language is the one chosen above, or detected). Larger models "
+                                  "translate better."));
+        f->addRow(QString(), translate_);
         f->addRow(tr("Listen to"), scope_);
         auto* h = new QHBoxLayout;
         captionsBtn_ = new QPushButton(tr("Add Captions"));
@@ -599,7 +605,15 @@ bool AiPanel::createShort(std::optional<double> secs) {
     return true;
 }
 
-bool AiPanel::addCaptions(const QString& language) {
+ai::TranscribeOptions AiPanel::captionOptions(const QString& language) const {
+    ai::TranscribeOptions opt;
+    opt.modelPath = modelPath().toStdString();
+    opt.language = (language.isEmpty() ? language_->currentData().toString() : language).toStdString();
+    opt.translate = translate_->isChecked();
+    return opt;
+}
+
+bool AiPanel::addCaptions(const QString& language, std::optional<bool> translate) {
     QString why;
     if (!speechReady(&why)) {
         log(tr("Captions unavailable: %1").arg(why));
@@ -607,9 +621,8 @@ bool AiPanel::addCaptions(const QString& language) {
     }
     if (doc_->sequence().primary.empty()) return false;
     const SnapshotPtr snap = doc_->snapshot();
-    ai::TranscribeOptions opt;
-    opt.modelPath = modelPath().toStdString();
-    opt.language = (language.isEmpty() ? language_->currentData().toString() : language).toStdString();
+    ai::TranscribeOptions opt = captionOptions(language);
+    if (translate) opt.translate = *translate;
     std::set<ObjectId> only;
     const bool useSel = scope_->currentData().toInt() == 1;
     if (useSel) {
@@ -620,7 +633,9 @@ bool AiPanel::addCaptions(const QString& language) {
         }
     }
     ai::TranscribeResult res;
-    if (!runJob(tr("Recognising speech (model loaded for this job only)…"), [&](const ai::ProgressFn& p) {
+    if (!runJob(opt.translate ? tr("Recognising and translating speech (model loaded for this job only)…")
+                              : tr("Recognising speech (model loaded for this job only)…"),
+                [&](const ai::ProgressFn& p) {
             res = ai::transcribeSequence(snap->project, snap->sequence(), {0, 0}, opt, useSel ? &only : nullptr, p);
             return res.ok;
         })) {
@@ -634,15 +649,26 @@ bool AiPanel::addCaptions(const QString& language) {
     }
     int lane = 1;
     for (const auto& pc : layoutSequence(doc_->sequence())) lane = std::max(lane, pc.lane + 1);
-    EditResult r = doc_->edit(tr("Add Captions"), [&](Timeline& tl) { return vela::addCaptions(tl, cues, lane, defaultCaptionStyle()); });
+    // Tagged with the text's language ("Caption [en]: ...") so each language exports to its
+    // own SRT file.
+    const std::string tag = res.transcript.language == "auto" ? std::string() : res.transcript.language;
+    EditResult r = doc_->edit(opt.translate ? tr("Add Translated Captions") : tr("Add Captions"), [&](Timeline& tl) {
+        return vela::addCaptions(tl, cues, lane, defaultCaptionStyle(), nullptr, tag);
+    });
     if (!r) {
         log(tr("Adding captions failed: %1").arg(QString::fromStdString(r.error)));
         return false;
     }
-    log(tr("Added %1 captions (language %2, %3 s of processing). Edit or export them like any caption.")
-            .arg(cues.size())
-            .arg(QString::fromStdString(res.transcript.language))
-            .arg(res.seconds, 0, 'f', 1));
+    if (res.transcript.translated)
+        log(tr("Added %1 English captions translated from %2 (%3 s of processing). Edit or export them like any caption.")
+                .arg(cues.size())
+                .arg(QString::fromStdString(res.transcript.spokenLanguage))
+                .arg(res.seconds, 0, 'f', 1));
+    else
+        log(tr("Added %1 captions (language %2, %3 s of processing). Edit or export them like any caption.")
+                .arg(cues.size())
+                .arg(QString::fromStdString(res.transcript.language))
+                .arg(res.seconds, 0, 'f', 1));
     return true;
 }
 

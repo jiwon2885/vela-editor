@@ -46,6 +46,7 @@ const char* kindName(ClipKind k) {
         case ClipKind::Storyline: return "storyline";
         case ClipKind::Title: return "title";
         case ClipKind::Compound: return "compound";
+        case ClipKind::Multicam: return "multicam";
     }
     return "media";
 }
@@ -55,6 +56,7 @@ ClipKind kindFromName(const std::string& s) {
     if (s == "storyline") return ClipKind::Storyline;
     if (s == "title") return ClipKind::Title;
     if (s == "compound") return ClipKind::Compound;
+    if (s == "multicam") return ClipKind::Multicam;
     return ClipKind::Media;
 }
 
@@ -124,6 +126,7 @@ json clipJson(const Clip& c) {
     j["kind"] = kindName(c.kind);
     if (c.kind == ClipKind::Media) j["asset"] = c.assetId;
     if (c.isCompound()) j["compound"] = c.compoundId;
+    if (c.isMulticam()) j["multicam"] = {{"id", c.multicamId}, {"video", c.videoAngle}, {"audio", c.audioAngle}};
     j["name"] = c.name;
     if (c.lane != 0) {
         j["lane"] = c.lane;
@@ -164,8 +167,14 @@ json clipJson(const Clip& c) {
         }
     }
     if (c.transitionOut > 0) j["transition"] = {{"duration", c.transitionOut}, {"type", c.transitionType}};
-    if (c.isRetimed())
+    if (c.isRetimed()) {
         j["retime"] = {{"speed", rationalJson(c.speed)}, {"anchor", c.retimeAnchor}, {"mediaAnchor", c.mediaAnchor}};
+        if (!c.speedRamp.empty()) {  // format 4: [[begin, num, den], ...]
+            json r = json::array();
+            for (const auto& sg : c.speedRamp) r.push_back({sg.begin, sg.speed.num, sg.speed.den});
+            j["retime"]["ramp"] = std::move(r);
+        }
+    }
     if (!c.anchored.empty()) {
         json a = json::array();
         for (const auto& x : c.anchored) a.push_back(clipJson(x));
@@ -185,6 +194,12 @@ Clip clipFrom(const json& j) {
     c.kind = kindFromName(j.value("kind", "media"));
     c.assetId = j.value("asset", ObjectId(0));
     c.compoundId = j.value("compound", ObjectId(0));
+    if (j.contains("multicam")) {
+        const auto& m = j["multicam"];
+        c.multicamId = m.value("id", ObjectId(0));
+        c.videoAngle = m.value("video", ObjectId(0));
+        c.audioAngle = m.value("audio", ObjectId(0));
+    }
     c.name = j.value("name", "");
     c.lane = j.value("lane", 0);
     c.offset = j.value("offset", Ticks(0));
@@ -237,6 +252,15 @@ Clip clipFrom(const json& j) {
         c.speed = rationalFrom(j["retime"].at("speed"));
         c.retimeAnchor = j["retime"].value("anchor", Ticks(0));
         c.mediaAnchor = j["retime"].value("mediaAnchor", Ticks(0));
+        if (j["retime"].contains("ramp")) {
+            for (const auto& sg : j["retime"]["ramp"]) {
+                SpeedSegment seg{sg.at(0).get<Ticks>(), Rational(sg.at(1).get<int64_t>(), sg.at(2).get<int64_t>())};
+                if (seg.speed.den <= 0 || seg.speed.num < 0) throw std::runtime_error("invalid speed ramp");
+                c.speedRamp.push_back(seg);
+            }
+            std::stable_sort(c.speedRamp.begin(), c.speedRamp.end(),
+                             [](const SpeedSegment& a, const SpeedSegment& b) { return a.begin < b.begin; });
+        }
     }
     if (j.contains("anchored"))
         for (const auto& x : j["anchored"]) c.anchored.push_back(clipFrom(x));
@@ -263,7 +287,8 @@ json mediaInfoJson(const MediaInfo& m) {
             {"channels", m.channels},
             {"audioCodec", m.audioCodec},
             {"container", m.container},
-            {"fileSize", m.fileSize}};
+            {"fileSize", m.fileSize},
+            {"timecode", m.timecode}};
 }
 
 MediaInfo mediaInfoFrom(const json& j) {
@@ -286,6 +311,7 @@ MediaInfo mediaInfoFrom(const json& j) {
     m.audioCodec = j.value("audioCodec", "");
     m.container = j.value("container", "");
     m.fileSize = j.value("fileSize", int64_t(0));
+    m.timecode = j.value("timecode", "");
     return m;
 }
 
@@ -326,6 +352,52 @@ Sequence sequenceFrom(const json& js) {
     return s;
 }
 
+json multicamJson(const Multicam& m) {
+    json angles = json::array();
+    for (const auto& a : m.angles)
+        angles.push_back({{"id", a.id},
+                          {"name", a.name},
+                          {"asset", a.assetId},
+                          {"offset", a.offset},
+                          {"video", a.hasVideo},
+                          {"audio", a.hasAudio}});
+    return {{"id", m.id},
+            {"name", m.name},
+            {"width", m.format.width},
+            {"height", m.format.height},
+            {"frameRate", rationalJson(m.format.frameRate)},
+            {"duration", m.duration},
+            {"angles", std::move(angles)}};
+}
+
+Multicam multicamFrom(const json& j) {
+    Multicam m;
+    m.id = j.at("id").get<ObjectId>();
+    m.name = j.value("name", "Multicam");
+    m.format.width = j.value("width", 1920);
+    m.format.height = j.value("height", 1080);
+    if (j.contains("frameRate")) m.format.frameRate = FrameRate(rationalFrom(j["frameRate"]));
+    if (!m.format.frameRate.valid()) throw std::runtime_error("invalid multicam frame rate");
+    m.duration = j.value("duration", Ticks(0));
+    for (const auto& ja : j.at("angles")) {
+        MulticamAngle a;
+        a.id = ja.at("id").get<ObjectId>();
+        a.name = ja.value("name", "");
+        a.assetId = ja.value("asset", ObjectId(0));
+        a.offset = ja.value("offset", Ticks(0));
+        a.hasVideo = ja.value("video", true);
+        a.hasAudio = ja.value("audio", true);
+        m.angles.push_back(std::move(a));
+    }
+    return m;
+}
+
+bool usesRamps(const std::vector<Clip>& v) {
+    for (const auto& c : v)
+        if (!c.speedRamp.empty() || usesRamps(c.anchored) || usesRamps(c.spine)) return true;
+    return false;
+}
+
 }  // namespace
 
 std::string projectToJson(const Project& p, const fs::path& projectFile) {
@@ -333,7 +405,12 @@ std::string projectToJson(const Project& p, const fs::path& projectFile) {
     j["format"] = kFormatTag;
     // Version 3 only when needed (compound clips), so other projects stay readable by builds
     // that know version 2.
-    j["version"] = p.compounds.empty() ? 2 : Project::kFormatVersion;
+    bool ramps = false;
+    for (const auto& s : p.sequences) ramps = ramps || usesRamps(s.primary);
+    for (const auto& [id, def] : p.compounds) ramps = ramps || usesRamps(def.primary);
+    // Version 4 only with multicam clips or speed ramps (older builds would play them wrong),
+    // 3 only with compound clips, otherwise 2.
+    j["version"] = !p.multicams.empty() || ramps ? Project::kFormatVersion : !p.compounds.empty() ? 3 : 2;
     j["name"] = p.name;
     j["nextId"] = p.nextId;
     json assets = json::array();
@@ -377,6 +454,11 @@ std::string projectToJson(const Project& p, const fs::path& projectFile) {
         json comps = json::array();
         for (const auto& [id, def] : p.compounds) comps.push_back(sequenceJson(def));
         j["compounds"] = std::move(comps);
+    }
+    if (!p.multicams.empty()) {
+        json mcs = json::array();
+        for (const auto& [id, m] : p.multicams) mcs.push_back(multicamJson(m));
+        j["multicams"] = std::move(mcs);
     }
     return j.dump(1, '\t');
 }
@@ -436,6 +518,12 @@ IOResult projectFromJson(const std::string& text, Project& out, const fs::path& 
                 const ObjectId id = def.id;
                 p.compounds[id] = std::move(def);
             }
+        if (j.contains("multicams"))  // version 4
+            for (const auto& jm : j["multicams"]) {
+                Multicam m = multicamFrom(jm);
+                const ObjectId id = m.id;
+                p.multicams[id] = std::move(m);
+            }
         // A compound may never contain itself (Vela refuses such edits; renderers would
         // stop at the nesting limit, but the file is inconsistent).
         for (const auto& [id, def] : p.compounds)
@@ -454,6 +542,10 @@ IOResult projectFromJson(const std::string& text, Project& out, const fs::path& 
         };
         for (const auto& s : p.sequences) bumpSeq(s);
         for (const auto& [id, def] : p.compounds) bumpSeq(def);
+        for (const auto& [id, m] : p.multicams) {
+            p.nextId = std::max(p.nextId, id + 1);
+            for (const auto& a : m.angles) p.nextId = std::max(p.nextId, a.id + 1);
+        }
         out = std::move(p);
         return {};
     } catch (const std::exception& e) {

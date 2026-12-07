@@ -31,6 +31,12 @@ inline QColor marker() { return {86, 160, 230}; }
 inline QColor accent() { return {74, 140, 230}; }
 inline QColor clipTitle() { return {118, 78, 168}; }
 inline QColor clipCompound() { return {40, 122, 132}; }
+inline QColor clipMulticam() { return {74, 88, 150}; }
+// Angle Viewer frames: active video and audio angle, video only, audio only (like FCP's
+// yellow / blue / green convention).
+inline QColor angleBoth() { return {245, 197, 24}; }
+inline QColor angleVideo() { return {61, 139, 253}; }
+inline QColor angleAudio() { return {62, 207, 110}; }
 inline QColor transitionBand() { return {236, 236, 242, 70}; }
 inline QColor transitionLine() { return {236, 236, 242, 200}; }
 inline QColor speedBadgeSlow() { return {230, 150, 60}; }

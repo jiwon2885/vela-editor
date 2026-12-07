@@ -46,14 +46,19 @@ struct Segment {
     std::vector<Word> words;
 };
 struct Transcript {
-    std::string language;  // detected or requested code ("en", "ko", ...)
+    std::string language;        // language of the text: "en" when translated, else the spoken one
+    std::string spokenLanguage;  // detected or requested language of the speech ("en", "ko", ...)
+    bool translated = false;     // whisper's translate task produced English text
     std::vector<Segment> segments;
 };
 
 struct TranscribeOptions {
     std::string modelPath;
-    std::string language = "auto";  // whisper language code or "auto"
-    bool translate = false;          // translate to English
+    std::string language = "auto";  // whisper language code of the speech, or "auto"
+    // Whisper's built-in translate task: the speech (any supported language, detected or
+    // given by `language`) is transcribed directly as English text. Timestamps stay those of
+    // the speech. Quality depends on the model (tiny/base translate poorly; small is better).
+    bool translate = false;
     int threads = 0;                 // 0 = hardware threads (max 8)
     bool useGpu = true;              // Metal on macOS when compiled in; ignored otherwise
     bool wordTimestamps = true;
@@ -66,6 +71,10 @@ struct TranscribeResult {
     Transcript transcript;
     double seconds = 0;  // wall-clock time spent
 };
+
+// Language code of the text a transcription with `opt` produces: "en" when translating,
+// otherwise the requested language, or `detected` when the request is "auto".
+std::string outputLanguage(const TranscribeOptions& opt, const std::string& detected);
 
 // True when the library was built with whisper.cpp.
 bool whisperAvailable();

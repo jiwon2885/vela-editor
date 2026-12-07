@@ -1,6 +1,35 @@
 # CHANGELOG
 
 ## [Unreleased]
+### Added — Multicam, speed ramps, translated captions
+- Multicam clips (T2-MULTICAM): Clip > New Multicam Clip… builds a multicam definition from the clips selected
+  in the browser (one angle per clip, up to 16) synchronised by **audio** (decoded at 4 kHz mono, mean-removed,
+  normalised cross-correlation from one zero-padded FFT, best lag within ±60 s over the first 3 min),
+  **start timecode** (new `MediaInfo::timecode`, read from the file; SMPTE NDF/DF parser `parseTimecode`) or
+  **clip start**, and inserts a multicam clip at the playhead. Keys 1–9 cut and switch to an angle at the
+  playhead, Alt+1–9 switch the whole clip; View > Angle Viewer (Ctrl+Shift+7) shows every angle at low
+  resolution on a worker thread (click = cut, Alt-click = switch, 1–9, mode: video and audio / video only /
+  audio only). Inspector Multicam section (video and audio angle). Renderer: the active video angle at
+  multicam time minus its sync offset; mixer: the audio angle's sound. FCPXML: `<media><multicam><mc-angle>`
+  resources and `<mc-clip>` with `<mc-source srcEnable>` exported and imported (was: gaps with a warning).
+  API: `Multicam`, `MulticamAngle`, `Project::multicams`, `buildMulticam`, `Timeline::createMulticam /
+  switchAngle / cutAndSwitchAngle`, `vela/media/Sync.h` (`estimateLag`, `syncByAudio`, `syncByTimecode`).
+- Speed ramps (T2-RAMPS): `Clip::speedRamp` (constant-speed segments, 0 % = hold); media time is the integral
+  of the speed (exact integer arithmetic). Clip > Retime > Blade Speed (Shift+B), Speed Ramp to 0 % / 50 % /
+  200 %; Inspector Speed section Constant/Ramp mode with one speed per segment and Add Segment at Playhead.
+  Changing a segment's speed keeps its media and ripples like Retime. Renderer, mixer (per-sample media
+  position, holds silent), scene detection and the project format follow the ramp.
+- Translated captions (T3-TRANSLATE): "Translate to English" in the AI panel and AI > Add English Captions
+  (Translate Speech) use whisper's translate task; captions are tagged with their language
+  (`Caption [en]: …`) and File > Export Captions (SRT) asks which language to export when there are several.
+### Changed
+- Project format version 4 (written only when a project has multicam clips or speed ramps; others stay 2/3).
+- `TestPattern` can generate delayed noise audio (`audioNoiseSeed`, `audioDelaySamples`) and a start timecode
+  (`timecode`, `.mov`); `WriterParams::timecode`.
+- `Transcript` reports `spokenLanguage` and `translated`; `language` is the language of the text.
+### Fixed
+- B-029: a reversed clip showed the frame after its media range on its first frame. It now shows the range's
+  last frame first and its first frame last (`Clip::displayTime`).
 ### Added — Phase 2 curves, stabilization, title animation, plug-ins
 - Color Curves effect (`curves`): master + red/green/blue monotone cubic (Fritsch–Carlson / PCHIP) curves in
   `Effect::data` (compact JSON), applied through 256-entry tables, `mix` parameter. Inspector curve editor

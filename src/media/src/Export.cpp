@@ -270,6 +270,7 @@ bool MediaWriter::open(const std::string& path, const WriterParams& p, std::stri
         // so +rotation here round-trips to a clockwise display rotation of p.rotation.
         if (sd) av_display_rotation_set(reinterpret_cast<int32_t*>(sd->data), double(p.rotation));
     }
+    if (!p.timecode.empty()) av_dict_set(&vst_->metadata, "timecode", p.timecode.c_str(), 0);
 
     if (p.audioCodec != AudioCodec::None) {
         const char* aname = p.audioCodec == AudioCodec::AAC ? "aac" : "pcm_s16le";

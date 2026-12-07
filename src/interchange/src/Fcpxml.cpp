@@ -176,6 +176,51 @@ private:
         return rid;
     }
 
+    static std::string angleKey(ObjectId angleId) { return "vela-angle-" + std::to_string(angleId); }
+
+    // A multicam definition as <media><multicam><mc-angle>..., written once. Each angle is
+    // a storyline in multicam time: a gap up to its sync offset, then its asset-clip.
+    std::string multicamMediaId(ObjectId multicamId) {
+        if (auto it = mcMedia_.find(multicamId); it != mcMedia_.end()) return it->second;
+        const Multicam* def = proj_.findMulticam(multicamId);
+        // Asset resources first (they are referenced inside).
+        if (def)
+            for (const auto& a : def->angles) assetId(a.assetId);
+        std::string rid = "r" + std::to_string(nextId_++);
+        mcMedia_[multicamId] = rid;
+        auto m = resources_.append_child("media");
+        m.append_attribute("id") = rid.c_str();
+        m.append_attribute("name") = def ? def->name.c_str() : "missing";
+        const VideoFormat f = def ? def->format : seq_.format;
+        auto mc = m.append_child("multicam");
+        mc.append_attribute("format") = formatId(f.width, f.height, f.frameRate).c_str();
+        mc.append_attribute("tcStart") = "0s";
+        mc.append_attribute("tcFormat") = "NDF";
+        if (!def) return rid;
+        for (const auto& a : def->angles) {
+            const Asset* as = proj_.findAsset(a.assetId);
+            auto ang = mc.append_child("mc-angle");
+            ang.append_attribute("name") = a.name.c_str();
+            ang.append_attribute("angleID") = angleKey(a.id).c_str();
+            if (a.offset > 0) {
+                auto gap = ang.append_child("gap");
+                gap.append_attribute("name") = "Gap";
+                gap.append_attribute("offset") = "0s";
+                gap.append_attribute("start") = "0s";
+                gap.append_attribute("duration") = fcpTime(a.offset).c_str();
+            }
+            auto clip = ang.append_child("asset-clip");
+            clip.append_attribute("ref") = assetId(a.assetId).c_str();
+            clip.append_attribute("name") = (as ? as->name : a.name).c_str();
+            clip.append_attribute("offset") = fcpTime(a.offset).c_str();
+            clip.append_attribute("start") = "0s";
+            clip.append_attribute("duration") = fcpTime(as && !as->info.isStill ? as->info.duration : def->duration - a.offset).c_str();
+        }
+        warnOnce("Multicam clips are written as <mc-clip> with a <multicam> resource (one asset per angle); "
+                 "compatibility with Final Cut Pro is unverified.");
+        return rid;
+    }
+
     std::string titleEffect() {
         if (!titleEffect_.empty()) return titleEffect_;
         titleEffect_ = "r" + std::to_string(nextId_++);
@@ -249,6 +294,11 @@ private:
             n = parent.append_child("ref-clip");
             n.append_attribute("ref") = ref.c_str();
             n.append_attribute("name") = c.name.c_str();
+        } else if (c.isMulticam()) {
+            const std::string ref = multicamMediaId(c.multicamId);
+            n = parent.append_child("mc-clip");
+            n.append_attribute("ref") = ref.c_str();
+            n.append_attribute("name") = c.name.c_str();
         } else {
             n = parent.append_child("asset-clip");
             n.append_attribute("ref") = assetId(c.assetId).c_str();
@@ -261,16 +311,31 @@ private:
         // children's offsets move by the same amount so their positions are unchanged.
         Ticks childShift = 0;
         if (c.isRetimed()) {
-            if (c.speed.num != c.speed.den) warnOnce("Speed changes are not exported (clips are written at 100 %).");
+            if (c.speed.num != c.speed.den || !c.speedRamp.empty())
+                warnOnce("Speed changes and speed ramps are not exported (clips are written at 100 %).");
             Ticks mediaStart = c.speed.num < 0 ? c.mediaSpan().start : c.mediaTime(c.start);
             childShift = mediaStart - start;
             start = mediaStart;
         }
         n.append_attribute("start") = fcpTime(start).c_str();
         n.append_attribute("duration") = fcpTime(dur).c_str();
+        if (c.isMulticam()) {
+            // Active angles: one mc-source for both, or one per component.
+            auto src = [&](ObjectId angle, const char* en) {
+                auto ms = n.append_child("mc-source");
+                ms.append_attribute("angleID") = angleKey(angle).c_str();
+                ms.append_attribute("srcEnable") = en;
+            };
+            if (c.videoAngle && c.videoAngle == c.audioAngle) {
+                src(c.videoAngle, "all");
+            } else {
+                if (c.videoAngle) src(c.videoAngle, "video");
+                if (c.audioAngle) src(c.audioAngle, "audio");
+            }
+        }
         const auto& s = c.settings;
         if (!s.enabled) n.append_attribute("enabled") = "0";
-        if (c.kind == ClipKind::Media || c.isCompound()) {
+        if (c.kind == ClipKind::Media || c.isCompound() || c.isMulticam()) {
             if (!s.videoEnabled && s.audioEnabled) n.append_attribute("srcEnable") = "audio";
             if (s.videoEnabled && !s.audioEnabled) n.append_attribute("srcEnable") = "video";
         }
@@ -354,6 +419,7 @@ private:
     std::map<std::string, std::string> formats_;
     std::map<ObjectId, std::string> assets_;
     std::map<ObjectId, std::string> media_;  // compound definition -> <media> id
+    std::map<ObjectId, std::string> mcMedia_;  // multicam definition -> <media> id
     std::vector<PrimaryNode> primaryNodes_;
     std::set<std::string> warned_;
     int nextId_ = 1;
@@ -380,7 +446,8 @@ public:
             else if (name == "asset") readAsset(n);
             else if (name == "effect") effects_[n.attribute("id").as_string()] = n.attribute("name").as_string();
             else if (name == "media" && n.child("sequence")) mediaNodes_[n.attribute("id").as_string()] = n;  // compound clips
-            else if (name == "media") warn("Multicam clips (<media><multicam>) are not supported");
+            else if (name == "media" && n.child("multicam")) multicamNodes_[n.attribute("id").as_string()] = n;
+            else if (name == "media") warn("A <media> resource without <sequence> or <multicam> was skipped");
             else warn("Resource <" + name + "> is not supported");
         }
         pugi::xml_node project = root.find_node([](pugi::xml_node n) { return std::string(n.name()) == "project"; });
@@ -611,9 +678,38 @@ private:
                 if (en == "video") c.settings.audioEnabled = false;
             }
         } else if (name == "mc-clip") {
-            warn("Multicam clips are not supported yet; imported as gaps to keep timing");
-            c.kind = ClipKind::Gap;
-            c.name = "Gap";
+            const std::string ref = n.attribute("ref").as_string();
+            const ObjectId mid = multicamFor(ref);
+            if (!mid) {
+                warn("Multicam clip '" + c.name + "' refers to an unknown or unreadable <multicam>; imported as a gap");
+                c.kind = ClipKind::Gap;
+                c.name = "Gap";
+            } else {
+                const Multicam& def = proj_.multicams[mid];
+                c.kind = ClipKind::Multicam;
+                c.multicamId = mid;
+                if (c.name.empty()) c.name = def.name;
+                childShift = mcShift_[ref];  // mc-clip local time is multicam time from tcStart
+                c.start -= childShift;
+                bool any = false;
+                for (auto ms : n.children("mc-source")) {
+                    auto it = angleIds_.find(ref + "\n" + ms.attribute("angleID").as_string());
+                    if (it == angleIds_.end()) continue;
+                    const std::string en = ms.attribute("srcEnable").as_string("all");
+                    if (en == "all" || en == "video") c.videoAngle = it->second;
+                    if (en == "all" || en == "audio") c.audioAngle = it->second;
+                    any = true;
+                }
+                if (!any && !def.angles.empty()) {
+                    Timeline tmp(*seq_, proj_.nextId);
+                    const Clip d = tmp.makeMulticamClip(def);
+                    c.videoAngle = d.videoAngle;
+                    c.audioAngle = d.audioAngle;
+                }
+                std::string en = n.attribute("srcEnable").as_string("all");
+                if (en == "audio") c.settings.videoEnabled = false;
+                if (en == "video") c.settings.audioEnabled = false;
+            }
         } else if (name == "marker" || name == "chapter-marker" || name == "keyword" || name == "rating" ||
                    name == "note" || name == "metadata" || name.rfind("adjust-", 0) == 0 || name.rfind("filter-", 0) == 0 ||
                    name == "conform-rate" || name == "timeMap" || name == "text" || name == "text-style-def" ||
@@ -671,6 +767,72 @@ private:
         mediaTcStart_[ref] = tc;
         proj_.compounds[id] = std::move(def);
         compoundIds_[ref] = id;
+        return id;
+    }
+
+    // Builds (once) the multicam definition of a <media><multicam> resource. Each angle uses
+    // its first media element; its sync offset is that element's offset minus its start
+    // (multicam time of the asset's local 0).
+    ObjectId multicamFor(const std::string& ref) {
+        if (auto it = multicamIds_.find(ref); it != multicamIds_.end()) return it->second;
+        auto mn = multicamNodes_.find(ref);
+        if (mn == multicamNodes_.end()) return 0;
+        auto mc = mn->second.child("multicam");
+        Multicam def;
+        def.id = proj_.allocateId();
+        def.name = mn->second.attribute("name").as_string("Multicam");
+        def.format = seq_ ? seq_->format : VideoFormat{};
+        if (auto it = formats_.find(mc.attribute("format").as_string()); it != formats_.end()) def.format = it->second;
+        Ticks tc = 0;
+        parseFcpTime(mc.attribute("tcStart").as_string("0s"), tc);
+        std::vector<std::string> keys;
+        for (auto ang : mc.children("mc-angle")) {
+            pugi::xml_node media;
+            int count = 0;
+            for (auto k : ang.children()) {
+                const std::string kn = k.name();
+                if ((kn == "asset-clip" || kn == "video" || kn == "audio" || kn == "clip") && k.attribute("lane").as_int(0) == 0) {
+                    if (!media) media = kn == "clip" ? k.find_child([](pugi::xml_node x) {
+                        const std::string xn = x.name();
+                        return xn == "video" || xn == "asset-clip" || xn == "audio";
+                    }) : k;
+                    ++count;
+                }
+            }
+            if (count > 1) warn("Multicam angles with several clips are imported from their first clip only");
+            const std::string refId = media ? media.attribute("ref").as_string() : "";
+            auto as = assets_.find(refId);
+            if (!media || as == assets_.end()) {
+                warn("A multicam angle without readable media was skipped");
+                continue;
+            }
+            // For a <clip> wrapper the inner element's offset is in the clip's local time;
+            // the common case (asset-clip directly in the angle) maps exactly.
+            const Ticks off = time(media.parent().name() == std::string("clip") ? media.parent() : media, "offset") - tc;
+            const Ticks st = time(media, "start") - assetStart_[refId];
+            MulticamAngle a;
+            a.id = proj_.allocateId();
+            a.name = ang.attribute("name").as_string(proj_.assets[as->second].name.c_str());
+            a.assetId = as->second;
+            a.offset = off - st;
+            const Asset& asset = proj_.assets[as->second];
+            a.hasVideo = asset.info.hasVideo;
+            a.hasAudio = asset.info.hasAudio;
+            angleIds_[ref + "\n" + ang.attribute("angleID").as_string()] = a.id;
+            def.angles.push_back(std::move(a));
+        }
+        if (def.angles.empty()) return 0;
+        Ticks lo = INT64_MAX;
+        for (const auto& a : def.angles) lo = std::min(lo, a.offset);
+        for (auto& a : def.angles) {
+            a.offset -= lo;  // multicam time 0 = the earliest angle start
+            const Asset& asset = proj_.assets[a.assetId];
+            def.duration = std::max(def.duration, a.offset + (asset.info.isStill ? 0 : asset.info.duration));
+        }
+        mcShift_[ref] = tc + lo;
+        const ObjectId id = def.id;
+        proj_.multicams[id] = std::move(def);
+        multicamIds_[ref] = id;
         return id;
     }
 
@@ -744,6 +906,10 @@ private:
     std::map<std::string, pugi::xml_node> mediaNodes_;  // <media> with a <sequence> (compound clips)
     std::map<std::string, ObjectId> compoundIds_;
     std::map<std::string, Ticks> mediaTcStart_;
+    std::map<std::string, pugi::xml_node> multicamNodes_;  // <media> with a <multicam>
+    std::map<std::string, ObjectId> multicamIds_;
+    std::map<std::string, Ticks> mcShift_;          // mc-clip local time -> Vela multicam time
+    std::map<std::string, ObjectId> angleIds_;      // "<media id>\n<angleID>" -> angle id
     std::set<std::string> inProgress_;
     std::vector<std::tuple<ObjectId, Ticks, std::string>> markers_;
     std::set<std::string> warned_;
