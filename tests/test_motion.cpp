@@ -98,13 +98,13 @@ TEST_CASE("Motion: the global switch combines the preference, automation and the
     // GUI tests run on the offscreen platform: automation, so everything is instant.
     if (QGuiApplication::platformName() == QLatin1String("offscreen")) CHECK_FALSE(motion::enabled());
     motion::setAutomationOverride(true);
-    CHECK(motion::enabled() == !motion::systemReducesMotion());
+    CHECK(motion::enabled());  // the test override wins over automation and Reduce Motion
     motion::setUserEnabled(false);
     CHECK_FALSE(motion::enabled());  // the preference always wins
     motion::setUserEnabled(true);
     // --smoke-test / --bench-* mark the app non-interactive: off unless overridden.
     qApp->setProperty("vela.nonInteractive", true);
-    CHECK(motion::enabled() == !motion::systemReducesMotion());
+    CHECK(motion::enabled());
     motion::setAutomationOverride(false);
     CHECK_FALSE(motion::enabled());
     qApp->setProperty("vela.nonInteractive", QVariant());
