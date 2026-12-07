@@ -1,6 +1,10 @@
 # CHANGELOG
 
-## [Unreleased]
+## [0.1.0] — 2026-12-07
+First complete build for personal use: Development Complete + macOS Build Complete (FINAL_REPORT.md).
+245 tests green three consecutive times locally and on CI run 47761217133 (Windows x64, macOS arm64).
+Deferred: AI background removal. Not yet run on a real Mac.
+
 ### Added — Multicam, speed ramps, translated captions
 - Multicam clips (T2-MULTICAM): Clip > New Multicam Clip… builds a multicam definition from the clips selected
   in the browser (one angle per clip, up to 16) synchronised by **audio** (decoded at 4 kHz mono, mean-removed,

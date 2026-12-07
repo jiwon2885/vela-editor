@@ -4,8 +4,9 @@ A cross-platform professional video editor with a magnetic-timeline workflow, bu
 Qt 6 and FFmpeg (LGPL). It is developed on Windows, and its primary release target is macOS on
 Apple Silicon.
 
-> Status: **Phase 0 (technology validation)**. See `PROGRESS.md` and `TASKS.md` for what is
-> implemented and what is verified.
+> Status: **Development Complete, macOS Build Complete** (Phases 0–3; CI green on Windows x64 and
+> macOS arm64). Not yet run on a real Mac. See `FINAL_REPORT.md` (verification report, Korean),
+> `docs/USER_MANUAL.md` (user manual, Korean), and `TASKS.md` for per-feature evidence.
 
 Vela is an independent project. It is inspired by public descriptions of Final Cut Pro's editing
 workflow and contains no Apple code or design assets. "Final Cut Pro" is a trademark of Apple Inc.

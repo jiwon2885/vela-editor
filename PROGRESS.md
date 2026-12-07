@@ -1,26 +1,17 @@
 # PROGRESS.md — Session log and recovery point
 
 ## Current state (update at the end of every session)
-- **Phase:** 0 + 1 + 2 core + 3 (AI) implemented. Remaining: Phase 2 audio effects/meters (agent working),
-  UI polish (icons), proxies, render queue, multicam, shortcut editor; then performance phase
-  (§19), re-verification (§20), release packaging (§21).
-- **Last good build:** commit f047873, CI run 47704888594, green on Windows x64 and macOS arm64: 144 tests
-  (141 pass + 3 opt-in skips), GUI E2E, CLI E2E, packaged .app/.dmg. Real whisper transcription in CI
-  (Windows gated step; macOS CLI printed the correct JFK transcript).
-- **Local Windows:** full build OK; 144 tests pass; NVENC export 60 fps at 1080p; GUI runs on the real desktop
-  (window screenshot reviewed 2026-12-07).
-- **Open bugs:** none of the reviewed ones (B-029 fixed 2026-12-07). See BUGS.md.
-- **Multicam, speed ramps, translated captions (T2-MULTICAM, T2-RAMPS, T3-TRANSLATE) and B-029:** implemented,
-  Testing (local Windows: MSVC /W4 clean, ctest 245/245 incl. 4 opt-in skips; the env-gated whisper translate
-  test passed locally with ggml-tiny.bin + jfk.wav; `dev.ps1 smoke` OK). CI pending, not committed yet.
-- **Curves, stabilization, title animation, plug-ins (T2-CURVES, T2-STAB, T2-TEXTANIM, T2-PLUGINS):**
-  implemented, Testing (local Windows: MSVC /W4 clean, ctest 219/219 incl. 3 opt-in skips, smoke OK; CI
-  pending, not committed yet). Plug-in ABI documented in docs/plugins.md.
-- **Proxies, render queue, preferences (T2-PROXY, T2-PREFS):** implemented, Testing (local 197/197 incl. 3
-  opt-in skips, smoke OK; CI pending, not committed yet).
-- **Next steps:** integrate the audio agent's work → icon/UI polish (src/app/Icons.cpp is ready, not yet in CMake)
-  → proxies / render queue → performance profiling and GPU compositing. Compound clips, blend modes and
-  shape masks are implemented (T2-COMPOUND, Testing: local 186/186, CI pending).
+- **Status:** Development Complete + macOS Build Complete (FINAL_REPORT.md). Phases 0–3 implemented and
+  tested; performance phase, post-optimization re-verification and packaging done. Not Runtime Verified
+  (no real Mac). Signing/notarization not applicable (personal use).
+- **Last good build:** commit 0bfd4f5, CI run 47761217133, green on Windows x64 and macOS arm64: 245 tests
+  (241 pass + 4 opt-in skips), GUI E2E, CLI export verification, packaged .app/.dmg + packaged-app smoke,
+  real whisper transcription + translation (Windows gated step; macOS CLI transcript).
+- **Final verification loop:** local Windows full suite 245/245 three consecutive times on 0bfd4f5.
+- **Open bugs:** none (B-001…B-030 fixed). See BUGS.md.
+- **Deferred:** T3-BGREMOVE (background removal; needs an ML runtime + segmentation model).
+- **Next steps (user side):** real-Mac checklist (FINAL_REPORT.md §7 / BUILD.md §5). Optional follow-ups:
+  background removal, pitch-corrected retime audio, smooth speed-ramp transitions, Angle Editor, GPU compositing.
 - **Commands:** `./scripts/dev.ps1 build`; tests: set PATH to Qt bin + CMake bin, `QT_QPA_PLATFORM=offscreen`,
   `ctest --test-dir E:\dev\vela-build\windows-release -j 3`.
 ## Environment facts (verified 2026-12-07)
