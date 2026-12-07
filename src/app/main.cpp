@@ -15,6 +15,7 @@
 #include <QCommandLineParser>
 #include <QFile>
 #include <QFileInfo>
+#include <QIcon>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -254,8 +255,9 @@ void benchEdits(vela::MainWindow& w, const QString& project, int runs, const QSt
 int main(int argc, char** argv) {
     const double atMain = vela::bench::secondsSinceProcessStart();
     QApplication app(argc, argv);
-    QApplication::setApplicationName("Vela");
-    QApplication::setOrganizationName("Vela");
+    QApplication::setWindowIcon(QIcon(QStringLiteral(":/chan-256.png")));
+    QApplication::setApplicationName("Chan");
+    QApplication::setOrganizationName("Chan");
     QApplication::setApplicationVersion(VELA_VERSION);
     vela::initMediaLibrary();
     vela::installTitleRasterizer();

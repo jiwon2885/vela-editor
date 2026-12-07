@@ -42,12 +42,22 @@ if(APPLE)
     target_link_libraries(vela_ui PRIVATE "-framework AppKit" "-framework Foundation")
 endif()
 
-qt_add_executable(Vela WIN32 MACOSX_BUNDLE main.cpp)
+# The product is called "Chan" (the code keeps the Vela name internally).
+set(CHAN_ICON_DIR "${CMAKE_SOURCE_DIR}/packaging/icons")
+if(APPLE)
+    set(CHAN_ICON_SRC "${CHAN_ICON_DIR}/Chan.icns")
+    set_source_files_properties(${CHAN_ICON_SRC} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
+elseif(WIN32)
+    set(CHAN_ICON_SRC "${CHAN_ICON_DIR}/chan.rc")  # executable icon (Explorer, taskbar)
+endif()
+qt_add_executable(Vela WIN32 MACOSX_BUNDLE main.cpp ${CHAN_ICON_SRC})
 target_link_libraries(Vela PRIVATE vela_ui)
+qt_add_resources(Vela "appicon" PREFIX "/" BASE "${CHAN_ICON_DIR}" FILES "${CHAN_ICON_DIR}/chan-256.png")
 
 set_target_properties(Vela PROPERTIES
-    MACOSX_BUNDLE_GUI_IDENTIFIER "app.vela.editor"
-    MACOSX_BUNDLE_BUNDLE_NAME "Vela"
+    OUTPUT_NAME "Chan"
+    MACOSX_BUNDLE_GUI_IDENTIFIER "app.chan.editor"
+    MACOSX_BUNDLE_BUNDLE_NAME "Chan"
     MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
     MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_SOURCE_DIR}/packaging/macos/Info.plist.in"

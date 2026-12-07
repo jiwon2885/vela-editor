@@ -76,8 +76,8 @@ function Invoke-Build {
     if ($LASTEXITCODE) { throw 'build failed' }
     # Make the app runnable from the build tree: Qt and FFmpeg DLLs next to the exe.
     $bin = Join-Path $binDir 'bin'
-    if (Test-Path "$bin\Vela.exe") {
-        & "$QtDir\bin\windeployqt.exe" --no-translations --no-compiler-runtime --no-opengl-sw "$bin\Vela.exe" | Out-Null
+    if (Test-Path "$bin\Chan.exe") {
+        & "$QtDir\bin\windeployqt.exe" --no-translations --no-compiler-runtime --no-opengl-sw "$bin\Chan.exe" | Out-Null
         # Headless tools/tests (CLI titles, offscreen GUI tests) need the offscreen platform.
         Copy-Item "$QtDir\plugins\platforms\qoffscreen.dll" "$bin\platforms\" -Force
     }
@@ -92,10 +92,10 @@ switch ($Command) {
         ctest --test-dir $binDir --output-on-failure --timeout 600
         if ($LASTEXITCODE) { throw 'tests failed' }
     }
-    'run' { Invoke-Build; & "$binDir\bin\Vela.exe" }
+    'run' { Invoke-Build; & "$binDir\bin\Chan.exe" }
     'smoke' {
         Invoke-Build
-        $p = Start-Process "$binDir\bin\Vela.exe" -ArgumentList '--smoke-test', '3000' -PassThru -Wait
+        $p = Start-Process "$binDir\bin\Chan.exe" -ArgumentList '--smoke-test', '3000' -PassThru -Wait
         if ($p.ExitCode -ne 0) { throw "smoke test exited with $($p.ExitCode)" }
         Write-Host 'smoke test passed'
     }

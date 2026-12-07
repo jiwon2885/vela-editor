@@ -9,7 +9,7 @@ Windows x64와 macOS Apple Silicon(arm64)용으로 빌드합니다. 소유자 �
 | 단계 | 판정 | 근거 |
 |---|---|---|
 | Development Complete | **달성** | 필수 기능 구현 완료. Windows 로컬 전체 테스트 245개(4개는 환경 변수가 있어야 도는 선택 테스트)가 **3회 연속** 통과, CI Windows 통과 |
-| macOS Build Complete | **달성** | GitHub Actions `macos-15`(Apple M1 VM)에서 arm64 빌드, 전체 테스트, `Vela.app`, `.dmg` 생성 및 패키지 앱 실행(smoke) 통과 — CI run 47761217133 (커밋 0bfd4f5) |
+| macOS Build Complete | **달성** | GitHub Actions `macos-15`(Apple M1 VM)에서 arm64 빌드, 전체 테스트, `Chan.app`, `.dmg` 생성 및 패키지 앱 실행(smoke) 통과 — CI run 47761217133 (커밋 0bfd4f5) |
 | macOS Runtime Verified | **미달성** | 실제 Mac 하드웨어가 없습니다. CI VM은 GPU·디스플레이·실제 오디오 장치가 없어 실사용 검증을 대신할 수 없습니다. §7 체크리스트를 실행해야 합니다 |
 | Release Ready | **미달성** | 실제 Mac 검증이 남아 있습니다. 서명·공증은 개인용이므로 **해당 없음**(2026-12-07 결정) |
 
@@ -81,7 +81,7 @@ whisper.cpp·pugixml·nlohmann-json·Catch2(MIT/BSL), libebur128(MIT). 손떨림
 curl -fsSL https://raw.githubusercontent.com/jiwon2885/vela-editor/main/scripts/install-macos.sh | bash
 ```
 
-- [ ] 설치 명령 실행 후 Vela가 경고 없이 열림
+- [ ] 설치 명령 실행 후 Chan이 경고 없이 열림
 - [ ] H.264, HEVC, ProRes, 아이폰 HEVC(회전, 가변 프레임) 및 4K 파일 가져오기
 - [ ] 타임라인 편집(TEST_PLAN.md §4 2–8단계), 트랙패드 스크롤·핀치 줌, Retina 표시
 - [ ] 1080p30·4K30 재생: 버린 프레임, A/V 싱크, 활성 상태 보기의 CPU/GPU

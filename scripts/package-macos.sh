@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Builds a self-contained Vela.app and a .dmg from a macOS build directory.
+# Builds a self-contained Chan.app and a .dmg from a macOS build directory.
 # The app is ad-hoc signed (runs locally / on test Macs after removing quarantine).
 # Developer ID signing + notarization require Apple credentials (see BUILD.md).
 set -euo pipefail
 
 BUILD_DIR="${1:?usage: package-macos.sh <build-dir>}"
 DIST="$BUILD_DIR/dist"
-SRC_APP="$BUILD_DIR/bin/Vela.app"
+SRC_APP="$BUILD_DIR/bin/Chan.app"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$SRC_APP/Contents/Info.plist")"
 
 rm -rf "$DIST"
 mkdir -p "$DIST"
 cp -R "$SRC_APP" "$DIST/"
-APP="$DIST/Vela.app"
+APP="$DIST/Chan.app"
 
 # Locate the vcpkg-installed FFmpeg dylibs so macdeployqt can bundle them.
 VCPKG_LIB="$(find "$BUILD_DIR/vcpkg_installed" -maxdepth 2 -type d -name lib | head -n1)"
@@ -36,6 +36,6 @@ done < <(find "$APP/Contents" -type f -print0)
 codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 
-DMG="$DIST/Vela-$VERSION-arm64-unsigned.dmg"
-hdiutil create -volname "Vela $VERSION" -srcfolder "$APP" -ov -format UDZO "$DMG"
+DMG="$DIST/Chan-$VERSION-arm64-unsigned.dmg"
+hdiutil create -volname "Chan $VERSION" -srcfolder "$APP" -ov -format UDZO "$DMG"
 echo "created $DMG"

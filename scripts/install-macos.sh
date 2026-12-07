@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-command install/update of Vela on an Apple Silicon Mac (personal use, no Developer ID).
+# One-command install/update of Chan (codename Vela) on an Apple Silicon Mac (personal use, no Developer ID).
 #
 #   curl -fsSL https://raw.githubusercontent.com/jiwon2885/vela-editor/main/scripts/install-macos.sh | bash
 #
@@ -37,7 +37,7 @@ main() {
         dmg="$tmp/Vela.dmg"
         # Every release carries a fixed-name copy, so no GitHub API call (rate limited) is needed.
         if ! curl -fL --retry 3 --progress-bar -o "$dmg" \
-                "https://github.com/$REPO/releases/latest/download/Vela-arm64.dmg"; then
+                "https://github.com/$REPO/releases/latest/download/Chan-arm64.dmg"; then
             local url
             url="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
                 | grep -o '"browser_download_url": *"[^"]*\.dmg"' | head -n1 | sed 's/.*"\(https[^"]*\)"/\1/')" || true
@@ -52,38 +52,43 @@ main() {
     fi
     mkdir -p "$dest"
 
-    if [ -z "${VELA_APP_DIR:-}" ] && pgrep -xq Vela; then
-        say "실행 중인 Vela를 종료합니다 (저장하지 않은 작업은 다음 실행 때 복구할 수 있습니다)…"
-        osascript -e 'quit app "Vela"' >/dev/null 2>&1 || true
-        for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -xq Vela || break; sleep 1; done
-        pgrep -xq Vela && die "Vela가 종료되지 않았습니다. 직접 종료한 뒤 다시 실행하세요."
+    if [ -z "${VELA_APP_DIR:-}" ] && pgrep -xq Chan; then
+        say "실행 중인 Chan을 종료합니다 (저장하지 않은 작업은 다음 실행 때 복구할 수 있습니다)…"
+        osascript -e 'quit app "Chan"' >/dev/null 2>&1 || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -xq Chan || break; sleep 1; done
+        pgrep -xq Chan && die "Chan이 종료되지 않았습니다. 직접 종료한 뒤 다시 실행하세요."
     fi
 
     say "설치하는 중…"
     mkdir -p "$tmp/mnt"
     hdiutil attach "$dmg" -nobrowse -readonly -noautoopen -quiet -mountpoint "$tmp/mnt" \
         || die "설치 파일을 열 수 없습니다."
-    [ -d "$tmp/mnt/Vela.app" ] || die "설치 파일 안에 Vela.app이 없습니다."
-    rm -rf "$dest/Vela.app.new"
-    ditto "$tmp/mnt/Vela.app" "$dest/Vela.app.new"
+    [ -d "$tmp/mnt/Chan.app" ] || die "설치 파일 안에 Chan.app이 없습니다."
+    rm -rf "$dest/Chan.app.new"
+    ditto "$tmp/mnt/Chan.app" "$dest/Chan.app.new"
     hdiutil detach "$tmp/mnt" -quiet || true
-    rm -rf "$dest/Vela.app"
-    mv "$dest/Vela.app.new" "$dest/Vela.app"
-    xattr -dr com.apple.quarantine "$dest/Vela.app" 2>/dev/null || true
-    codesign --verify --deep --strict "$dest/Vela.app" || die "설치된 앱의 서명 확인에 실패했습니다."
+    rm -rf "$dest/Chan.app"
+    mv "$dest/Chan.app.new" "$dest/Chan.app"
+    xattr -dr com.apple.quarantine "$dest/Chan.app" 2>/dev/null || true
+    # Before 0.1.2 the app was called Vela: remove that copy so only one remains.
+    if [ -z "${VELA_APP_DIR:-}" ] && [ -d "$dest/Vela.app" ]; then
+        osascript -e 'quit app "Vela"' >/dev/null 2>&1 || true
+        rm -rf "$dest/Vela.app" && say "이전 이름의 앱(Vela.app)을 지웠습니다."
+    fi
+    codesign --verify --deep --strict "$dest/Chan.app" || die "설치된 앱의 서명 확인에 실패했습니다."
 
     local version
-    version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$dest/Vela.app/Contents/Info.plist")"
-    say "Vela $version 설치 완료: $dest/Vela.app"
+    version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$dest/Chan.app/Contents/Info.plist")"
+    say "Chan $version 설치 완료: $dest/Chan.app"
     # /Applications was not writable, so the update went to ~/Applications: an older copy in
     # /Applications would still be the one Launchpad and Spotlight open.
-    if [ "$dest" != /Applications ] && [ -z "${VELA_APP_DIR:-}" ] && [ -d /Applications/Vela.app ]; then
-        printf '\033[33m주의: 이전 버전이 /Applications/Vela.app에 남아 있습니다 (쓰기 권한이 없어 %s에 설치했습니다).\n' "$dest"
-        printf '      Launchpad/Spotlight가 이전 버전을 열 수 있으니 /Applications/Vela.app을 직접 삭제하세요.\033[0m\n'
+    if [ "$dest" != /Applications ] && [ -z "${VELA_APP_DIR:-}" ] && [ -d /Applications/Chan.app ]; then
+        printf '\033[33m주의: 이전 버전이 /Applications/Chan.app에 남아 있습니다 (쓰기 권한이 없어 %s에 설치했습니다).\n' "$dest"
+        printf '      Launchpad/Spotlight가 이전 버전을 열 수 있으니 /Applications/Chan.app을 직접 삭제하세요.\033[0m\n'
     fi
     if [ -z "${VELA_NO_OPEN:-}" ]; then
-        open "$dest/Vela.app"
-        echo "Vela를 실행했습니다. 다음부터는 Launchpad나 응용 프로그램 폴더에서 여세요."
+        open "$dest/Chan.app"
+        echo "Chan을 실행했습니다. 다음부터는 Launchpad나 응용 프로그램 폴더에서 여세요."
     fi
 }
 

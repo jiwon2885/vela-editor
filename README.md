@@ -1,4 +1,7 @@
-# Vela
+# Chan
+
+> The app is called **Chan** (the codebase, CLI `vela-cli` and project files `.vela` keep the
+> internal name Vela).
 
 A cross-platform professional video editor with a magnetic-timeline workflow, built with C++20,
 Qt 6 and FFmpeg (LGPL). It is developed on Windows, and its primary release target is macOS on
@@ -131,7 +134,7 @@ native whisper.cpp builds.
 On macOS, Ctrl maps to ⌘.
 
 ## Build
-See `BUILD.md`. On Windows, run `./scripts/dev.ps1 test`. On macOS, CI produces `Vela.app` and a `.dmg`.
+See `BUILD.md`. On Windows, run `./scripts/dev.ps1 test`. On macOS, CI produces `Chan.app` and a `.dmg`.
 
 ## Documentation map
 `CLAUDE.md` (agent rules), `PRD.md`, `ARCHITECTURE.md`, `ROADMAP.md`, `TASKS.md`, `PROGRESS.md`,

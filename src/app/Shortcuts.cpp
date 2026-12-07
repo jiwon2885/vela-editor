@@ -246,7 +246,7 @@ bool ShortcutManager::importPreset(const QString& file, QString* error) {
     const QJsonDocument d = QJsonDocument::fromJson(f.readAll());
     const QJsonObject root = d.object();
     if (!d.isObject() || root.value("format").toString() != "vela.shortcuts" || root.value("version").toInt() != 1) {
-        if (error) *error = tr("%1 is not a Vela shortcut preset").arg(file);
+        if (error) *error = tr("%1 is not a Chan shortcut preset").arg(file);
         return false;
     }
     // Resulting assignment for every command, checked for duplicates before applying.

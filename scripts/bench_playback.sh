@@ -2,8 +2,8 @@
 # Runs the app's --bench-playback for several projects/qualities, N runs each, and prints the
 # median of the key numbers per configuration (PERFORMANCE.md, "Playback").
 #
-# usage: scripts/bench_playback.sh <Vela.exe> <out-dir> <seconds> <runs> <project.vela:quality>...
-# example: scripts/bench_playback.sh /e/dev/vela-build/windows-release/bin/Vela.exe out 20 3 \
+# usage: scripts/bench_playback.sh <Chan.exe> <out-dir> <seconds> <runs> <project.vela:quality>...
+# example: scripts/bench_playback.sh /e/dev/vela-build/windows-release/bin/Chan.exe out 20 3 \
 #            E:/dev/vela-bench/p_1080.vela:full E:/dev/vela-bench/p_2160.vela:half
 # Uses the real desktop (QT_QPA_PLATFORM is cleared) and the default audio device.
 # Extra app options via BENCH_EXTRA, e.g. BENCH_EXTRA=--maximized (used for PERFORMANCE.md).

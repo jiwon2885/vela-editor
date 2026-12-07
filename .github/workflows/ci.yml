@@ -73,7 +73,7 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: |
           $bin = "build/windows-release/bin"
-          windeployqt --no-translations --no-opengl-sw "$bin/Vela.exe"
+          windeployqt --no-translations --no-opengl-sw "$bin/Chan.exe"
           Copy-Item "$env:QT_ROOT_DIR/plugins/platforms/qoffscreen.dll" "$bin/platforms/" -Force
           & "$bin/vela-cli.exe" version
           & "$bin/vela-cli.exe" encoders
@@ -82,7 +82,7 @@ jobs:
           & "$bin/vela-cli.exe" export "$env:RUNNER_TEMP/t.vela" "$env:RUNNER_TEMP/out.mp4" --codec mpeg4
           if ($LASTEXITCODE) { exit 1 }
           & "$bin/vela-cli.exe" verify "$env:RUNNER_TEMP/out.mp4"
-          $p = Start-Process "$bin/Vela.exe" -ArgumentList '--smoke-test','3000' -PassThru -Wait
+          $p = Start-Process "$bin/Chan.exe" -ArgumentList '--smoke-test','3000' -PassThru -Wait
           if ($p.ExitCode -ne 0) { Write-Error "GUI smoke test failed: $($p.ExitCode)"; exit 1 }
 
       # Real speech recognition: whisper.cpp tiny model (75 MB, MIT weights) and the
@@ -218,8 +218,8 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          APP=build/macos-arm64/dist/Vela.app
-          "$APP/Contents/MacOS/Vela" --smoke-test 3000
+          APP=build/macos-arm64/dist/Chan.app
+          "$APP/Contents/MacOS/Chan" --smoke-test 3000
 
       - name: Install script (from the built .dmg)
         env:
@@ -227,8 +227,8 @@ jobs:
         run: |
           D="$RUNNER_TEMP/install-local"
           VELA_DMG="$(ls build/macos-arm64/dist/*.dmg)" VELA_APP_DIR="$D" VELA_NO_OPEN=1 bash scripts/install-macos.sh
-          xattr -lr "$D/Vela.app" | grep -q quarantine && { echo "quarantine flag present"; exit 1; } || true
-          "$D/Vela.app/Contents/MacOS/Vela" --smoke-test 3000
+          xattr -lr "$D/Chan.app" | grep -q quarantine && { echo "quarantine flag present"; exit 1; } || true
+          "$D/Chan.app/Contents/MacOS/Chan" --smoke-test 3000
 
       - name: Publish release (v* tags)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -236,11 +236,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # The fixed-name copy gives install-macos.sh a stable releases/latest/download URL.
-          cp build/macos-arm64/dist/Vela-*-arm64-unsigned.dmg "$RUNNER_TEMP/Vela-arm64.dmg"
+          cp build/macos-arm64/dist/Chan-*-arm64-unsigned.dmg "$RUNNER_TEMP/Chan-arm64.dmg"
           if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" --title "Vela ${GITHUB_REF_NAME#v}"               --notes "macOS (Apple Silicon) 설치/업데이트: 터미널에 다음 한 줄을 붙여넣고 Enter → curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install-macos.sh | bash"
+            gh release create "$GITHUB_REF_NAME" --title "Chan ${GITHUB_REF_NAME#v}"               --notes "macOS (Apple Silicon) 설치/업데이트: 터미널에 다음 한 줄을 붙여넣고 Enter → curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install-macos.sh | bash"
           fi
-          gh release upload "$GITHUB_REF_NAME" build/macos-arm64/dist/Vela-*-arm64-unsigned.dmg "$RUNNER_TEMP/Vela-arm64.dmg" --clobber
+          gh release upload "$GITHUB_REF_NAME" build/macos-arm64/dist/Chan-*-arm64-unsigned.dmg "$RUNNER_TEMP/Chan-arm64.dmg" --clobber
 
       # Exercises the exact path users take: this script + the latest published release.
       - name: Install script (download of the latest release)
@@ -249,7 +249,7 @@ jobs:
         run: |
           D="$RUNNER_TEMP/install-release"
           VELA_APP_DIR="$D" VELA_NO_OPEN=1 bash scripts/install-macos.sh
-          "$D/Vela.app/Contents/MacOS/Vela" --smoke-test 3000
+          "$D/Chan.app/Contents/MacOS/Chan" --smoke-test 3000
 
       - uses: actions/upload-artifact@v4
         with:

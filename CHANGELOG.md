@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## [0.1.2] — 2026-12-07
+### Changed
+- The app is now called **Chan** (Chan.app / Chan.exe, window title, About, file dialogs) with a new
+  icon (macOS .icns, Windows .ico, window icon). Settings, models and autosave now live under
+  `Chan/Chan` in the app data folder. The installer removes an old `Vela.app` from the same folder.
+  Internals (namespace, `vela-cli`, `.vela` project files) keep the Vela name.
+
 ## [0.1.1] — 2026-12-07
 
 ### Fixed — release 0.1.1 (review 3 of 0bfd4f5: BUGS.md B-031 … B-038)

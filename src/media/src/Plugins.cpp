@@ -155,7 +155,7 @@ bool loadPlugin(const std::string& path, PluginLoadReport& report) {
     }
     const VelaPluginInfo* info = entry(VELA_PLUGIN_API_VERSION);
     if (!info) {
-        report.errors.push_back(path + ": the plug-in does not support this version of Vela (API " +
+        report.errors.push_back(path + ": the plug-in does not support this version of Chan (API " +
                                 std::to_string(VELA_PLUGIN_API_VERSION) + ")");
         return false;
     }

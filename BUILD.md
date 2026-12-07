@@ -33,13 +33,13 @@ export VCPKG_ROOT=<vcpkg checkout at the baseline commit>
 cmake --preset macos-arm64 -DCMAKE_PREFIX_PATH=<Qt>/6.10.3/macos
 cmake --build build/macos-arm64
 ctest --preset macos-arm64
-./scripts/package-macos.sh build/macos-arm64   # → build/macos-arm64/dist/Vela.app + Vela-<ver>-arm64-unsigned.dmg
+./scripts/package-macos.sh build/macos-arm64   # → build/macos-arm64/dist/Chan.app + Chan-<ver>-arm64-unsigned.dmg
 ```
 Triplet `arm64-osx-dynamic` (FFmpeg as dylibs, required for LGPL relinking). Deployment target is macOS 13.0.
 
 ## 3. Signing and notarization (not yet possible)
 CI produces an **ad-hoc signed, un-notarized** DMG. That is fine for internal testing:
-right-click → Open, or `xattr -dr com.apple.quarantine Vela.app`. Public distribution needs:
+right-click → Open, or `xattr -dr com.apple.quarantine Chan.app`. Public distribution needs:
 1. An Apple Developer Program membership and a "Developer ID Application" certificate (the user must provide them).
 2. `codesign --options runtime --timestamp --sign "Developer ID Application: …"` with entitlements
    (probably none beyond the defaults; no sandbox for now).
@@ -53,14 +53,14 @@ notarization are not needed.** The ad-hoc signed DMG is the deliverable.
 ```
 curl -fsSL https://raw.githubusercontent.com/jiwon2885/vela-editor/main/scripts/install-macos.sh | bash
 ```
-`scripts/install-macos.sh` downloads the `.dmg` of the latest GitHub Release, copies `Vela.app` to
+`scripts/install-macos.sh` downloads the `.dmg` of the latest GitHub Release, copies `Chan.app` to
 /Applications (or ~/Applications) and opens it. Files downloaded by curl carry no quarantine flag, so
 there is no Gatekeeper block. Running it again updates to the newest release. CI tests the script on
 every run (from the built .dmg) and, on `v*` tags, publishes the Release and installs from it.
 
 Releases: push a tag `vX.Y.Z` (matching `project(VERSION)`); the macOS job attaches the .dmg.
 
-Manual alternative: download the .dmg from the Releases page, drag `Vela.app` to Applications, open it
+Manual alternative: download the .dmg from the Releases page, drag `Chan.app` to Applications, open it
 once, then System Settings → Privacy & Security → **Open Anyway**.
 
 ## 4. Release status ladder

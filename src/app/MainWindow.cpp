@@ -644,9 +644,9 @@ void MainWindow::buildActions() {
     });
 
     QMenu* help = menuBar()->addMenu(tr("&Help"));
-    add(help, tr("About Vela"), QKeySequence(), [this] {
-        QMessageBox::about(this, tr("About Vela"),
-                           tr("<b>Vela</b> %1<br>Cross-platform professional video editor.<br><br>%2<br>Qt %3")
+    add(help, tr("About Chan"), QKeySequence(), [this] {
+        QMessageBox::about(this, tr("About Chan"),
+                           tr("<b>Chan</b> %1<br>Cross-platform professional video editor.<br><br>%2<br>Qt %3")
                                .arg(QApplication::applicationVersion(), QString::fromStdString(ffmpegVersionString()), qVersion()));
     });
 
@@ -805,7 +805,7 @@ void MainWindow::showAiPanel() {
 
 void MainWindow::updateTitle() {
     QString name = doc_->filePath().isEmpty() ? tr("Untitled Project") : QFileInfo(doc_->filePath()).completeBaseName();
-    setWindowTitle(QString("%1%2 — Vela").arg(name, doc_->isDirty() ? "*" : ""));
+    setWindowTitle(QString("%1%2 — Chan").arg(name, doc_->isDirty() ? "*" : ""));
     setWindowModified(doc_->isDirty());
 }
 
@@ -868,7 +868,7 @@ void MainWindow::newProject() {
 void MainWindow::openProject() {
     if (!maybeSave()) return;
     QString f = QFileDialog::getOpenFileName(this, tr("Open Project"), QSettings().value("lastDir").toString(),
-                                             tr("Vela Project (*.vela)"));
+                                             tr("Chan Project (*.vela)"));
     if (!f.isEmpty()) openFile(f);
 }
 
@@ -918,7 +918,7 @@ bool MainWindow::save() {
 bool MainWindow::saveAs() {
     QString f = QFileDialog::getSaveFileName(this, tr("Save Project"),
                                              QSettings().value("lastDir").toString() + "/Untitled.vela",
-                                             tr("Vela Project (*.vela)"));
+                                             tr("Chan Project (*.vela)"));
     if (f.isEmpty()) return false;
     if (!f.endsWith(".vela", Qt::CaseInsensitive)) f += ".vela";
     QString err;
@@ -1124,7 +1124,7 @@ void MainWindow::checkRecovery() {
     for (const auto& fi : files) {
         if (fi.completeBaseName() == autosaveId_) continue;
         auto b = QMessageBox::question(this, tr("Recover Project"),
-                                       tr("Vela did not shut down normally. Recover unsaved changes from %1?")
+                                       tr("Chan did not shut down normally. Recover unsaved changes from %1?")
                                            .arg(fi.lastModified().toString()),
                                        QMessageBox::Yes | QMessageBox::No | QMessageBox::Discard);
         if (b == QMessageBox::Yes) {

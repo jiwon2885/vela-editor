@@ -64,7 +64,7 @@ bool ModelManager::download(const ai::WhisperModel& m) {
     if (!net_) net_ = new QNetworkAccessManager(this);
     QNetworkRequest req(QUrl(QString::fromStdString(m.url)));
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Vela"));
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Chan"));
     reply_ = net_->get(req);
     connect(reply_, &QNetworkReply::readyRead, this, &ModelManager::onReadyRead);
     connect(reply_, &QNetworkReply::finished, this, &ModelManager::onFinished);

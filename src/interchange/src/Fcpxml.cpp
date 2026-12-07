@@ -90,7 +90,7 @@ public:
 
         auto library = root.append_child("library");
         auto event = library.append_child("event");
-        event.append_attribute("name") = "Vela Export";
+        event.append_attribute("name") = "Chan Export";
         auto project = event.append_child("project");
         project.append_attribute("name") = seq_.name.c_str();
         auto sequence = project.append_child("sequence");
@@ -358,8 +358,8 @@ private:
             warnOnce("Blend modes are not exported (the FCPXML DTD does not define adjust-blend mode values); clips use Normal.");
         if (s.volumeDb != 0.0) n.append_child("adjust-volume").append_attribute("amount") = (num(s.volumeDb) + "dB").c_str();
         if (!s.keyframes.empty()) warnOnce("Keyframe animation is not exported yet (static values only).");
-        if (!c.effects.empty()) warnOnce("Vela effects have no FCP equivalent and are not exported.");
-        if (!c.audioEffects.empty()) warnOnce("Vela audio effects have no FCP equivalent and are not exported.");
+        if (!c.effects.empty()) warnOnce("Chan effects have no FCP equivalent and are not exported.");
+        if (!c.audioEffects.empty()) warnOnce("Chan audio effects have no FCP equivalent and are not exported.");
         if (s.fadeIn > 0 || s.fadeOut > 0) warnOnce("Audio fades are not exported yet.");
         for (const auto& a : c.anchored) writeClip(n, a, a.offset + childShift, a.start, a.duration, a.lane);
         return n;
