@@ -4,11 +4,9 @@
 - **Status:** Development Complete + macOS Build Complete (FINAL_REPORT.md). Phases 0–3 implemented and
   tested; performance phase, post-optimization re-verification and packaging done. Not Runtime Verified
   (no real Mac). Signing/notarization not applicable (personal use).
-- **Last good build:** commit 0bfd4f5, CI run 47761217133, green on Windows x64 and macOS arm64: 245 tests
-  (241 pass + 4 opt-in skips), GUI E2E, CLI export verification, packaged .app/.dmg + packaged-app smoke,
-  real whisper transcription + translation (Windows gated step; macOS CLI transcript).
-- **Install:** v0.1.0 GitHub Release (Vela-arm64.dmg); one-command install `scripts/install-macos.sh`, verified on CI
-  (run 47767934135: downloads the latest release, installs without quarantine, packaged smoke passes).
+- **Last good build:** commit c48d25b, CI run 47798907615, green on Windows x64 and macOS arm64 (286 tests
+  incl. 4 opt-in skips). Release **v0.1.1** published from that run's .dmg (install-macos.sh downloads it).
+  v0.1.1 adds interface motion, audible shuttle + Preserve Pitch, fixes B-031..B-038, optimization pass.
 - **Final verification loop:** local Windows full suite 245/245 three consecutive times on 0bfd4f5.
 - **Open bugs:** none (B-001…B-038 fixed; B-031…B-038 in the 0.1.1 pass, not committed yet). See BUGS.md.
 - **Deferred:** T3-BGREMOVE (background removal; needs an ML runtime + segmentation model).
