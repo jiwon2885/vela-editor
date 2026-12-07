@@ -47,12 +47,21 @@ right-click → Open, or `xattr -dr com.apple.quarantine Vela.app`. Public distr
 The secrets would be stored as GitHub Actions secrets. This is not set up; it needs the user's account.
 
 **Decision (2026-12-07): Vela is for the owner's personal use only, so Developer ID signing and
-notarization are not needed.** The ad-hoc signed DMG from CI is the deliverable. To install it:
-1. Download the `vela-macos-arm64` artifact from the latest green CI run
-   (https://github.com/jiwon2885/vela-editor/actions), open the DMG and drag `Vela.app` to Applications.
-2. First launch only: open it once, dismiss the warning, then System Settings → Privacy & Security →
-   **Open Anyway**. Alternatively run `xattr -dr com.apple.quarantine /Applications/Vela.app` in Terminal.
-   After that it opens normally.
+notarization are not needed.** The ad-hoc signed DMG is the deliverable.
+
+**Install / update (one command):** open Terminal and paste
+```
+curl -fsSL https://raw.githubusercontent.com/jiwon2885/vela-editor/main/scripts/install-macos.sh | bash
+```
+`scripts/install-macos.sh` downloads the `.dmg` of the latest GitHub Release, copies `Vela.app` to
+/Applications (or ~/Applications) and opens it. Files downloaded by curl carry no quarantine flag, so
+there is no Gatekeeper block. Running it again updates to the newest release. CI tests the script on
+every run (from the built .dmg) and, on `v*` tags, publishes the Release and installs from it.
+
+Releases: push a tag `vX.Y.Z` (matching `project(VERSION)`); the macOS job attaches the .dmg.
+
+Manual alternative: download the .dmg from the Releases page, drag `Vela.app` to Applications, open it
+once, then System Settings → Privacy & Security → **Open Anyway**.
 
 ## 4. Release status ladder
 | Status | Requirement |

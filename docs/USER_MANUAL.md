@@ -6,6 +6,17 @@ Vela는 마그네틱 타임라인 방식의 전문가용 영상 편집 프로그
 
 ---
 
+## 0. 설치와 업데이트 (Mac, Apple Silicon)
+
+**터미널**(Spotlight에서 "터미널" 검색)을 열고 아래 한 줄을 붙여넣은 뒤 Enter를 누르세요.
+```
+curl -fsSL https://raw.githubusercontent.com/jiwon2885/vela-editor/main/scripts/install-macos.sh | bash
+```
+최신 버전을 받아 응용 프로그램 폴더에 설치하고 실행까지 합니다. 업데이트도 같은 명령입니다.
+영상을 처음 가져올 때 폴더 접근을 묻는 창이 뜨면 **허용**을 누르세요.
+
+---
+
 ## 1. 화면 구성
 
 | 영역 | 위치 | 역할 |

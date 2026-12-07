@@ -11,6 +11,12 @@ Apple Silicon.
 Vela is an independent project. It is inspired by public descriptions of Final Cut Pro's editing
 workflow and contains no Apple code or design assets. "Final Cut Pro" is a trademark of Apple Inc.
 
+## Install (macOS, Apple Silicon)
+Paste into Terminal (installs or updates to the latest release, no Gatekeeper prompt):
+```
+curl -fsSL https://raw.githubusercontent.com/jiwon2885/vela-editor/main/scripts/install-macos.sh | bash
+```
+
 ## Features (current)
 - **Magnetic timeline:** a gap-free primary storyline, gap clips and connected clips that stay attached
   to their parent's media frames.
