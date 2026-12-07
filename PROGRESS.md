@@ -7,6 +7,8 @@
 - **Last good build:** commit 0bfd4f5, CI run 47761217133, green on Windows x64 and macOS arm64: 245 tests
   (241 pass + 4 opt-in skips), GUI E2E, CLI export verification, packaged .app/.dmg + packaged-app smoke,
   real whisper transcription + translation (Windows gated step; macOS CLI transcript).
+- **Install:** v0.1.0 GitHub Release (Vela-arm64.dmg); one-command install `scripts/install-macos.sh`, verified on CI
+  (run 47767934135: downloads the latest release, installs without quarantine, packaged smoke passes).
 - **Final verification loop:** local Windows full suite 245/245 three consecutive times on 0bfd4f5.
 - **Open bugs:** none (B-001…B-030 fixed). See BUGS.md.
 - **Deferred:** T3-BGREMOVE (background removal; needs an ML runtime + segmentation model).
