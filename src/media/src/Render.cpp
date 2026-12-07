@@ -525,6 +525,19 @@ ImagePtr FrameRenderer::directFrame(const Project& project, const Sequence& seq,
         return nullptr;
     const Asset* asset = videoAsset(*only, project);
     if (!asset) return nullptr;
+    // The decoder fits the picture into w x h (VideoDecoder::convert): it must fill it exactly
+    // (no letterbox, same rounding), and the media must be opaque.
+    {
+        const MediaInfo& in = asset->info;
+        const std::string& pf = in.pixelFormat;
+        if (in.width <= 0 || in.height <= 0 || pf.find('a') != std::string::npos) return nullptr;  // yuva/rgba/argb/gbrap...
+        const double sar = in.sampleAspect.num > 0 && in.sampleAspect.den > 0 ? in.sampleAspect.toDouble() : 1.0;
+        const double dw = in.width * sar, dh = in.height;
+        const bool quarter = in.rotation == 90 || in.rotation == 270;
+        const double fit = quarter ? std::min(w / dh, h / dw) : std::min(w / dw, h / dh);
+        const int ow = std::max(2, int(std::lround(dw * fit)) & ~1), oh = std::max(2, int(std::lround(dh * fit)) & ~1);
+        if ((quarter ? oh : ow) != w || (quarter ? ow : oh) != h) return nullptr;
+    }
     frameAssetUses_.clear();
     frameAssetUses_[asset->id] = 1;
     frameUsesUnknown_ = false;
@@ -533,7 +546,9 @@ ImagePtr FrameRenderer::directFrame(const Project& project, const Sequence& seq,
     VideoDecoder* dec = acquire(*asset, media);
     ImagePtr frame = dec ? dec->frameAt(media, w, h) : nullptr;
     stats_.decodeMs += msSince(t0);
-    if (!frame || frame->width != w || frame->height != h || frame->hasAlpha) return nullptr;  // letterboxed etc.
+    // Checked before decoding as well: a decoder used here counts as busy for this frame, so a
+    // fallback to the general path afterwards would decode the frame again on a second decoder.
+    if (!frame || frame->width != w || frame->height != h || frame->hasAlpha) return nullptr;
     return frame;
 }
 

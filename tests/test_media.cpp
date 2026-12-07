@@ -232,6 +232,24 @@ TEST_CASE("edited timeline renders the expected frames (preview == export path)"
     CHECK(code(3) == 18);  // backwards scrub after forward play
 }
 
+TEST_CASE("a lone full-frame clip renders without a copy, and near-miss sizes use one decoder") {
+    Project proj;
+    auto a = importAsset(proj, makeClip("edit-a.mp4", 120, 5));
+    Sequence seq;
+    seq.id = proj.allocateId();
+    seq.format = {320, 180, FrameRate(30, 1)};
+    Timeline tl(seq, proj.nextId, [&](const Clip& c) { return MediaLimits{0, proj.findAsset(c.assetId)->info.duration}; });
+    const FrameRate r = seq.format.frameRate;
+    REQUIRE(tl.append(tl.makeMediaClip(a, r.frameToTicks(10), r.frameToTicks(60))));
+    FrameRenderer fr;
+    // Exact size: the decoded picture is the frame (same pixels as the general path).
+    for (int64_t f = 0; f < 10; ++f) CHECK(readFrameCode(*fr.render(proj, seq, r.frameToTicks(f), 320, 180)) == 10 + f);
+    // A size the decoder fits with different rounding (preview sizes): the general path,
+    // still with a single decoder reading sequentially (no second decoder per frame).
+    for (int64_t f = 10; f < 20; ++f) CHECK(readFrameCode(*fr.render(proj, seq, r.frameToTicks(f), 322, 180)) == 10 + f);
+    CHECK(fr.stats().decoderOpens == 1);
+}
+
 TEST_CASE("export produces a valid file with exact frames and A/V sync") {
     Project proj;
     auto a = importAsset(proj, makeClip("exp-a.mp4", 90, 7));
